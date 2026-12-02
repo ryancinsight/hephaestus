@@ -22,7 +22,7 @@ Use the [recorded release baselines](gap_audit.md#incremental-release-baseline) 
 
 ## Incremental sprint closeout
 
-Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualification) is supported by a result. Record the tested version(s), source SHA, artifact or run URL, and whether the sprint produced a release. A blocked required exit stays unchecked. Finish the `.9` review and any needed `.10+` follow-up sprints before closing the minor line.
+Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualification) is supported by a result. Record the tested version(s), source SHA, artifact or run URL, and whether the sprint produced a release. A blocked required exit stays unchecked. Close the minor line when its required exits pass. Record further sprints in numeric order as scope or evidence requires.
 
 ### v0.32
 
@@ -36,7 +36,8 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.32.6** · Long-axis CUDA reduction.
 - [ ] **v0.32.7** · Readback and driver lifetimes.
 - [ ] **v0.32.8** · Feature and package baseline.
-- [ ] **v0.32.9** · Baseline readiness review.
+- [ ] **v0.32.9** · Baseline evidence review.
+- [ ] **v0.32.10** · Partial provider upgrade and lockfile repair.
 
 ### v0.33
 
@@ -51,7 +52,8 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.33.6** · Arg reduction, top-k, sort and nonzero.
 - [ ] **v0.33.7** · Dot, norms and cross product.
 - [ ] **v0.33.8** · Packaged Coeus device execution.
-- [ ] **v0.33.9** · Tensor closeout.
+- [ ] **v0.33.9** · Tensor regression review.
+- [ ] **v0.33.10** · Resident Coeus gather, mask and scatter pipeline.
 
 ### v0.34
 
@@ -66,7 +68,8 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.34.6** · Native staggered pair.
 - [ ] **v0.34.7** · Sparse and decomposition qualification.
 - [ ] **v0.34.8** · Ordering and resource reuse.
-- [ ] **v0.34.9** · Packaged solver closeout.
+- [ ] **v0.34.9** · Packaged solver evidence review.
+- [ ] **v0.34.10** · Interleaved FFT and stencil queue execution.
 
 ### v0.35
 
@@ -81,7 +84,9 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.35.6** · Native NVIDIA and AMD admission.
 - [ ] **v0.35.7** · Aggregate backend conformance.
 - [ ] **v0.35.8** · Same-device performance baseline.
-- [ ] **v0.35.9** · Native support matrix closeout.
+- [ ] **v0.35.9** · Native support matrix review.
+- [ ] **v0.35.10** · Multi-adapter selection and provenance.
+- [ ] **v0.35.11** · Native support floor verification.
 
 ### v0.36
 
@@ -96,7 +101,9 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.36.6** · Native hardware workflow rehearsal.
 - [ ] **v0.36.7** · Python and Rust artifact staging.
 - [ ] **v0.36.8** · Packaging regression closure.
-- [ ] **v0.36.9** · Pre-beta readiness review.
+- [ ] **v0.36.9** · Initial distribution rehearsal review.
+- [ ] **v0.36.10** · Partial Rust release recovery.
+- [ ] **v0.36.11** · Downstream upgrade and recovery rehearsal.
 
 ### Python v0.28
 
@@ -111,7 +118,8 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.28.6** · Matrix, spectral and sparse parity.
 - [ ] **v0.28.7** · Wheel platform matrix.
 - [ ] **v0.28.8** · CUDA source and CuPy parity.
-- [ ] **v0.28.9** · Python bridge closeout.
+- [ ] **v0.28.9** · Python bridge evidence review.
+- [ ] **v0.28.10** · Installed upgrade from published wheels.
 
 ### Python v0.29
 
@@ -126,7 +134,9 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.29.6** · Examples and NumPy bounds.
 - [ ] **v0.29.7** · Wheel hashes and attestations.
 - [ ] **v0.29.8** · Protected publishing rehearsal.
-- [ ] **v0.29.9** · Python candidate readiness.
+- [ ] **v0.29.9** · Wheel feature and platform evidence review.
+- [ ] **v0.29.10** · Wheel loader dependencies and platform tags.
+- [ ] **v0.29.11** · Python candidate upgrade and recovery.
 
 ## Package qualification
 
@@ -158,7 +168,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 ## Stable promotion
 
-- [ ] **Beta**. Close Rust v0.36.9 and Python v0.29.9, including any required follow-up sprints. Approve the critical capability matrix per backend, platform, dtype, layout, and operation. Every critical row has an owner, product entry point, implementation, and test. Document supported, capability-gated and deferred rows in the API and migration documentation. Resolve every open correctness issue that affects a supported contract.
+- [ ] **Beta**. Close the Rust v0.36 and Python v0.29 lines after their full sprint and milestone exits pass. Approve the critical capability matrix per backend, platform, dtype, layout, and operation. Every critical row has an owner, product entry point, implementation, and test. Document supported, capability-gated and deferred rows in the API and migration documentation. Resolve every open correctness issue that affects a supported contract.
 - [ ] **Release candidate**. Execute all required hardware, package, docs/API, and downstream gates on the candidate. Capture Rust 1.95 MSRV evidence or the reviewed replacement floor, the dependency graph, and fresh registry-only consumer checks. Resolve board schema findings and review the recorded run failures and skips.
 - [ ] **Release candidate packaging**. Stage Core before dependents, WGPU before Metal, and the facade after its enabled providers. Check train-specific external dependencies are already available or staged in their own dependency order. Verify typed provider identity, package and wheel builds, version/manifest alignment, and artifact contents before tagging stable.
 - [ ] **Stable**. Record release authority. Verify the final stable source and artifact manifests match the approved candidate except for reviewed release metadata. Rebuild and rerun the affected gates on the final source, then publish in the qualified order. Verify the registry packages, wheel checksums, docs, and independent installs. Keep any failed publication or installation open until verified.
