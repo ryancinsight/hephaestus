@@ -26,7 +26,7 @@ Reviewed [`master` at `92cc0ad2b62d`](https://github.com/ryancinsight/hephaestus
 
 ### Version and sprint rules
 
-Use `x.y.z` as the sprint sequence. Start with the next unfinished patch slot in the current Rust line (`0.32.1`) and plan each `.0` through `.9` for every subsequent minor through `0.36`. Python starts independently at its prepared `0.28.0` source version. The `.9` evidence review precedes the next minor kickoff. Add `.10`, `.11`, and later sprints when the line still has compatible fixes or unmet verification exits. Add a new minor line for additional public capability or an intentional pre-1.0 break discovered after a kickoff.
+Use `x.y.z` as the sprint sequence. Start with the next unfinished Rust patch (`0.32.1`) and the prepared Python source version (`0.28.0`). Schedule each patch sprint in numeric order, including `.10`, `.11`, `.12`, and later. The current scope determines how many patches a line needs. Move to the next minor when the current line's required exits pass. The last row shown is the latest planned sprint. Add another patch for compatible work or missing evidence and use a new minor kickoff for additional public capability or an intentional pre-1.0 break.
 
 `x` changes with the stable compatibility commitment. `y` admits deliberate public capability or compatibility changes. `z` schedules compatible fixes, integration, verification and regression work. SemVer classification is measured against each affected package's own published version. For example, a Host bridge can share the provider sprint label `0.32.1` and still be a minor update from Host `0.30.0`. A sprint number denotes the planned checkpoint. Advance an artifact's version when that package or a dependent package needs release. Record verification-only exits at the tested version.
 
@@ -64,7 +64,8 @@ v0.32.0 is the published baseline for the five listed providers. Start at v0.32.
 | v0.32.6 | CUDA, Core and Conformance, with Coeus. Verify and address long-axis reduction collapse within the existing public surface. | Same-adapter kernel and end-to-end measurements for short, long, and strided inputs, with values and special cases checked. Record whether the existing full-reduction path covers flattened `sum` and assign any needed new API to v0.33.0. |
 | v0.32.7 | WGPU/Metal, CUDA, ROCm, Core. Review readback and driver-lifetime regressions, including timeout or delayed completion, transfer padding and in-flight ownership. | Required-device runs prove independent readback contents under contention, safe reuse after errors, unchanged destination on typed rejection, and correct odd-size transfer data. Repeat warm allocation accounting. |
 | v0.32.8 | All Rust packages. Verify minimal/default feature and currently published package compatibility. | Build isolated Host plus accelerator combinations against the selected registry versions. Compare each affected package with its own released API and run portable WGPU prepared-map-reduction to completion. |
-| v0.32.9 | All Rust packages. Close baseline acceptance and record the open capability work for v0.33. | Attach evidence for v0.32.1–v0.32.8, explicit treatment of blocked hardware, remaining contract risks, and the first reviewed Coeus operation list. An unmet required baseline gate keeps this minor line open. |
+| v0.32.9 | All Rust packages. Review baseline evidence and queue recovery scenarios for the next patch. | Collect v0.32.1–v0.32.8 evidence, hardware blockers, remaining contract risks and the first reviewed Coeus operation list. |
+| v0.32.10 | All Rust packages. Rehearse a partial provider upgrade before closing the baseline line. | A clean external fixture detects the incompatible mixed Core graph, and the documented coordinated update restores one Core identity and passes the same sparse or transfer case. Record the selected release and registry receipts for changed packages. |
 
 ### v0.33 · Tensor operation and Coeus integration
 
@@ -79,7 +80,8 @@ v0.32.0 is the published baseline for the five listed providers. Start at v0.32.
 | v0.33.6 | Host, vendor providers, Conformance. Verify argmin/argmax, top-k, sort and nonzero. | Match the documented tie, NaN and ordering behavior with adversarial fixtures, `k=0`, bounds, and empty inputs. Verify metadata and output dtype through Coeus. |
 | v0.33.7 | Core, Host, vendor providers. Verify dot, norms and cross product through the actual Coeus bindings. | Check basis-vector identities, batches of triples, numeric bounds and invalid storage. A single reduced-scalar download is measured separately from operand transfer. |
 | v0.33.8 | Coeus consumer, Compute, Conformance and affected providers. Run tensor-level values and rejection cases with the released or staged graph. | Verify resolved identities, actual native dispatch, and the expected device/dtype/layout after one representative op from each required family. Compare runtime errors with the v0.33.0 matrix. |
-| v0.33.9 | All affected packages. Close tensor regressions and freeze the supported Coeus rows for the next line. | The downstream run and host oracle are reproducible at the same candidate. Any newly needed API has a separately reviewed minor assignment. |
+| v0.33.9 | All affected packages. Review tensor regressions and identify cases that need composed execution. | Confirm the case-level downstream and Host results are reproducible on the same candidate. Assign any new public API to a minor kickoff. |
+| v0.33.10 | Core, affected providers, Conformance and Coeus. Exercise an indexed tensor pipeline through the public consumer path. | Gather, mask and scatter-add run in sequence on the same device with a noncontiguous input. Compare the full output with the Leto reference and verify there is no implicit operand readback between operations. |
 
 ### v0.34 · FFT, sparse solvers and stencils
 
@@ -94,7 +96,8 @@ v0.32.0 is the published baseline for the five listed providers. Start at v0.32.
 | v0.34.6 | Host, WGPU/Metal, CUDA, ROCm, Conformance. Verify the existing staggered pair and audit shared CUDA/HIP source. | Compare both directions with Host, exercise wall boundaries and a discrete dot-product adjoint check. Actual AMD and NVIDIA results are required for vendor parity claims. |
 | v0.34.7 | Host, Metal/WGPU, CUDA, ROCm and Athena where used. Qualify sparse SpMV/SpMM and decomposition paths. | Verify nontrivial sparse geometry, repeated prepared batches, singular/pivot/rank cases and residual bounds for required solves. Keep unsupported formats or algorithms explicit. |
 | v0.34.8 | Core, vendor providers and Conformance. Reproduce cross-queue ordering, workspace saturation and resource reuse on affected solver paths. | Same-device layout/buffer/alias validation, submit counts and peak working bytes with measured timing. Include invalid ranks and rejected capacity inputs. |
-| v0.34.9 | Core, affected providers and consumers. Close FFT/FDTD/sparse regressions. | Apollo and Kwavers run the packaged graph and attach runtime outputs. Record affected Athena acceptance and every unsupported solver/backend row. |
+| v0.34.9 | Core, affected providers and consumers. Review per-operation FFT/FDTD/sparse evidence. | Apollo and Kwavers attach runtime outputs from the packaged graph. Record affected Athena acceptance and unsupported solver/backend rows. |
+| v0.34.10 | Core, WGPU/Metal, Conformance and Kwavers. Qualify interleaved FFT and stencil stages through the consumer queue. | Verify FFT-to-stencil ordering on shared data using an independent combined oracle. Measure repeated-cycle workspace and submissions, and exercise capacity refusal on the same public path. |
 
 ### v0.35 · Native backend and numerical qualification
 
@@ -109,7 +112,9 @@ v0.32.0 is the published baseline for the five listed providers. Start at v0.32.
 | v0.35.6 | CUDA and ROCm. Qualify runtime/toolkit and native performance boundaries. | Device-required runs identify hardware and driver. Include discovery/admission, compute and transfer, one representative workload per claimed device family, and matched latency/throughput evidence. SDK-only results retain their own labels. |
 | v0.35.7 | Conformance, all providers. Fold supported seams into the shared qualification entry after individual clauses pass. | Ensure advertised rows have an executed assertion or an explicit rejection assertion. Run the negative controls and surface missing hardware in machine-readable results. |
 | v0.35.8 | WGPU/Metal, CUDA, ROCm and affected consumers. Recheck performance regressions against published pre-sprint packages. | Same machine/configuration for kernel and end-to-end timings, warm allocations, peak live bytes, and CPU fallback/readback observations. Compare numerical bounds before accepting performance claims. |
-| v0.35.9 | All workspace packages. Finish parity review and approve provisional stable rows. | Attach result for each critical operation/platform, close affected correctness items, and record rejected, deferred and unqualified rows. A supported hardware row with no native result blocks this exit. |
+| v0.35.9 | All workspace packages. Review provisional backend capability and evidence coverage. | Review critical operation/platform results, outstanding correctness items and incomplete claims before the multi-adapter and support-floor sprints. |
+| v0.35.10 | Core, Compute and available native providers. Verify ownership and selection on systems with multiple adapters. | Explicit selection reports the requested device. A buffer or prepared plan from one device is rejected by another before submission. Exercise same-device control cases and document each available hardware configuration. |
+| v0.35.11 | WGPU/Metal, CUDA, ROCm and Conformance. Check the lower driver and device bounds advertised for native support. | Run matched numerical and transfer fixtures at each claimed lower bound, and record tested OS, device, driver and toolkit. Update the support matrix to the evidenced floor or keep the row open. |
 
 ### v0.36 · Distribution and freeze rehearsal
 
@@ -122,9 +127,11 @@ v0.32.0 is the published baseline for the five listed providers. Start at v0.32.
 | v0.36.4 | Core, Host, Compute and public providers. Review rustdoc, examples, book and migration guidance against the actual public exports. | Published-style docs and doctests pass, install commands match registry reality, and supported buffer, layout, precision and wait contracts have runnable examples. |
 | v0.36.5 | Core, Host, providers and Coeus/Apollo/Kwavers. Run a packaged interoperability rehearsal. | Confirm one Core trait identity and recorded operation outputs from each required external workflow. Attach Athena/Moirai integration evidence where the final scope claims it. |
 | v0.36.6 | Conformance and every backend. Rehearse the stable hardware workflow and result capture. | Confirm flags prevent required-device skips, use fixed fixtures and independent oracles, and track exact successful revision, device, driver and toolkit. |
-| v0.36.7 | Python and Rust release owners. Align Python wheel and Rust staging provenance. | Python v0.29.9 evidence meets the [wheel checklist](checklist.md#python-wheel-qualification). Practice Rust-to-Python beta/RC version normalization and staged artifact promotion. |
+| v0.36.7 | Python and Rust release owners. Align Python wheel and Rust staging provenance. | Current Python v0.29 staging evidence meets the applicable [wheel checklist](checklist.md#python-wheel-qualification) items. Complete the wheel track before beta. Practice Rust-to-Python beta/RC version normalization and staged artifact promotion. |
 | v0.36.8 | All crates. Resolve packaging, documentation and interoperability regressions. | Re-run changed API/feature, hardware and external installation lanes. Record remaining blockers with owners. |
-| v0.36.9 | All crates. Review the full release rehearsal and readiness to freeze. | Every required v0.36 exit, previous milestone and Python track is linked to candidate evidence. Review must approve dependency floors, capabilities, artifacts, and open work before beta. |
+| v0.36.9 | All crates. Review the first full release rehearsal. | Link the completed v0.36 exits and Python track to candidate evidence. Record remaining validation and recovery work. |
+| v0.36.10 | Rust publishers and Compute. Rehearse recovery from partial publication in a staging registry. | After Core and part of the provider cohort are available, resume publication without replacing existing artifacts. Verify dependency order, checksum continuity and the restored external consumer graph. |
+| v0.36.11 | All release owners and required consumers. Rehearse upgrade and recovery with a previous published lockfile and the packaged candidate. | The documented upgrade resolves compatible package identities and passes Coeus, Apollo and Kwavers smoke tests. Recover the prior graph from its lockfile and record both install results before the freeze review. |
 
 ### v1.0 · Stable promotion
 
@@ -153,7 +160,8 @@ The [Array binding](crates/hephaestus-python/src/array.rs) accepts contiguous on
 | v0.28.6 | Check matrix, spectral and sparse APIs against independent NumPy/SciPy values. | Verify representative shape, decomposition residual, prepared FFT scaling and malformed-input exceptions for the exposed APIs. |
 | v0.28.7 | Verify native wheels by interpreter and architecture, including documented Linux, Windows and macOS variants. | Collect installation, import and metadata evidence for each built variant, and runtime evidence on representative hardware for each advertised platform row. |
 | v0.28.8 | Verify opt-in CUDA build and CuPy differential coverage. | On required NVIDIA hardware, build with the documented toolkit, run the CuPy comparison, and reject an all-skipped result. Confirm default wheels continue to install independently of the toolkit. |
-| v0.28.9 | Review bridge regressions and ready the v0.29 minor. | Link v0.28.0–v0.28.8 evidence, publish authorized fixes, confirm provenance, and record every intentional behavior change for v0.29.0. |
+| v0.28.9 | Review the initial bridge results and verify published wheel provenance. | Link v0.28.0–v0.28.8 evidence and record intended Python behavior changes for v0.29.0. |
+| v0.28.10 | Compare in-place wheel upgrade from the published v0.20.1 baseline with a clean v0.28 installation. | Both environments import the expected module and produce the same NumPy reference values. Record the selected wheel and extension path, and verify stale wheel files or metadata cannot mask a failed upgrade. |
 
 ### Python v0.29 · Provider alignment and stable wheel rehearsal
 
@@ -168,7 +176,9 @@ The [Array binding](crates/hephaestus-python/src/array.rs) accepts contiguous on
 | v0.29.6 | Exercise documented Python examples and version-appropriate NumPy bounds. | Clean environments using the declared CPython/NumPy combinations run install and compute examples with pinned recorded dependencies. |
 | v0.29.7 | Verify staged wheels and attestations across the supported matrix. | Record archive tags, checksums and provenance, match them to the candidate source and check beta/RC version normalization. |
 | v0.29.8 | Rehearse protected publisher promotion and package recovery. | Validate that the intended staged wheels are the artifacts used by the publication job. Exercise interruption recovery without replacing already published version files. |
-| v0.29.9 | Review final wheel readiness for the coordinated v1 candidate. | All claimed installed function and platform rows have evidence. Link exact wheel hashes and remaining limitations to the Rust v0.36.7 sprint. |
+| v0.29.9 | Review wheel feature and platform evidence before the final staging sprints. | Link coverage and outstanding package risks to Rust v0.36.7. |
+| v0.29.10 | Audit staged wheels for native linking and platform tag compatibility. | Inspect loader dependencies on Linux, Windows and macOS against the advertised wheel variants. Verify portable wheels import without a CUDA toolkit and wheel selection rejects incompatible platform tags. |
+| v0.29.11 | Rehearse the stable-candidate Python upgrade and recovery with the Rust staging graph. | Install the staged wheel from the intended artifact archive, run the installed public compute path, and verify recovery to the previous wheel in a clean environment. Attach hashes and provenance to the Rust release review. |
 
 Python v1.0.0b1, v1.0.0rc1 and v1.0.0 move with the corresponding Rust candidates. Rebuild on each approved source revision and complete the [wheel checklist](checklist.md#python-wheel-qualification) before promotion.
 
