@@ -19,8 +19,10 @@ Keep the three capability milestones in [the milestone ladder](../../backlog/mil
 Use the [versioned backlog](../../backlog.md#hephaestus-stable-qualification) for
 patch and minor sprints and the [release checklist](../../checklist.md) for
 promotion. Record the change class against each package's own published
-baseline. Use an independently versioned Python wheel track and keep the
-conformance crate internal. Review facade registry readiness before freezing
+baseline. Plan individual `.0` through `.9` sprints for each new minor line,
+with `.10+` for compatible follow-up or required evidence. Begin the existing
+Rust line at its next unfinished patch. Use an independently versioned Python
+wheel track and keep the conformance crate internal. Review facade registry readiness before freezing
 the stable packaging surface.
 
 Qualification covers the device contract and every advertised combination of
