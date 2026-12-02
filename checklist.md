@@ -6,6 +6,8 @@
 
 Use the [recorded release baselines](gap_audit.md#incremental-release-baseline) and the repository's fetched default branch. Record pass, fail, blocked, or out of scope, with a reason, for each applicable row. A verification-only sprint can close at the current version.
 
+Implementation evidence at `9806978220c2` includes the Host suite, index-packing regressions, allocation measurements, and a fresh external candidate graph with CUDA and ROCm vendor features disabled. Keep the native sparse and vendor qualification boxes open until their required device runs pass. [Sparse implementation and results](https://github.com/ryancinsight/hephaestus/pull/568).
+
 - [ ] Run the [Metal sparse contract](crates/hephaestus-metal/tests/contract/sparse.rs) with `HEPHAESTUS_METAL_REQUIRE_DEVICE=1` and `HEPHAESTUS_WGPU_REQUIRE_DEVICE=1`. Compare valid sparse output with Host values and verify the invalid shape returns the expected typed error. Record the adapter and executed cases. See the [macOS evidence and checklist](docs/verification/macos/checklist.md).
 - [ ] Build a fresh external graph with Host plus WGPU, CUDA, ROCm, and Metal, enabling vendor features in their own supported environments. Confirm one Core device trait identity and one version of each exchanged Leto, Eunomia and Aequitas type. Validate feature-minimal and default modes.
 - [ ] Cross-check the open API workflow and board findings against current results. Validate candidate and baseline docs against their own Core graphs and preserve the distinction between incompatible API and a tool failure.
