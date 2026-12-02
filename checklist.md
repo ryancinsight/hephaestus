@@ -32,6 +32,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 - [ ] **v0.32.1** · Metal sparse and Host/provider graph.
 - [ ] **v0.32.2** · Adaptive-pool window arithmetic.
+  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at `97725c1e9afe`. Core, Host and WGSL checks passed. Keep this row open for required native GPU execution.
 - [ ] **v0.32.3** · Native HIP empty products.
 - [ ] **v0.32.4** · f64 roll and zero-rate stateful updates.
 - [ ] **v0.32.5** · API comparison and dependency floors.
