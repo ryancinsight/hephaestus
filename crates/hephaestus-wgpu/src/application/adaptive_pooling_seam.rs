@@ -3,20 +3,20 @@
 //! One thread per `(lane, out_idx)` pair (flat-dispatched over
 //! `lanes * out_len`, matching `interpolation_seam`'s dispatch shape)
 //! computes its own `[start, end)` window and reduces it directly — no
-//! shared state between threads. `mode` and `axis` bake into the generated
-//! WGSL at pipeline-cache-key granularity.
+//! shared state between threads. The reduction mode and required index width
+//! specialize the cached WGSL, with axis order packed in the strides.
 
 use std::any::TypeId;
 
 use eunomia::{Pod, Zeroable};
+use hephaestus_core::domain::adaptive_pooling::plan_adaptive_pooling_dispatch;
 use hephaestus_core::{
     AdaptivePoolingMode, AdaptivePoolingOps, BlockWidth, DialectScalar, HephaestusError, Result,
-    StridedView, Wgsl, validate_adaptive_pooling_shape,
+    StridedView, Wgsl,
 };
 
 use crate::application::bindings::BindGroupEntries;
-use crate::application::pipeline::{cached_pipeline, encode_compute_pass, workgroups};
-use crate::application::strided::{map_layout_err, to_i32, to_u32};
+use crate::application::pipeline::{cached_pipeline, encode_compute_pass};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
@@ -25,7 +25,7 @@ use crate::infrastructure::device::WgpuDevice;
 ///
 /// `in_strides`/`out_strides` use lanes `[axis, other]`; lanes `[2]`/`[3]`
 /// are unused padding. `offsets` is `[in_offset, out_offset, 0, 0]`.
-/// `params` is `[in_len, out_len, lanes, 0]`.
+/// `params` is `[in_len, out_len, work_items, 0]`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AdaptivePoolingMeta {
@@ -46,10 +46,20 @@ const WGSL_ADAPTIVE_POOLING_META: &str = r"struct AdaptivePoolingMeta {
 ";
 
 struct AdaptivePoolingKernel;
+struct WideAdaptivePoolingKernel;
+
+const NARROW_WINDOW: &str = r"
+fn adaptive_pool_window(out_idx: u32, in_len: u32, out_len: u32) -> vec2<u32> {
+    let upper = (out_idx + 1u) * in_len;
+    return vec2<u32>((upper - in_len) / out_len, (upper - 1u) / out_len + 1u);
+}
+";
+const WIDE_WINDOW: &str = include_str!("adaptive_pooling_seam/wide_window.wgsl");
 
 fn adaptive_pooling_shader<T: DialectScalar<Wgsl>>(
     width: BlockWidth,
     mode: AdaptivePoolingMode,
+    wide_windows: bool,
 ) -> String {
     let ty = T::TYPE_TOKEN;
     let reduce_body = match mode {
@@ -71,8 +81,14 @@ fn adaptive_pooling_shader<T: DialectScalar<Wgsl>>(
     let value = acc;"
         ),
     };
+    let window = if wide_windows {
+        WIDE_WINDOW
+    } else {
+        NARROW_WINDOW
+    };
     format!(
         r#"{meta}
+{window}
 @group(0) @binding(0) var<uniform> ameta: AdaptivePoolingMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
@@ -81,16 +97,16 @@ fn adaptive_pooling_shader<T: DialectScalar<Wgsl>>(
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let in_len = ameta.params.x;
     let out_len = ameta.params.y;
-    let lanes = ameta.params.z;
-    let total = lanes * out_len;
+    let total = ameta.params.z;
     if (gid.x >= total) {{
         return;
     }}
     let lane = gid.x / out_len;
     let out_idx = gid.x % out_len;
 
-    let start = out_idx * in_len / out_len;
-    let end = ((out_idx + 1u) * in_len + out_len - 1u) / out_len;
+    let bounds = adaptive_pool_window(out_idx, in_len, out_len);
+    let start = bounds.x;
+    let end = bounds.y;
     let in_base = i32(ameta.offsets.x) + i32(lane) * ameta.in_strides.y;
 
 {reduce_body}
@@ -123,55 +139,33 @@ where
         mode: AdaptivePoolingMode,
         output: StridedView<'_, WgpuBuffer<T>, 2>,
     ) -> Result<()> {
-        let in_layout = input.layout;
-        let out_layout = output.layout;
-        let (lanes, in_len, out_len) =
-            validate_adaptive_pooling_shape(axis, in_layout.shape(), out_layout.shape())?;
-
-        in_layout
-            .validate_storage_len(input.buffer.len)
-            .map_err(map_layout_err)?;
-        out_layout
-            .validate_storage_len(output.buffer.len)
-            .map_err(map_layout_err)?;
-        if !out_layout.is_injective().map_err(map_layout_err)? {
+        let Some(plan) = plan_adaptive_pooling_dispatch(
+            input.layout,
+            input.buffer.len,
+            output.layout,
+            output.buffer.len,
+            axis,
+        )?
+        else {
+            return Ok(());
+        };
+        let block_width = BlockWidth::DEFAULT;
+        let groups = plan.work_items.div_ceil(block_width.get());
+        let limit = device.inner().limits().max_compute_workgroups_per_dimension;
+        if groups > limit {
             return Err(HephaestusError::DispatchFailed {
-                message: "adaptive-pooling output layout must be non-overlapping".to_string(),
+                message: format!(
+                    "adaptive-pooling dispatch requires {groups} workgroups, device limit is {limit}"
+                ),
             });
         }
-        if lanes == 0 {
-            return Ok(());
-        }
-        let block_width = BlockWidth::DEFAULT;
-        let other = 1 - axis;
+        let wide_windows = plan.wide_windows();
 
-        let in_strides = in_layout.strides();
-        let out_strides = out_layout.strides();
         let meta = AdaptivePoolingMeta {
-            in_strides: [
-                to_i32(in_strides[axis], "input stride")?,
-                to_i32(in_strides[other], "input stride")?,
-                0,
-                0,
-            ],
-            out_strides: [
-                to_i32(out_strides[axis], "output stride")?,
-                to_i32(out_strides[other], "output stride")?,
-                0,
-                0,
-            ],
-            offsets: [
-                to_u32(in_layout.offset(), "input offset")?,
-                to_u32(out_layout.offset(), "output offset")?,
-                0,
-                0,
-            ],
-            params: [
-                to_u32(in_len, "input axis length")?,
-                to_u32(out_len, "output axis length")?,
-                to_u32(lanes, "dispatch size")?,
-                0,
-            ],
+            in_strides: [plan.input_strides[0], plan.input_strides[1], 0, 0],
+            out_strides: [plan.output_strides[0], plan.output_strides[1], 0, 0],
+            offsets: [plan.offsets[0], plan.offsets[1], 0, 0],
+            params: [plan.in_len, plan.out_len, plan.work_items, 0],
         };
 
         let meta_buffer =
@@ -183,21 +177,18 @@ where
         let pipeline = cached_pipeline(
             device,
             (
-                TypeId::of::<AdaptivePoolingKernel>(),
+                if wide_windows {
+                    TypeId::of::<WideAdaptivePoolingKernel>()
+                } else {
+                    TypeId::of::<AdaptivePoolingKernel>()
+                },
                 TypeId::of::<T>(),
                 block_width.get() * 2 + matches!(mode, AdaptivePoolingMode::Maximum) as u32,
             ),
             "hephaestus-adaptive-pooling",
-            || adaptive_pooling_shader::<T>(block_width, mode),
+            || adaptive_pooling_shader::<T>(block_width, mode, wide_windows),
         );
 
-        let total =
-            lanes
-                .checked_mul(out_len)
-                .ok_or_else(|| HephaestusError::InvalidConfiguration {
-                    message: "adaptive-pooling dispatch size overflows".to_string(),
-                })?;
-        let groups = workgroups(total, block_width)?;
         let mut entries = BindGroupEntries::with_capacity(3);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
@@ -233,5 +224,27 @@ where
         );
         device.queue().submit(Some(encoder.finish()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::naga::{
+        front::wgsl::parse_str,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    #[test]
+    fn adaptive_pooling_wgsl_validates_both_window_widths_and_modes() {
+        for wide in [false, true] {
+            for mode in [AdaptivePoolingMode::Average, AdaptivePoolingMode::Maximum] {
+                let shader = adaptive_pooling_shader::<f32>(BlockWidth::DEFAULT, mode, wide);
+                let module = parse_str(&shader).expect("valid adaptive-pooling WGSL");
+                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&module)
+                    .expect("core WGSL supports both window widths");
+            }
+        }
     }
 }

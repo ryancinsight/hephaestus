@@ -22,10 +22,12 @@
 //! two calls, one per spatial axis, exactly as `InterpolationOps`'s ADR
 //! documents for bilinear resampling.
 
-use eunomia::Pod;
+use eunomia::{Pod, Zeroable};
+use leto::Layout;
 
 use crate::domain::device::ComputeDevice;
 use crate::domain::error::{HephaestusError, Result};
+use crate::domain::strided::{map_layout_err, to_u32};
 use crate::domain::view::StridedView;
 
 /// Window reduction selected at the operation boundary.
@@ -67,12 +69,24 @@ pub trait AdaptivePoolingOps<D: ComputeDevice, T: Pod> {
 ///
 /// # Panics
 ///
-/// Never panics for `out_len >= 1`; the caller (validation) guarantees this.
+/// Panics if `out_len == 0` or a bound falls outside the `usize` range.
+/// Valid output indices (`out_idx < out_len`) always produce representable bounds.
 #[must_use]
 pub fn adaptive_window(out_idx: usize, out_len: usize, in_len: usize) -> (usize, usize) {
-    let start = out_idx * in_len / out_len;
-    let end = ((out_idx + 1) * in_len).div_ceil(out_len);
-    (start, end)
+    if let Some(upper) = out_idx
+        .checked_add(1)
+        .and_then(|next| next.checked_mul(in_len))
+    {
+        return ((upper - in_len) / out_len, upper.div_ceil(out_len));
+    }
+    let upper = (out_idx as u128 + 1) * in_len as u128;
+    let divisor = out_len as u128;
+    let start = (upper - in_len as u128) / divisor;
+    let end = upper.div_ceil(divisor);
+    (
+        usize::try_from(start).expect("adaptive window start fits for a valid output index"),
+        usize::try_from(end).expect("adaptive window end fits for a valid output index"),
+    )
 }
 
 /// Validate `axis`, `input_shape`, and `output_shape` for an adaptive-pooling
@@ -118,6 +132,98 @@ pub fn validate_adaptive_pooling_shape(
     Ok((input_shape[other], in_len, out_len))
 }
 
+/// Validated rank-2 accelerator geometry in device index widths.
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct AdaptivePoolingDispatch {
+    /// Input strides in `[resized_axis, lane_axis]` order.
+    pub input_strides: [i32; 2],
+    /// Output strides in `[resized_axis, lane_axis]` order.
+    pub output_strides: [i32; 2],
+    /// Input and output storage offsets.
+    pub offsets: [u32; 2],
+    /// Input extent along the resized axis.
+    pub in_len: u32,
+    /// Output extent along the resized axis.
+    pub out_len: u32,
+    /// Total logical output cells.
+    pub work_items: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<AdaptivePoolingDispatch>() == 36);
+
+impl AdaptivePoolingDispatch {
+    /// Whether the largest window numerator needs more than 32 bits.
+    #[must_use]
+    pub const fn wide_windows(&self) -> bool {
+        self.in_len.checked_mul(self.out_len).is_none()
+    }
+}
+
+/// Validate and pack adaptive-pooling accelerator operands once before dispatch.
+///
+/// Returns `None` when there are no lanes. The output layout must be injective.
+///
+/// # Errors
+///
+/// Returns a typed shape, storage, stride, or dispatch size error.
+#[doc(hidden)]
+pub fn plan_adaptive_pooling_dispatch(
+    input: &Layout<2>,
+    input_len: usize,
+    output: &Layout<2>,
+    output_len: usize,
+    axis: usize,
+) -> Result<Option<AdaptivePoolingDispatch>> {
+    let (lanes, in_len, out_len) =
+        validate_adaptive_pooling_shape(axis, input.shape(), output.shape())?;
+
+    input
+        .validate_storage_len(input_len)
+        .map_err(map_layout_err)?;
+    output
+        .validate_storage_len(output_len)
+        .map_err(map_layout_err)?;
+    if !output.is_injective().map_err(map_layout_err)? {
+        return Err(HephaestusError::DispatchFailed {
+            message: "adaptive-pooling output layout must be non-overlapping".to_string(),
+        });
+    }
+    if lanes == 0 {
+        return Ok(None);
+    }
+
+    let in_len = to_u32(in_len, "input axis length")?;
+    let out_len = to_u32(out_len, "output axis length")?;
+    let work_items = to_u32(lanes, "dispatch lane count")?
+        .checked_mul(out_len)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "adaptive-pooling work item count exceeds u32 range".to_string(),
+        })?;
+    let other = 1 - axis;
+    let strides = |layout: &Layout<2>, operand: &str| -> Result<[i32; 2]> {
+        let pair = [layout.strides()[axis], layout.strides()[other]];
+        let pack = |value| {
+            i32::try_from(value).map_err(|_| HephaestusError::DispatchFailed {
+                message: format!("{operand} stride {value} exceeds i32 range"),
+            })
+        };
+        Ok([pack(pair[0])?, pack(pair[1])?])
+    };
+    Ok(Some(AdaptivePoolingDispatch {
+        input_strides: strides(input, "input")?,
+        output_strides: strides(output, "output")?,
+        offsets: [
+            to_u32(input.offset(), "input offset")?,
+            to_u32(output.offset(), "output offset")?,
+        ],
+        in_len,
+        out_len,
+        work_items,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +255,42 @@ mod tests {
             let (start, end) = adaptive_window(i, 5, 2);
             assert!(end > start, "window {i} was empty: [{start}, {end})");
         }
+    }
+
+    #[test]
+    fn adaptive_window_keeps_exact_bounds_at_product_and_ceiling_edges() {
+        for (input, output, expected) in [
+            (65_536, 65_536, (65_535, 65_536)),
+            (65_535, 65_537, (65_534, 65_535)),
+            (usize::MAX, usize::MAX, (usize::MAX - 1, usize::MAX)),
+        ] {
+            assert_eq!(adaptive_window(output - 1, output, input), expected);
+        }
+    }
+
+    #[test]
+    fn adaptive_dispatch_uses_wide_windows_only_when_products_overflow() {
+        for (input, output, wide) in [(65_535, 65_537, false), (65_536, 65_536, true)] {
+            let input_layout = Layout::c_contiguous([input, 1]).expect("input layout");
+            let output_layout = Layout::c_contiguous([output, 1]).expect("output layout");
+            let plan =
+                plan_adaptive_pooling_dispatch(&input_layout, input, &output_layout, output, 0)
+                    .expect("valid dispatch")
+                    .expect("one lane");
+            assert_eq!(plan.wide_windows(), wide);
+            assert_eq!(usize::try_from(plan.work_items), Ok(output));
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn adaptive_dispatch_rejects_work_item_wraparound() {
+        let layout = Layout::c_contiguous([65_536, 65_536]).expect("layout");
+        assert!(matches!(
+            plan_adaptive_pooling_dispatch(&layout, 1usize << 32, &layout, 1usize << 32, 1),
+            Err(HephaestusError::InvalidConfiguration { message })
+                if message == "adaptive-pooling work item count exceeds u32 range"
+        ));
     }
 
     #[test]
