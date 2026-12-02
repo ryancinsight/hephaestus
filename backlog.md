@@ -1,5 +1,8 @@
 # Backlog — hephaestus
 
+[Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
+
+
 <a id="hephaestus-stable-qualification"></a>
 ## HEPHAESTUS-STABLE-QUALIFICATION — hephaestus stable-release qualification [patch] — todo
 - priority: verification; milestone: M-backend-parity; basis: `7c69a77ce628`.
