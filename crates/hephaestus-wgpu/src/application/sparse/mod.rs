@@ -6,6 +6,8 @@ mod seam;
 mod spmm;
 mod spmv;
 
+#[doc(hidden)]
+pub use batch::submit_prepared_sparse_batch_iter;
 pub use batch::{PreparedSparseDispatch, submit_prepared_sparse_batch};
 pub use matrix::GpuCsrMatrix;
 pub use seam::WgpuSparseOps;

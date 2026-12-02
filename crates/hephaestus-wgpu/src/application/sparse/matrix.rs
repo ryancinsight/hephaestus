@@ -21,7 +21,7 @@ impl<T: DialectScalar<Wgsl> + Pod + leto_ops::Scalar> GpuCsrMatrix<T> {
     ///
     /// # Errors
     ///
-    /// Returns an index-width or transfer failure.
+    /// Returns an index-width, staging allocation, or transfer failure.
     pub fn from_cpu(device: &WgpuDevice, cpu_matrix: &leto_ops::CsrMatrix<T>) -> Result<Self> {
         let (values, col_indices, row_ptr) = cpu_matrix.as_parts();
         let (nrows, ncols) = cpu_matrix.shape();
@@ -37,7 +37,7 @@ impl<T: DialectScalar<Wgsl> + Pod + leto_ops::Scalar> GpuCsrMatrix<T> {
     ///
     /// # Errors
     ///
-    /// Returns an index-width or transfer failure.
+    /// Returns an index-width, staging allocation, or transfer failure.
     pub fn from_parts(
         device: &WgpuDevice,
         values: &[T],
@@ -46,34 +46,14 @@ impl<T: DialectScalar<Wgsl> + Pod + leto_ops::Scalar> GpuCsrMatrix<T> {
         nrows: usize,
         ncols: usize,
     ) -> Result<Self> {
-        let col_indices_u32 = col_indices
-            .iter()
-            .map(|&j| {
-                u32::try_from(j).map_err(|_| HephaestusError::DispatchFailed {
-                    message: format!("CSR column index {j} exceeds u32 range"),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let row_ptr_u32 = row_ptr
-            .iter()
-            .map(|&r| {
-                u32::try_from(r).map_err(|_| HephaestusError::DispatchFailed {
-                    message: format!("CSR row pointer {r} exceeds u32 range"),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut indices = Vec::with_capacity(col_indices_u32.len() + row_ptr_u32.len());
-        indices.extend_from_slice(&col_indices_u32);
-        indices.extend_from_slice(&row_ptr_u32);
-
+        let indices = pack_indices(col_indices, row_ptr)?;
         let values_buf = device.upload(values)?;
         let indices_buf = device.upload(&indices)?;
 
         Ok(Self {
             values: values_buf,
             indices: indices_buf,
-            col_indices_len: col_indices_u32.len(),
+            col_indices_len: col_indices.len(),
             nrows,
             ncols,
         })
@@ -112,6 +92,25 @@ impl<T: DialectScalar<Wgsl> + Pod + leto_ops::Scalar> GpuCsrMatrix<T> {
     }
 }
 
+fn pack_indices(col_indices: &[usize], row_ptr: &[usize]) -> Result<Vec<u32>> {
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(col_indices.len() + row_ptr.len())
+        .map_err(|error| HephaestusError::AllocationFailed {
+            message: format!("CSR index staging allocation failed: {error}"),
+        })?;
+    for (part, kind) in [(col_indices, "column index"), (row_ptr, "row pointer")] {
+        for &index in part {
+            indices.push(
+                u32::try_from(index).map_err(|_| HephaestusError::DispatchFailed {
+                    message: format!("CSR {kind} {index} exceeds u32 range"),
+                })?,
+            );
+        }
+    }
+    Ok(indices)
+}
+
 impl<T> GpuCsrMatrix<T> {
     /// `(nrows, ncols)`.
     #[must_use]
@@ -140,5 +139,32 @@ impl<T> GpuCsrMatrix<T> {
 
     pub(crate) fn row_ptr_offset(&self) -> usize {
         self.col_indices_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_indices_pack_columns_then_row_offsets() {
+        let indices = pack_indices(&[2, 1, 3], &[0, 1, 1, 3]).expect("valid CSR indices");
+        assert_eq!(indices, [2, 1, 3, 0, 1, 1, 3]);
+        let empty = pack_indices(&[], &[0, 0]).expect("empty CSR row");
+        assert_eq!(empty, [0, 0]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sparse_indices_reject_unrepresentable_columns_and_offsets() {
+        for (columns, offsets, kind) in [
+            ([1_usize << 32], [0, 1], "column index"),
+            ([0], [0, 1_usize << 32], "row pointer"),
+        ] {
+            assert!(matches!(pack_indices(&columns, &offsets),
+                Err(HephaestusError::DispatchFailed { message })
+                    if message == format!("CSR {kind} 4294967296 exceeds u32 range")
+            ));
+        }
     }
 }
