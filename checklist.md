@@ -6,9 +6,9 @@
 
 Use the [recorded release baselines](gap_audit.md#incremental-release-baseline) and the repository's fetched default branch. Record pass, fail, blocked, or out of scope, with a reason, for each applicable row. A verification-only sprint can close at the current version.
 
-Implementation evidence at `9806978220c2` includes the Host suite, index-packing regressions, allocation measurements, and a fresh external candidate graph with CUDA and ROCm vendor features disabled. Keep the native sparse and vendor qualification boxes open until their required device runs pass. [Sparse implementation and results](https://github.com/ryancinsight/hephaestus/pull/568).
+Implementation evidence at `9806978220c2` includes the Host suite, index-packing regressions, allocation measurements, and a fresh external candidate graph with CUDA and ROCm vendor features disabled. Both native sparse cases passed on the required Metal runner, and the sparse PR merged in `26443d85825b`. The external vendor qualification box remains open. [Sparse implementation](https://github.com/ryancinsight/hephaestus/pull/568) · [Native Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46935781402).
 
-- [ ] Run the [Metal sparse contract](crates/hephaestus-metal/tests/contract/sparse.rs) with `HEPHAESTUS_METAL_REQUIRE_DEVICE=1` and `HEPHAESTUS_WGPU_REQUIRE_DEVICE=1`. Compare valid sparse output with Host values and verify the invalid shape returns the expected typed error. Record the adapter and executed cases. See the [macOS evidence and checklist](docs/verification/macos/checklist.md).
+- [x] Run the [Metal sparse contract](crates/hephaestus-metal/tests/contract/sparse.rs) with `HEPHAESTUS_METAL_REQUIRE_DEVICE=1` and `HEPHAESTUS_WGPU_REQUIRE_DEVICE=1`. Compare valid sparse output with Host values and verify the invalid shape returns the expected typed error. Record the adapter and executed cases. See the [macOS evidence and checklist](docs/verification/macos/checklist.md).
 - [ ] Build a fresh external graph with Host plus WGPU, CUDA, ROCm, and Metal, enabling vendor features in their own supported environments. Confirm one Core device trait identity and one version of each exchanged Leto, Eunomia and Aequitas type. Validate feature-minimal and default modes.
 - [ ] Cross-check the open API workflow and board findings against current results. Validate candidate and baseline docs against their own Core graphs and preserve the distinction between incompatible API and a tool failure.
 - [ ] Record which packages need a version change and which sprint exits are verification-only. If Host joins the 0.32 cohort, test migration from published Host 0.30.0 before recording the package target.
@@ -32,8 +32,9 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 - [ ] **v0.32.1** · Metal sparse and Host/provider graph.
 - [ ] **v0.32.2** · Adaptive-pool window arithmetic.
-  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at `97725c1e9afe`. Core, Host and WGSL checks passed. Keep this row open for required native GPU execution.
+  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at `97725c1e9afe`. Core, Host and WGSL checks passed. Hosted Metal passed. The ROCm run failed when API-comparison rustdoc could not resolve the new Core module, and the AMD hardware job was skipped. [Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260125) · [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260073).
 - [ ] **v0.32.3** · Native HIP empty products.
+  [Implementation PR #570](https://github.com/ryancinsight/hephaestus/pull/570) covers whole-buffer filling and strided zero-contraction dispatch. Core, Host, and ROCm adapterless tests passed. Keep the row open until the native AMD case passes.
 - [ ] **v0.32.4** · f64 roll and zero-rate stateful updates.
 - [ ] **v0.32.5** · API comparison and dependency floors.
 - [ ] **v0.32.6** · Long-axis CUDA reduction.
