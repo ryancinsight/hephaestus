@@ -67,56 +67,24 @@ pub(crate) fn checked_submit(
     label: &'static str,
     encoder: wgpu::CommandEncoder,
 ) -> Result<()> {
-    checked_submit_with_timeout(device, label, encoder, None).map(|_| ())
+    checked_submit_indexed(device, label, encoder).map(|_| ())
 }
 
 /// Submit `encoder` under scoped error detection, returning the submission's
 /// queue index so callers can wait on exactly this submission instead of
 /// draining the whole queue.
-pub(crate) fn checked_submit_with_timeout(
+pub(crate) fn checked_submit_indexed(
     device: &WgpuDevice,
     label: &'static str,
     encoder: wgpu::CommandEncoder,
-    timeout: Option<std::time::Duration>,
 ) -> Result<wgpu::SubmissionIndex> {
-    let out_of_memory = device
-        .inner()
-        .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let internal = device.inner().push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device
-        .inner()
-        .push_error_scope(wgpu::ErrorFilter::Validation);
-    let submission_index = device.queue().submit(Some(encoder.finish()));
-    let validation = validation.pop();
-    let internal = internal.pop();
-    let out_of_memory = out_of_memory.pop();
-
-    if let Some(timeout) = timeout {
-        device
-            .inner()
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission_index.clone()),
-                timeout: Some(timeout),
-            })
-            .map_err(|error| HephaestusError::DispatchFailed {
-                message: format!("{label} submission wait failed: {error}"),
-            })?;
-    }
-
-    // The bounded path has already completed the indexed submission and its
-    // error-scope callbacks, so these executor calls cannot extend its deadline.
-    if let Some(error) = [
-        moirai_executor::block_on(validation),
-        moirai_executor::block_on(internal),
-        moirai_executor::block_on(out_of_memory),
-    ]
-    .into_iter()
-    .flatten()
-    .next()
-    {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!("{label} submission failed: {error}"),
-        });
-    }
-    Ok(submission_index)
+    device
+        .scoped_operation(label, || Ok(device.queue().submit(Some(encoder.finish()))))
+        .map_err(|error| match error {
+            // Keep the existing command-submission error class for OOM.
+            HephaestusError::AllocationFailed { message } => {
+                HephaestusError::DispatchFailed { message }
+            }
+            error => error,
+        })
 }

@@ -47,6 +47,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [ ] **v0.32.8** · Feature and package baseline.
   Rust 1.95 passed 18 isolated workspace feature checks and 16 consumer probes. The staged Host 0.31.0 resolves one Core 0.32 with the published accelerators. Six released archive API checks passed locally, with ROCm checked in adapterless mode. WGPU now finalizes small L2 norms in the map kernel and uses a bounded benchmark wait. The required software Vulkan example and Host 0.31.0 registry receipt remain open.
 - [ ] **v0.32.9** · Baseline evidence review.
+  The [baseline review](backlog.md#v0329-baseline-review) records each sprint's evidence, remaining native qualification and the first Coeus operation list. WGPU submission and indexed waits now classify rejection separately from an elapsed wait. Local Rust 1.95 tests passed. Required-device execution of the ordered recovery fixture remains open.
 - [ ] **v0.32.10** · Partial provider upgrade and lockfile repair.
 
 ### v0.33

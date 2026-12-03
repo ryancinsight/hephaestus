@@ -31,7 +31,7 @@ impl WgpuDevice {
     ) -> Result<wgpu::Buffer> {
         let label = descriptor.label.unwrap_or("WGPU buffer");
         self.validate_buffer_size(descriptor.size, label)?;
-        self.buffer_operation(label, || Ok(self.device.create_buffer(descriptor)))
+        self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor)))
     }
 
     pub(super) fn allocate_storage(
@@ -49,7 +49,7 @@ impl WgpuDevice {
             mapped_at_creation: contents.is_some_and(|bytes| !bytes.is_empty()),
         })?;
         if let Some(bytes) = contents.filter(|bytes| !bytes.is_empty()) {
-            self.buffer_operation(label, || {
+            self.scoped_operation(label, || {
                 {
                     let mut mapped = buffer.get_mapped_range_mut(..).map_err(|error| {
                         HephaestusError::AllocationFailed {
@@ -74,7 +74,7 @@ impl WgpuDevice {
         Ok(buffer)
     }
 
-    pub(super) fn buffer_operation<T>(
+    pub(crate) fn scoped_operation<T>(
         &self,
         label: &str,
         operation: impl FnOnce() -> Result<T>,
@@ -84,7 +84,7 @@ impl WgpuDevice {
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = operation();
         // Locked wgpu 30's native backend returns ready(scope.error). Poll
-        // once rather than blocking a synchronous storage API on a changed
+        // once rather than blocking a synchronous provider API on a changed
         // provider contract. Pop every scope in reverse order before returning.
         // Native scope stacks and error routing are keyed by the current
         // thread; this synchronous closure never migrates between threads.
@@ -107,7 +107,7 @@ impl WgpuDevice {
             if outcome.is_pending() {
                 return Err(HephaestusError::DispatchFailed {
                     message: format!(
-                        "{label} violated the synchronous native buffer error-scope contract"
+                        "{label} violated the synchronous native error-scope contract"
                     ),
                 });
             }
@@ -146,7 +146,7 @@ mod tests {
                     let device = &device;
                     let barrier = &barrier;
                     scope.spawn(move || {
-                        let outcome = device.buffer_operation(label, || {
+                        let outcome = device.scoped_operation(label, || {
                             // Both threads hold all three scopes before either
                             // triggers a real WGPU descriptor validation error.
                             barrier.wait();
@@ -197,7 +197,7 @@ mod tests {
             }
             Err(error) => return Err(error),
         };
-        let result = device.buffer_operation("invalid allocation", || {
+        let result = device.scoped_operation("invalid allocation", || {
             Ok(device.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("invalid allocation"),
                 size: 4,

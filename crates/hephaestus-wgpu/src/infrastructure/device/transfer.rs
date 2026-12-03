@@ -170,7 +170,7 @@ impl WgpuDevice {
                 message: "WGPU transfer destination belongs to a different device".to_owned(),
             });
         }
-        self.buffer_operation("hephaestus-buffer-write", || {
+        self.scoped_operation("hephaestus-buffer-write", || {
             self.queue.write_buffer(buffer.raw(), offset, bytes);
             Ok(())
         })

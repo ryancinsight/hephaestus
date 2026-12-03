@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use hephaestus_core::{HephaestusError, Result};
 
-use super::{WgpuDevice, poll_failure};
+use super::WgpuDevice;
 
 /// Cancels a pending map or releases an active mapping before pooled staging
 /// storage can be recycled, including error and unwind exits.
@@ -78,7 +78,7 @@ impl WgpuDevice {
         // Acquire both owners before submission. If the callback is delivered
         // on another polling thread, its slot stays claimed until both exit.
         let (completion, callback) = self.map_completion_pool.acquire();
-        let submission = self.buffer_operation(label, || {
+        let submission = self.scoped_operation(label, || {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
@@ -90,12 +90,7 @@ impl WgpuDevice {
         let _mapping = MappingLifecycle(staging);
 
         let started = Instant::now();
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(timeout),
-            })
-            .map_err(|error| poll_failure(label, timeout, &error))?;
+        self.wait_for_queue(Some(submission), timeout, label)?;
         completion.wait(started, timeout, label)?;
 
         // Drop the mapped view before the mapping guard unmaps the buffer,

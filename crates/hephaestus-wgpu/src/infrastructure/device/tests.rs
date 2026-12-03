@@ -116,24 +116,8 @@ fn default_wait_deadline_is_the_production_constant() {
     assert_eq!(DEFAULT_DEVICE_WAIT, Duration::from_secs(30));
 }
 
-/// A default-path wait that cannot complete within its deadline must
-/// return the typed timeout instead of blocking, and must leave the device
-/// usable afterwards.
-///
-/// The deadline is driven to 1 ns rather than the device being made to
-/// hang: a hang reachable from a test is either a 30 s stall (outside the
-/// configured budget) or an infinite kernel (a TDR the host would have to
-/// recover from). What is exercised instead is a real, genuinely slower
-/// submission — half a gibibyte of queued device-to-device copy traffic,
-/// which no shipping device completes in under a microsecond, so the
-/// margin over the deadline is five orders of magnitude and the outcome
-/// does not depend on scheduling.
+/// Inject poll outcomes directly so the error assertions hold on any host.
 fn poll_failure_maps_a_timeout_to_its_own_variant() {
-    // The mapping is the part that can regress silently: a caller
-    // branching on `DeviceWaitTimeout` stops seeing elapsed deadlines the
-    // moment this collapses back into `TransferFailed`. It is a pure
-    // function of the poll error, so it is pinned here without a device —
-    // deterministically, on every adapter and in every CI job.
     let deadline = Duration::from_millis(250);
     match poll_failure("probe context", deadline, &wgpu::PollError::Timeout) {
         HephaestusError::DeviceWaitTimeout {
@@ -148,6 +132,10 @@ fn poll_failure_maps_a_timeout_to_its_own_variant() {
         }
         other => panic!("a poll timeout must be its own variant, got {other:?}"),
     }
+    assert!(matches!(
+        poll_failure("probe context", deadline, &wgpu::PollError::WrongSubmissionIndex(2, 1)),
+        HephaestusError::TransferFailed { message } if message.contains("probe context")
+    ));
 }
 
 fn an_overrun_default_wait_is_typed_and_leaves_the_device_usable() {
