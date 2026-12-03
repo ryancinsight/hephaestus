@@ -1,10 +1,12 @@
 pub use hephaestus_core::{MaxOp, MinOp, ProdOp, SumOp};
 
 mod axis;
+mod axis_shader;
 mod full;
 mod mean;
 mod named;
 mod plan;
+mod program;
 mod shaders;
 
 #[cfg(test)]
@@ -16,10 +18,9 @@ pub use named::{
     max_axis, max_axis_into, min_axis, min_axis_into, prod_axis, prod_axis_into, sum_axis,
     sum_axis_into,
 };
-pub(crate) use plan::{
-    axis_len, launch_axis_dispatch, plan_axis_reduction_dispatch, reject_empty_axis,
-};
-pub(crate) use shaders::{axis_reduction_shader_source, mean_axis_shader_source, shader_source};
+pub(crate) use plan::{axis_len, reject_empty_axis};
+pub(crate) use program::{AxisProgram, prepare_axis_program};
+pub(crate) use shaders::shader_source;
 
 #[cfg(test)]
 mod tests;
