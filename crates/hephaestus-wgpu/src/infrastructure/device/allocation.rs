@@ -1,4 +1,7 @@
-use futures::FutureExt;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use hephaestus_core::{HephaestusError, Result};
 
 use super::WgpuDevice;
@@ -85,11 +88,11 @@ impl WgpuDevice {
         // provider contract. Pop every scope in reverse order before returning.
         // Native scope stacks and error routing are keyed by the current
         // thread; this synchronous closure never migrates between threads.
-        let validation = validation.pop().now_or_never();
-        let internal = internal.pop().now_or_never();
-        let out_of_memory = out_of_memory.pop().now_or_never();
+        let validation = poll_scope(validation);
+        let internal = poll_scope(internal);
+        let out_of_memory = poll_scope(out_of_memory);
         for outcome in [out_of_memory, internal, validation] {
-            if let Some(Some(error)) = outcome {
+            if let Poll::Ready(Some(error)) = outcome {
                 return Err(match error {
                     wgpu::Error::OutOfMemory { .. } => HephaestusError::AllocationFailed {
                         message: format!("{label}: {error}"),
@@ -101,7 +104,7 @@ impl WgpuDevice {
                     }
                 });
             }
-            if outcome.is_none() {
+            if outcome.is_pending() {
                 return Err(HephaestusError::DispatchFailed {
                     message: format!(
                         "{label} violated the synchronous native buffer error-scope contract"
@@ -111,6 +114,12 @@ impl WgpuDevice {
         }
         result
     }
+}
+
+fn poll_scope(scope: wgpu::ErrorScopeGuard) -> Poll<Option<wgpu::Error>> {
+    pin!(scope.pop())
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
 }
 
 #[cfg(test)]
