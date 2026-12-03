@@ -48,12 +48,12 @@ jobs:
   # Atlas ATLAS-SEMVER-GATE-FLEETWIDE-2026-08-28.
   semver:
     name: SemVer gate
-    uses: ryancinsight/atlas/.github/workflows/semver-gate.yml@6808fcd7390ffecea09a50d5e295a2730a9c3c4a
+    uses: ryancinsight/atlas/.github/workflows/semver-gate.yml@597d18ada0ae528a04b19b42bd2b34a23d92a7f4
     with:
-      # ROCm's all-feature comparison runs in rocm.yml with its Linux SDK.
+      # ROCm and Compute need the Linux ROCm SDK for their all-feature API.
       package: hephaestus-core,hephaestus-cuda,hephaestus-host,hephaestus-metal,hephaestus-wgpu
       rust-toolchain: 1.97.0
-      atlas-ref: 6808fcd7390ffecea09a50d5e295a2730a9c3c4a
+      atlas-ref: 597d18ada0ae528a04b19b42bd2b34a23d92a7f4
     permissions:
       contents: read
 
