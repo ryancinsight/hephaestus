@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "eunomia",
  "hephaestus-conformance",
