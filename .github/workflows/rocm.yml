@@ -3,9 +3,9 @@ name: ROCm Backend
 on:
   push:
     branches: [master]
-    paths: ["crates/hephaestus-rocm/**", "crates/hephaestus-core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rocm.yml"]
+    paths: ["crates/hephaestus/**", "crates/hephaestus-rocm/**", "crates/hephaestus-core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rocm.yml"]
   pull_request:
-    paths: ["crates/hephaestus-rocm/**", "crates/hephaestus-core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rocm.yml"]
+    paths: ["crates/hephaestus/**", "crates/hephaestus-rocm/**", "crates/hephaestus-core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rocm.yml"]
   workflow_dispatch:
     inputs:
       run_hardware:
@@ -26,6 +26,7 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: 1.95.0
+  API_RUSTDOC_TOOLCHAIN: nightly-2026-08-01
   ROCM_IMAGE: rocm/dev-ubuntu-24.04:7.2.4
 
 # Cargo.lock owns provider identity in every backend lane. Do not replace its
@@ -48,7 +49,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ryancinsight/atlas
-          ref: 7a5a1036973b81dee0e20321942ce0c7e2bf9f9b
+          ref: 597d18ada0ae528a04b19b42bd2b34a23d92a7f4
           path: atlas
           persist-credentials: false
 
@@ -56,13 +57,12 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
         with:
-          tool: cargo-semver-checks@0.49.0
+          tool: cargo-semver-checks@0.51.0
           checksum: true
 
       - name: Build and test in the AMD ROCm development image
         env:
           API_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
-          API_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -82,7 +82,7 @@ jobs:
           fi
           docker run --rm --network host \
             "${api_mount[@]}" \
-            --env API_BASE --env API_HEAD \
+            --env API_BASE --env API_RUSTDOC_TOOLCHAIN \
             --env "RUST_TOOLCHAIN=${RUST_TOOLCHAIN}" \
             --volume "${GITHUB_WORKSPACE}:/workspace" \
             --workdir /workspace/hephaestus \
@@ -109,14 +109,24 @@ jobs:
               cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-rocm --features rocm,decomposition --no-deps --locked
               if [ -n "$API_BASE" ]; then
                 rustup toolchain install 1.97.0 --profile minimal
+                rustup toolchain install "$API_RUSTDOC_TOOLCHAIN" --profile minimal
                 git config --global --add safe.directory /workspace/hephaestus
-                python3 /workspace/atlas/scripts/atlas_semver_locked.py \
-                  --repo /workspace/hephaestus --base "$API_BASE" --head "$API_HEAD" \
-                  --package hephaestus-rocm --toolchain 1.97.0 \
-                  --report /workspace/semver-rocm.json
-                cat /workspace/semver-rocm.json
+                # Compare the same merge candidate that the SDK tests just built.
+                printf "Candidate: %s\n\n" "$(git rev-parse HEAD)" > /workspace/semver-rocm.md
+                RUSTUP_TOOLCHAIN=1.97.0 python3 /workspace/atlas/scripts/atlas_semver_pr.py \
+                  --repo /workspace/hephaestus --base "$API_BASE" \
+                  --package hephaestus-rocm,hephaestus-compute \
+                  --rustdoc-toolchain "$API_RUSTDOC_TOOLCHAIN" --strict \
+                  --summary /workspace/semver-rocm.md
               fi
             '
+
+      - name: Publish the locked API comparison summary
+        if: always() && github.event_name == 'pull_request'
+        run: |
+          if [[ -f semver-rocm.md ]]; then
+            cat semver-rocm.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   rocm-hardware:
     name: AMD hardware contracts

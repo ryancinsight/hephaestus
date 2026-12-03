@@ -59,8 +59,7 @@ mnemosyne-memory = [
 ## Portable compute backend over `wgpu`. The only backend with no vendor
 ## toolkit requirement, so it is the usual starting point.
 wgpu = ["dep:hephaestus-wgpu"]
-## NVIDIA backend. Requires a CUDA toolkit at build time for headers; the
-## driver is still loaded dynamically at runtime.
+## NVIDIA backend. Loads the CUDA driver and compiler dynamically at runtime.
 cuda = ["dep:hephaestus-cuda", "hephaestus-cuda/cuda"]
 ## AMD backend. Requires the HIP system libraries at build time.
 rocm = ["dep:hephaestus-rocm", "hephaestus-rocm/rocm"]
