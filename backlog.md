@@ -62,9 +62,9 @@ v0.32.0 is the published baseline for the five listed providers. Start at v0.32.
 | v0.32.2 | Core, Host, WGPU/Metal, CUDA, ROCm, Conformance. Repair adaptive-pooling arithmetic inside the existing contract. | Both `65536 → 65536` and `65535 → 65537` last-window cases match a widened oracle or return the contract's documented typed rejection before writes. Exercise a nearby valid case and average/max modes. |
 | v0.32.3 | ROCm, Host, Conformance. Set the empty-sum result for nonempty single and batched matrix outputs. | On Linux AMD, `K=0` produces zeros without reading empty operands. Contiguous and sentinel-filled strided outputs preserve padding. Zero rows/columns and batch dimensions retain their defined behavior. |
 | v0.32.4 | Core, Host, CUDA, ROCm, Conformance. Verify f64 n-D roll plus f32/f64 zero-rate stateful constructor and device behavior. | Cover negative/oversized shifts, contiguous and strided views, and zero/negative/nonfinite learning rates. Check output and state changes against the operation's oracle on claimed lanes. |
-| v0.32.5 | Core, Host, Compute, ROCm. [PR #573](https://github.com/ryancinsight/hephaestus/pull/573) consolidates the locked API comparison in [Atlas #890](https://github.com/ryancinsight/atlas/pull/890). | Local replay distinguishes an API finding (100) from failed resolution (101) and resolves a newly imported Core item with isolated targets. Rust 1.95 verifies the exact Leto and Leto Ops 0.52.0 floor. Hosted SDK verification of both crates and the new Core import remains open. |
+| v0.32.5 | Core, Host, Compute, ROCm. [PR #573](https://github.com/ryancinsight/hephaestus/pull/573) consolidates the locked API comparison in [Atlas #890](https://github.com/ryancinsight/atlas/pull/890). | Merged. The hosted gate compared all five regular crates. The SDK compared ROCm and Compute on the verifier, pooling and roll PRs. Rust 1.95 verified the Leto and Leto Ops 0.52.0 floor. |
 | v0.32.6 | CUDA and Coeus. [PR #574](https://github.com/ryancinsight/hephaestus/pull/574) shares CUDA axis planning, specializes long f32/f64 sums and means, and bounds partial storage. | Local planner and generated CUDA C++ replay passed. Run the same-adapter baseline/candidate comparison for short, dense scalar, long contiguous and strided inputs. Verify prepared and eager-plus-readback timings separately and retain a kernel-only measurement. |
-| v0.32.7 | WGPU/Metal, CUDA, ROCm, Core. Review readback and driver-lifetime regressions, including timeout or delayed completion, transfer padding and in-flight ownership. | Required-device runs prove independent readback contents under contention, safe reuse after errors, unchanged destination on typed rejection, and correct odd-size transfer data. Repeat warm allocation accounting. |
+| v0.32.7 | WGPU/Metal, CUDA, ROCm and Core. Share bounded staging readback between ordinary transfers and hybrid decomposition. Qualify backend resource teardown. | Native WGPU/Metal must verify contended independent packed reads, typed rejection with unchanged destinations, bounded callback delivery, and warm staging reuse. CUDA must exercise final context-owner release, context restoration and reacquisition. ROCm must qualify buffer and module lifetime on native HIP, including in-flight work and thread-current device behavior. |
 | v0.32.8 | All Rust packages. Verify minimal/default feature and currently published package compatibility. | Build isolated Host plus accelerator combinations against the selected registry versions. Compare each affected package with its own released API and run portable WGPU prepared-map-reduction to completion. |
 | v0.32.9 | All Rust packages. Review baseline evidence and queue recovery scenarios for the next patch. | Collect v0.32.1–v0.32.8 evidence, hardware blockers, remaining contract risks and the first reviewed Coeus operation list. |
 | v0.32.10 | All Rust packages. Rehearse a partial provider upgrade before closing the baseline line. | A clean external fixture detects the incompatible mixed Core graph, and the documented coordinated update restores one Core identity and passes the same sparse or transfer case. Record the selected release and registry receipts for changed packages. |
@@ -1133,12 +1133,12 @@ status ledger that stood here is program history; recover any entry with
 - Next step: compare the candidate with published 0.28.0 and verify the ordered releases.
 
 <a id="heph-semver-pr-pin"></a>
-## HEPH-SEMVER-PR-PIN — Report pull-request SemVer results by crate [verification] — in progress
+## HEPH-SEMVER-PR-PIN — Report pull-request SemVer results by crate [verification] — done
 
 - basis: 53ffe514f3ab68afec037195ca2ac625f88cdc11; priority: verification; milestone: M-compute-contracts; needs: none; scope: `.github/workflows/ci.yml`.
 - The former comparison reported a dependency-resolution error as a required version bump in [PR #545](https://github.com/ryancinsight/hephaestus/pull/545). Both workflow pins now select the Atlas PR verifier with isolated, locked rustdoc builds.
 - Local verification with cargo-semver-checks 0.51.0 reported a deliberately removed function as a version update (100) and an unresolved provider as an execution failure (101). Core, CUDA, Host, Metal and WGPU also produced verdicts in a macOS comparison against the unchanged API.
-- Acceptance: hosted PR CI reports one comparison result or a tool failure per selected crate. See [ATLAS-PUB-013](../../backlog.md#atlas-pub-013) and [the registry-baseline work](#heph-semver-baseline-028).
+- Hosted [PR #573 CI](https://github.com/ryancinsight/hephaestus/actions/runs/47127306582) returned a comparison verdict for all five packages. See [ATLAS-PUB-013](../../backlog.md#atlas-pub-013) and [the registry-baseline work](#heph-semver-baseline-028).
 
 <a id="heph-leto-floor"></a>
 ## HEPH-LETO-FLOOR — Qualify the Leto dependency floor [verification] — done
@@ -1148,12 +1148,12 @@ status ledger that stood here is program history; recover any entry with
 - The same graph resolves Aequitas 0.5.0, Eunomia 0.12.1, Moirai Sync 0.12.0 and Themis Topology 0.11.5 from crates.io. Older Git floors 0.46.1 and 0.47.0 are outside the current requirements.
 
 <a id="heph-rocm-api-compare-pin"></a>
-## HEPH-ROCM-API-COMPARE-PIN — Qualify the ROCm and Compute SDK API comparison [verification] — in progress
+## HEPH-ROCM-API-COMPARE-PIN — Qualify the ROCm and Compute SDK API comparison [verification] — done
 
 - basis: c18d8e936be6; priority: verification; milestone: M-compute-contracts; needs: Linux ROCm SDK; scope: `.github/workflows/rocm.yml`.
 - The former verifier reused baseline Core build output on the candidate side. An unresolved Core import blocked the API step after the SDK tests passed in [PR #546](https://github.com/ryancinsight/hephaestus/pull/546) and [PR #569](https://github.com/ryancinsight/hephaestus/pull/569).
 - The SDK lane now uses the same Atlas PR verifier with strict mode. It builds all features against each side’s own Core and lock and keeps the version class enforced. Compute joins the SDK comparison because its full feature surface enables ROCm.
-- Acceptance: the hosted SDK lane reports results for both crates. Replay a candidate such as [PR #569](https://github.com/ryancinsight/hephaestus/pull/569) that introduces a Core item imported by ROCm. The API step must resolve that item from the candidate. AMD device qualification remains tracked with the affected backend sprint.
+- The [pooling replay](https://github.com/ryancinsight/hephaestus/actions/runs/47127384602) and [roll replay](https://github.com/ryancinsight/hephaestus/actions/runs/47127556538) resolved their new Core imports and produced verdicts for ROCm and Compute. AMD device qualification remains tracked with each affected backend sprint.
 
 <a id="heph-adaptive-pool-window-wrap"></a>
 

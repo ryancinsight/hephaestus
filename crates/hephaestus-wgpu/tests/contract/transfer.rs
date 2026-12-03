@@ -88,3 +88,53 @@ fn transfer_subranges_preserve_bytes_on_rejection() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn transfer_reads_reject_foreign_and_destroyed_buffers_without_mutation() -> Result<()> {
+    let Some(device) = device_or_skip() else {
+        return Ok(());
+    };
+    let other = WgpuDevice::try_default("foreign transfer source")?;
+    let host = [11_u32, 13, 17];
+    let foreign = other.upload(&host)?;
+    let destroyed = device.upload(&host)?;
+    destroyed.raw().destroy();
+
+    let mut target = [47; 3];
+    let mut subrange = [53; 2];
+    for (source, reason) in [(&foreign, "different device"), (&destroyed, "destroyed")] {
+        for result in [
+            device.download(source, &mut target),
+            device.download_sub_buffer(source, 1, &mut subrange),
+        ] {
+            match result {
+                Err(HephaestusError::DispatchFailed { message }) => {
+                    assert!(message.contains(reason), "{message}");
+                }
+                other => panic!("expected a typed readback rejection, got {other:?}"),
+            }
+            assert_eq!(target, [47; 3]);
+            assert_eq!(subrange, [53; 2]);
+        }
+    }
+    let valid = device.upload(&host)?;
+    device.download(&valid, &mut target)?;
+    assert_eq!(target, host);
+    Ok(())
+}
+
+#[test]
+fn transfer_subrange_reads_skip_alignment_prefix_and_padding() -> Result<()> {
+    let Some(device) = device_or_skip() else {
+        return Ok(());
+    };
+    let host = [3_u8, 5, 7, 11, 13, 17, 19];
+    let source = device.upload(&host)?;
+    for (offset, expected) in [(1, &host[1..4]), (2, &host[2..7]), (6, &host[6..])] {
+        let mut output = [0; 7];
+        device.download_sub_buffer(&source, offset, &mut output[..expected.len()])?;
+        assert_eq!(&output[..expected.len()], expected);
+        assert!(output[expected.len()..].iter().all(|&value| value == 0));
+    }
+    Ok(())
+}
