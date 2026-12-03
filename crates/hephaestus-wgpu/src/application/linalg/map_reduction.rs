@@ -427,23 +427,29 @@ impl<T> PreparedL2Norm<T> {
     ///
     /// Returns an error if command encoding or submission fails.
     pub fn dispatch(&self, device: &WgpuDevice) -> Result<()> {
-        let Some(finish) = &self.finish else {
+        if self.finish.is_none() && self.mapped.pass.is_some() {
             return self.mapped.dispatch(device, "hephaestus-prepared-l2-norm");
-        };
-        validate_buffer_owner(&finish.output, device, "L2 norm")?;
+        }
+        validate_buffer_owner(self.output(), device, "L2 norm")?;
         let mut encoder = device
             .inner()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hephaestus-prepared-l2-norm"),
             });
-        self.mapped.encode(&mut encoder)?;
-        encode_compute_pass(
-            &mut encoder,
-            &finish.pipeline,
-            &finish.bind_group,
-            1,
-            "hephaestus-prepared-l2-norm-sqrt",
-        );
+        if let Some(finish) = &self.finish {
+            self.mapped.encode(&mut encoder)?;
+            encode_compute_pass(
+                &mut encoder,
+                &finish.pipeline,
+                &finish.bind_group,
+                1,
+                "hephaestus-prepared-l2-norm-sqrt",
+            );
+        } else {
+            // Reset the output on every empty dispatch, including after a
+            // caller writes to the retained buffer between dispatches.
+            encoder.clear_buffer(self.output().raw(), 0, None);
+        }
         checked_submit(device, "hephaestus-prepared-l2-norm", encoder)
     }
 
@@ -512,7 +518,9 @@ where
     T: L2NormScalar,
 {
     let prepared = prepare_norm_l2(device, view)?;
-    prepared.dispatch(device)?;
+    if prepared.mapped.pass.is_some() {
+        prepared.dispatch(device)?;
+    }
     Ok(match prepared.finish {
         Some(finish) => finish.output,
         None => prepared.mapped.into_output(),

@@ -45,7 +45,9 @@ fn verify_prepared(
     let norm = prepare_norm_l2(device, lhs_view)?;
     let original_output = norm.output().raw().clone();
     for value in [3.0, 4.0] {
-        if length != 0 {
+        if length == 0 {
+            device.write_buffer(norm.output(), &[value])?;
+        } else {
             host.fill(value);
             device.write_buffer(&lhs, &host)?;
         }
