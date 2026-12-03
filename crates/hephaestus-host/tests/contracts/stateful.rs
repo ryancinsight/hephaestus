@@ -6,5 +6,7 @@ use hephaestus_host::{HostDevice, HostStatefulUpdateOps};
 
 #[test]
 fn host_satisfies_the_stateful_update_contract() {
-    assert_stateful_update_contract::<_, _, f32>(&HostDevice::new(), &HostStatefulUpdateOps);
+    let device = HostDevice::new();
+    assert_stateful_update_contract::<_, _, f32>(&device, &HostStatefulUpdateOps);
+    assert_stateful_update_contract::<_, _, f64>(&device, &HostStatefulUpdateOps);
 }

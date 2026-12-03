@@ -177,7 +177,7 @@ pub(crate) enum PipelineKey {
     },
     Roll {
         scalar: TypeId,
-        width: u32,
+        rank: usize,
     },
     Tile {
         scalar: TypeId,

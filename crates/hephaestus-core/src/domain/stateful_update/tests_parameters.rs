@@ -62,14 +62,36 @@ fn rejects_nonfinite_and_out_of_domain_parameters() {
     );
 }
 
+fn assert_learning_rate_domain<T: crate::UpdateWidth>() {
+    for rate in [0.0, -0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let lr = T::from_f32(rate);
+        let beta = T::from_f32(0.9);
+        let eps = T::from_f32(1.0e-8);
+        let results = [
+            SgdParameters::<T>::new(lr, beta).map(|_| ()),
+            AdamParameters::<T>::new(lr, beta, T::from_f32(0.999), eps, 1).map(|_| ()),
+            AdamWParameters::<T>::new(lr, beta, T::from_f32(0.999), eps, T::from_f32(0.01), 1)
+                .map(|_| ()),
+            RmsPropParameters::<T>::new(lr, beta, eps).map(|_| ()),
+            AdaGradParameters::<T>::new(lr, eps).map(|_| ()),
+        ];
+        for result in results {
+            if rate == 0.0 {
+                result.expect("zero learning rate");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HephaestusError::InvalidConfiguration { .. })
+                ));
+            }
+        }
+    }
+}
+
 #[test]
-fn all_rules_accept_zero_learning_rate() {
-    SgdParameters::<f32>::new(0.0, 0.9).expect("zero-rate SGD parameters");
-    AdamParameters::<f32>::new(0.0, 0.9, 0.999, 1.0e-8, 1).expect("zero-rate Adam parameters");
-    AdamWParameters::<f32>::new(0.0, 0.9, 0.999, 1.0e-8, 0.01, 1)
-        .expect("zero-rate AdamW parameters");
-    RmsPropParameters::<f32>::new(0.0, 0.9, 1.0e-8).expect("zero-rate RMSProp parameters");
-    AdaGradParameters::<f32>::new(0.0, 1.0e-8).expect("zero-rate AdaGrad parameters");
+fn all_rules_accept_zero_and_reject_negative_or_nonfinite_rates() {
+    assert_learning_rate_domain::<f32>();
+    assert_learning_rate_domain::<f64>();
 }
 
 #[test]
@@ -113,16 +135,6 @@ fn f64_rejects_nonfinite_and_out_of_domain_parameters() {
         AdamWParameters::<f64>::new(0.1, 0.9, 0.999, 1.0e-8, -0.1, 1),
         "AdamW parameter weight_decay must be nonnegative, got -0.1",
     );
-}
-
-#[test]
-fn f64_rules_accept_zero_learning_rate() {
-    SgdParameters::<f64>::new(0.0, 0.9).expect("zero-rate f64 SGD parameters");
-    AdamParameters::<f64>::new(0.0, 0.9, 0.999, 1.0e-8, 1).expect("zero-rate f64 Adam parameters");
-    AdamWParameters::<f64>::new(0.0, 0.9, 0.999, 1.0e-8, 0.01, 1)
-        .expect("zero-rate f64 AdamW parameters");
-    RmsPropParameters::<f64>::new(0.0, 0.9, 1.0e-8).expect("zero-rate f64 RMSProp parameters");
-    AdaGradParameters::<f64>::new(0.0, 1.0e-8).expect("zero-rate f64 AdaGrad parameters");
 }
 
 #[test]

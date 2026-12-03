@@ -23,6 +23,10 @@ use super::device::ComputeDevice;
 use super::error::{HephaestusError, Result};
 use super::view::StridedView;
 
+/// Packed launch planning for accelerator roll providers.
+#[doc(hidden)]
+pub mod device;
+
 /// Device-neutral n-D circular shift.
 ///
 /// Implementors are zero-sized per-backend markers, so a bound of
