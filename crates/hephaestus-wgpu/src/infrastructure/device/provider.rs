@@ -1,6 +1,6 @@
 //! hephaestus-core provider trait implementations.
 
-use super::{WgpuDevice, device_wait_deadline, poll_failure};
+use super::{WgpuDevice, device_wait_deadline};
 use crate::infrastructure::buffer::WgpuBuffer;
 use core::marker::PhantomData;
 use eunomia::Pod;
@@ -105,14 +105,11 @@ impl ComputeDevice for WgpuDevice {
         // Wait on this copy's own submission index; a whole-queue
         // `synchronize` would also drain every unrelated prior submission.
         let submission_index = stream.submit_indexed()?;
-        let deadline = device_wait_deadline();
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission_index),
-                timeout: Some(deadline),
-            })
-            .map_err(|error| poll_failure("copy_buffer submission wait", deadline, &error))?;
-        Ok(())
+        self.wait_for_queue(
+            Some(submission_index),
+            device_wait_deadline(),
+            "copy_buffer submission wait",
+        )
     }
 
     fn topology(&self) -> Option<&themis::GpuTopology> {
@@ -120,14 +117,7 @@ impl ComputeDevice for WgpuDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
-        let deadline = device_wait_deadline();
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(deadline),
-            })
-            .map_err(|error| poll_failure("device synchronize", deadline, &error))?;
-        Ok(())
+        self.wait_for_queue(None, device_wait_deadline(), "device synchronize")
     }
 }
 
