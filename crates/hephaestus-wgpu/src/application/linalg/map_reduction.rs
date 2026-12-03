@@ -13,6 +13,7 @@ use leto::Layout;
 use crate::application::elementwise::SqrtOp;
 use crate::application::elementwise::unary::unary_pipeline;
 use crate::application::pipeline::{cached_pipeline, encode_compute_pass, workgroups};
+use crate::application::prepared::{checked_bind_group, checked_submit, validate_buffer_owner};
 use crate::application::reduction::{MaxOp, PreparedReduction, SumOp, prepare_reduction};
 use crate::application::strided::{
     StridedMeta, StridedOperand, map_layout_err, pad_shape, pad_strides, to_u32,
@@ -21,7 +22,7 @@ use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 use crate::infrastructure::pool::PooledBuffer;
 
-struct MapReductionKernel<Op>(PhantomData<Op>);
+struct MapReductionKernel<Op, const ROOT: bool>(PhantomData<Op>);
 
 mod shader;
 
@@ -73,23 +74,27 @@ impl L2NormScalar for f32 {}
 
 impl L2NormScalar for f64 {}
 
-struct PreparedMapReduction<T> {
-    pipeline: Option<wgpu::ComputePipeline>,
-    bind_group: Option<wgpu::BindGroup>,
+struct MapPass {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
     groups: u32,
+    _meta_buffer: PooledBuffer,
+}
+
+struct PreparedMapReduction<T> {
+    pass: Option<MapPass>,
     partial: WgpuBuffer<T>,
     reduction: Option<PreparedReduction<T>>,
-    _meta_buffer: Option<PooledBuffer>,
 }
 
 impl<T> PreparedMapReduction<T> {
     fn encode(&self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
-        if let (Some(pipeline), Some(bind_group)) = (&self.pipeline, &self.bind_group) {
+        if let Some(pass) = &self.pass {
             encode_compute_pass(
                 encoder,
-                pipeline,
-                bind_group,
-                self.groups,
+                &pass.pipeline,
+                &pass.bind_group,
+                pass.groups,
                 "hephaestus-prepared-map-reduction",
             );
         }
@@ -100,12 +105,15 @@ impl<T> PreparedMapReduction<T> {
     }
 
     fn dispatch(&self, device: &WgpuDevice, label: &'static str) -> Result<()> {
+        validate_buffer_owner(&self.partial, device, label)?;
+        if self.pass.is_none() {
+            return Ok(());
+        }
         let mut encoder = device
             .inner()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         self.encode(&mut encoder)?;
-        device.queue().submit(Some(encoder.finish()));
-        Ok(())
+        checked_submit(device, label, encoder)
     }
 
     fn output(&self) -> &WgpuBuffer<T> {
@@ -126,20 +134,20 @@ fn prepare_map_reduction<Op, T, const N: usize>(
     device: &WgpuDevice,
     a: StridedOperand<'_, T, N>,
     b: StridedOperand<'_, T, N>,
+    square_root: bool,
 ) -> Result<PreparedMapReduction<T>>
 where
     Op: MapReductionOp,
     T: DialectScalar<Wgsl> + Pod + OpIdentity<Op::ReduceOp> + IdentityToken<Op::ReduceOp, Wgsl>,
 {
+    validate_buffer_owner(a.buffer, device, "map reduction")?;
+    validate_buffer_owner(b.buffer, device, "map reduction")?;
     let len = a.layout.checked_size().map_err(map_layout_err)?;
     if len == 0 {
         return Ok(PreparedMapReduction {
-            pipeline: None,
-            bind_group: None,
-            groups: 0,
+            pass: None,
             partial: device.upload(&[T::IDENTITY])?,
             reduction: None,
-            _meta_buffer: None,
         });
     }
 
@@ -171,45 +179,41 @@ where
             to_u32(len, "dispatch size")?,
         ],
     };
-    let pipeline = cached_pipeline(
-        device,
-        (
-            TypeId::of::<MapReductionKernel<Op>>(),
-            TypeId::of::<T>(),
-            width.get(),
-        ),
-        "hephaestus-map-reduction",
-        || shader::source::<Op, T>(width),
-    );
+    // A single workgroup already owns the complete sum. Finalize its norm
+    // here; only a multi-group reduction needs a separate square-root pass.
+    let pipeline = if square_root && groups == 1 {
+        map_pipeline::<Op, T, true>(device, width)
+    } else {
+        map_pipeline::<Op, T, false>(device, width)
+    };
     let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<StridedMeta>(1)?)?;
 
     device
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-map-reduction"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: a.buffer.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: b.buffer.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: partial.buffer.as_entire_binding(),
-                },
-            ],
-        });
+    let bind_group = checked_bind_group(
+        device,
+        &pipeline,
+        "hephaestus-map-reduction",
+        &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: meta_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: a.buffer.buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: b.buffer.buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: partial.buffer.as_entire_binding(),
+            },
+        ],
+    )?;
     let reduction = if groups > 1 {
         Some(prepare_reduction::<Op::ReduceOp, T>(device, &partial)?)
     } else {
@@ -217,13 +221,35 @@ where
     };
 
     Ok(PreparedMapReduction {
-        pipeline: Some(pipeline),
-        bind_group: Some(bind_group),
-        groups,
+        pass: Some(MapPass {
+            pipeline,
+            bind_group,
+            groups,
+            _meta_buffer: meta_buffer,
+        }),
         partial,
         reduction,
-        _meta_buffer: Some(meta_buffer),
     })
+}
+
+fn map_pipeline<Op, T, const ROOT: bool>(
+    device: &WgpuDevice,
+    width: BlockWidth,
+) -> wgpu::ComputePipeline
+where
+    Op: MapReductionOp,
+    T: DialectScalar<Wgsl> + IdentityToken<Op::ReduceOp, Wgsl>,
+{
+    cached_pipeline(
+        device,
+        (
+            TypeId::of::<MapReductionKernel<Op, ROOT>>(),
+            TypeId::of::<T>(),
+            width.get(),
+        ),
+        "hephaestus-map-reduction",
+        || shader::source::<Op, T, ROOT>(width),
+    )
 }
 
 fn map_reduction<Op, T, const N: usize>(
@@ -235,7 +261,7 @@ where
     Op: MapReductionOp,
     T: DialectScalar<Wgsl> + Pod + OpIdentity<Op::ReduceOp> + IdentityToken<Op::ReduceOp, Wgsl>,
 {
-    let prepared = prepare_map_reduction::<Op, T, N>(device, a, b)?;
+    let prepared = prepare_map_reduction::<Op, T, N>(device, a, b, false)?;
     prepared.dispatch(device, "hephaestus-map-reduction")?;
     Ok(prepared.into_output())
 }
@@ -323,7 +349,7 @@ where
         });
     }
     Ok(PreparedDot {
-        inner: prepare_map_reduction::<DotOp, T, 1>(device, a, b)?,
+        inner: prepare_map_reduction::<DotOp, T, 1>(device, a, b, false)?,
     })
 }
 
@@ -384,9 +410,13 @@ where
 
 /// Prepared L2/Frobenius norm over a fixed input and output allocation.
 pub struct PreparedL2Norm<T> {
-    squared_sum: PreparedMapReduction<T>,
-    sqrt_pipeline: wgpu::ComputePipeline,
-    sqrt_bind_group: wgpu::BindGroup,
+    mapped: PreparedMapReduction<T>,
+    finish: Option<FinishNorm<T>>,
+}
+
+struct FinishNorm<T> {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
     output: WgpuBuffer<T>,
 }
 
@@ -397,27 +427,32 @@ impl<T> PreparedL2Norm<T> {
     ///
     /// Returns an error if command encoding or submission fails.
     pub fn dispatch(&self, device: &WgpuDevice) -> Result<()> {
+        let Some(finish) = &self.finish else {
+            return self.mapped.dispatch(device, "hephaestus-prepared-l2-norm");
+        };
+        validate_buffer_owner(&finish.output, device, "L2 norm")?;
         let mut encoder = device
             .inner()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hephaestus-prepared-l2-norm"),
             });
-        self.squared_sum.encode(&mut encoder)?;
+        self.mapped.encode(&mut encoder)?;
         encode_compute_pass(
             &mut encoder,
-            &self.sqrt_pipeline,
-            &self.sqrt_bind_group,
+            &finish.pipeline,
+            &finish.bind_group,
             1,
             "hephaestus-prepared-l2-norm-sqrt",
         );
-        device.queue().submit(Some(encoder.finish()));
-        Ok(())
+        checked_submit(device, "hephaestus-prepared-l2-norm", encoder)
     }
 
     /// Return the stable scalar output buffer.
     #[must_use]
     pub fn output(&self) -> &WgpuBuffer<T> {
-        &self.output
+        self.finish
+            .as_ref()
+            .map_or_else(|| self.mapped.output(), |finish| &finish.output)
     }
 }
 
@@ -434,30 +469,37 @@ pub fn prepare_norm_l2<T, const N: usize>(
 where
     T: L2NormScalar,
 {
-    let squared_sum = prepare_map_reduction::<DotOp, T, N>(device, view, view)?;
-    let output = device.alloc_uninitialized::<T>(1)?;
-    let sqrt_pipeline = unary_pipeline::<SqrtOp, T>(device, BlockWidth::DEFAULT);
-    let sqrt_bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-prepared-l2-norm-sqrt"),
-            layout: &sqrt_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: squared_sum.output().buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: output.buffer.as_entire_binding(),
-                },
-            ],
+    let mapped = prepare_map_reduction::<DotOp, T, N>(device, view, view, true)?;
+    if mapped.reduction.is_none() {
+        return Ok(PreparedL2Norm {
+            mapped,
+            finish: None,
         });
+    }
+    let output = device.alloc_uninitialized::<T>(1)?;
+    let pipeline = unary_pipeline::<SqrtOp, T>(device, BlockWidth::DEFAULT);
+    let bind_group = checked_bind_group(
+        device,
+        &pipeline,
+        "hephaestus-prepared-l2-norm-sqrt",
+        &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: mapped.output().buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.buffer.as_entire_binding(),
+            },
+        ],
+    )?;
     Ok(PreparedL2Norm {
-        squared_sum,
-        sqrt_pipeline,
-        sqrt_bind_group,
-        output,
+        mapped,
+        finish: Some(FinishNorm {
+            pipeline,
+            bind_group,
+            output,
+        }),
     })
 }
 
@@ -471,7 +513,10 @@ where
 {
     let prepared = prepare_norm_l2(device, view)?;
     prepared.dispatch(device)?;
-    Ok(prepared.output)
+    Ok(match prepared.finish {
+        Some(finish) => finish.output,
+        None => prepared.mapped.into_output(),
+    })
 }
 
 /// Compute the Max norm `max |x|` on the GPU.

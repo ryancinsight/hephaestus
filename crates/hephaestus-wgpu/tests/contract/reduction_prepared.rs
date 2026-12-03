@@ -159,3 +159,38 @@ pub(crate) fn prepared_l2_norm_reuses_output_and_observes_input_updates() {
     assert_eq!(got, [128.0]);
     assert_eq!(&output_handle, prepared.output().raw());
 }
+
+#[test]
+fn prepared_map_reductions_reject_foreign_devices() -> hephaestus_core::Result<()> {
+    use hephaestus_core::HephaestusError;
+    use hephaestus_wgpu::{StridedOperand, prepare_dot, prepare_norm_l2};
+
+    let Some(owner) = device_or_skip() else {
+        return Ok(());
+    };
+    let other = WgpuDevice::try_default("foreign map reduction device")?;
+    let input = owner.upload(&[3.0f32, 4.0])?;
+    let layout = leto::Layout::c_contiguous([2]).expect("fixed shape");
+    let view = StridedOperand {
+        buffer: &input,
+        layout: &layout,
+    };
+    let dot = prepare_dot(&owner, view, view)?;
+    let norm = prepare_norm_l2(&owner, view)?;
+    for result in [
+        prepare_dot(&other, view, view).map(|_| ()),
+        prepare_norm_l2(&other, view).map(|_| ()),
+        dot.dispatch(&other),
+        norm.dispatch(&other),
+    ] {
+        assert!(matches!(
+            result,
+            Err(HephaestusError::DispatchFailed { message }) if message.contains("different device")
+        ));
+    }
+    dot.dispatch(&owner)?;
+    norm.dispatch(&owner)?;
+    assert_eq!(owner.download_owned(dot.output())?, [25.0]);
+    assert_eq!(owner.download_owned(norm.output())?, [5.0]);
+    Ok(())
+}
