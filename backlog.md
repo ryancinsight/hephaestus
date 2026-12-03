@@ -4,19 +4,192 @@
 
 <a id="hephaestus-stable-qualification"></a>
 ## HEPHAESTUS-STABLE-QUALIFICATION — hephaestus stable-release qualification [patch] — todo
-- priority: verification; milestone: M-backend-parity; basis: `7c69a77ce628`.
-- Outcome: Qualify the device seams that downstream solvers and tensors call. Follow the [release scope](docs/adr/0088-release-scope-1-0.md) and [milestone exits](backlog/milestones.md). Planning targets for `hephaestus-core` are 0.32.1, then 0.33.0 proposed for reviewed backend additions, then 1.0.0. Verification alone can advance the current version.
-- Representative manifest `hephaestus-core 0.32.0`. Target 1.0.0.
-- [ ] [patch] Run the existing Metal conformance suite alongside the host reference. Record adapter identity, actual kernel execution, values and explicit rejection cases for each tested operation.
-- [ ] [arch] Reconcile the shape/indexing, pooling and unfold/fold requirements with Coeus before extending the device seam. Require the provider design review, then test native vendor implementations against one value contract. Verify the Core crate identity across WGPU, CUDA, Metal and ROCm before marking Coeus qualified.
-- [ ] [major] Close compute-contract and backend-parity milestones. Attach CUDA, ROCm, Metal and WGPU results where required, including the disposition of unavailable hardware and the fresh downstream build.
-- [ ] [patch] **0.32.1.** Replay one sparse operation on Metal with CPU reference values and an invalid shape. [Source and baseline](gap_audit.md#incremental-release-baseline).
-- [ ] [minor] **0.33.0 proposed for reviewed backend additions.** Select the required Coeus or Athena operation after provider review. Run the same shape, expected values and rejection case on each claimed vendor backend, recording actual adapter and execution.
-- [ ] [major] Block 1.0 until every critical feature is fully implemented through the supported product path. Map each critical requirement, including buffer, dispatch and numerical contracts on each supported backend, to implementation and passing acceptance evidence on the release candidate. Any missing implementation or required result keeps this item open.
-- [ ] [major] **1.0.0-beta.1 → 1.0.0-rc.1 → 1.0.0.** Freeze the supported surface at beta. An independent downstream solver executes a real kernel from the candidate package and reproduces the host result within the operation’s bound. Repeat the applicable exits on the exact RC before stable promotion. Attach exact-revision evidence for the local exits and this member’s [Atlas qualification criteria](https://github.com/ryancinsight/atlas/blob/17b0124a7548ad81e817284afc5cb115c1d1bc78/docs/parity/repositories.json).
+- priority: verification; milestone: M-backend-parity; basis: `92cc0ad2b62d`.
+- Outcome: deliver the device contracts that Atlas consumers exercise and qualify each advertised backend, release artifact, and downstream integration through 1.0.0. Follow the [release scope](docs/adr/0088-release-scope-1-0.md), [milestone exits](backlog/milestones.md), and [release checklist](checklist.md).
+- [x] Verify the published Core, WGPU, CUDA, Metal, and ROCm 0.32.0 archives and record the shared Core identity in external consumers. [Publication and integration evidence](gap_audit.md#incremental-release-baseline).
+- [ ] Begin with the v0.32.1 Metal sparse acceptance case and the fresh Host/provider graph.
+- [ ] Qualify and freeze the critical surface and hardware claims before beta. Attach exact-source release evidence in the checklist.
 
-- [x] [major] Verify the [Metal and ROCm 0.32.0 archives](gap_audit.md#metal-and-rocm-0320-publication), then rebuild Coeus on one published Core identity. Retain actual AMD device execution as an open V1 backend-parity exit.
-- [x] [patch] Verify the published hephaestus-core, hephaestus-wgpu, hephaestus-cuda 0.32.0 source and run a downstream value test. [Archive and consumer evidence](gap_audit.md#incremental-release-baseline).
+### Baseline and package tracks
+
+Reviewed [`master` at `92cc0ad2b62d`](https://github.com/ryancinsight/hephaestus/commit/92cc0ad2b62d4fdff690cadbdfb5bd4a403cb0c2) and the [registry and downstream evidence](gap_audit.md#incremental-release-baseline). The workspace default is still `0.30.0`. Package versions are authoritative. All targets below are planned.
+
+| Package | Manifest | Verified release baseline | Sprint track |
+| --- | --- | --- | --- |
+| `hephaestus-core` | 0.32.0 | crates.io 0.32.0 | Shared contracts and validation, 0.32.1 onward. |
+| `hephaestus-host` | 0.30.0, inherits workspace version | [crates.io 0.30.0](https://docs.rs/crate/hephaestus-host/0.30.0) | Join the 0.32.1 cohort with a documented Core identity migration from 0.30 and qualify as the reference executor. |
+| `hephaestus-wgpu` | 0.32.0 | crates.io 0.32.0 | Portable dispatch and capacity, numerical, and lifetime contracts. |
+| `hephaestus-cuda` | 0.32.0 | crates.io 0.32.0 | Native NVIDIA contracts, driver admission, and measured reduction performance. |
+| `hephaestus-rocm` | 0.32.0 | crates.io 0.32.0 | Native Linux AMD qualification, product correctness, and parity. |
+| `hephaestus-metal` | 0.32.0 | crates.io 0.32.0 | Native Apple Metal acceptance through the existing WGPU implementation. |
+| `hephaestus-compute` | 0.30.0, inherits workspace version | Publication disabled | Propose the first crates.io release at 0.36.0, subject to registry readiness and feature/API review. The library import is `hephaestus`. |
+| `hephaestus-conformance` | 0.30.0, inherits workspace version | Internal, `publish = false` | Advance with the workspace. Test the supported surface through the shared clauses on every candidate. |
+| `hephaestus-python` | 0.28.0 | [PyPI 0.20.1](https://pypi.org/project/hephaestus-python/0.20.1/) | Independent wheel track through 0.28.0, 0.28.1, and 0.29.0, then coordinated 1.0 candidates. |
+
+### Version and sprint rules
+
+Use `x.y.z` as the sprint sequence. Start with the next unfinished Rust patch (`0.32.1`) and the prepared Python source version (`0.28.0`). Schedule each patch sprint in numeric order, including `.10`, `.11`, `.12`, and later. The current scope determines how many patches a line needs. Move to the next minor when the current line's required exits pass. The last row shown is the latest planned sprint. Add another patch for compatible work or missing evidence and use a new minor kickoff for additional public capability or an intentional pre-1.0 break.
+
+`x` changes with the stable compatibility commitment. `y` admits deliberate public capability or compatibility changes. `z` schedules compatible fixes, integration, verification and regression work. SemVer classification is measured against each affected package's own published version. For example, a Host bridge can share the provider sprint label `0.32.1` and still be a minor update from Host `0.30.0`. A sprint number denotes the planned checkpoint. Advance an artifact's version when that package or a dependent package needs release. Record verification-only exits at the tested version.
+
+At sprint start, refresh the source and current issues/PRs, identify the implementation/verification owner and independent reviewer, and select the exact fixture, commands, and affected consumer. Each exit records pass, fail, blocked or out of scope with the reason and evidence at the tested revision. Required native tests need a device result. [Release checklist](checklist.md).
+
+
+### Source review and scheduling decisions
+
+Source basis: [`master` at `92cc0ad2b62d`](https://github.com/ryancinsight/hephaestus/tree/92cc0ad2b62d4fdff690cadbdfb5bd4a403cb0c2). Findings below distinguish code inspection, test presence, and executed evidence. The [release audit](gap_audit.md#incremental-release-baseline) records earlier native Metal, portable, and consumer evidence. Each sprint takes the latest applicable evidence when it starts.
+
+| Finding | Effect on the plan |
+| --- | --- |
+| [WGSL pooling](crates/hephaestus-wgpu/src/application/adaptive_pooling_seam.rs) and the [CUDA](crates/hephaestus-cuda/src/application/adaptive_pooling_seam.rs) and [HIP](crates/hephaestus-rocm/src/application/adaptive_pooling_seam.rs) sources form the floor/ceiling numerators in `u32`. The Core helper uses `usize`. | v0.32.2 covers both product and ceiling-add overflow. Compare to a widened independent oracle and include the checked host arithmetic boundary. Metal inherits the WGSL path. |
+| ROCm's [single](crates/hephaestus-rocm/src/application/linalg/matmul.rs) and [batched](crates/hephaestus-rocm/src/application/linalg/batched_matmul.rs) matrix product return early when the shared dimension is zero, even with a nonempty destination. | v0.32.3 requires prefilled output and valid nonempty shapes on a real HIP device. The early return is visible in source. The result on target hardware still needs verification. |
+| [CUDA axis reduction](crates/hephaestus-cuda/src/application/reduction/axis_shader.rs) uses serial accumulation for short or order-sensitive cases. [v0.32.6](https://github.com/ryancinsight/hephaestus/pull/574) adds block and tiled f32/f64 sum trees. | Coeus flattened sum already reaches the dense eager full reducer. Native kernel and readback measurements are pending. Full-reduction seam adoption stays in v0.33.0 because the current prepared path stages input and round-trips the scalar through the host. |
+| The [Metal sparse fixture](crates/hephaestus-metal/tests/contract/sparse.rs) already asserts repeated prepared dispatch, SpMM, malformed layout, and short vector rejections. [WGPU readback tests](crates/hephaestus-wgpu/src/infrastructure/device/readback_tests.rs) already check staging hits, completion-slot reuse, and concurrent identity. | Replay and capture evidence before extending fixtures. Add observed missing failure/lifecycle cases in v0.32.7 and v0.35.4. |
+| [CUDA](crates/hephaestus-cuda/tests/embedding_contracts.rs) and [ROCm](crates/hephaestus-rocm/tests/embedding_contracts.rs) have embedding gather and scatter-add clauses. ROCm also has [fusion](crates/hephaestus-rocm/tests/fusion_contracts.rs) and [staggered](crates/hephaestus-rocm/tests/staggered_contracts.rs) test entry points. [Core stateful tests](crates/hephaestus-core/src/domain/stateful_update/tests_parameters.rs) already cover zero learning rate for all five rules in f32 and f64. | Legacy backlog statuses predate parts of the implementation. Reconcile each backend/consumer row using current values and failures. The [aggregate conformance entry](crates/hephaestus-conformance/src/assert_backend.rs) is a separate coverage obligation from individual suites. |
+| [WGPU FFT resource requirements](crates/hephaestus-wgpu/src/application/fft/seam.rs) already share planning with preparation. [Core planner tests](crates/hephaestus-core/src/domain/fft/plan_tests.rs) cover ranks, axis selection, aliasing, and non-dense views. | Start v0.34 with consumer and hardware evidence. Preserve the delivered boundary and document unsupported layouts or backends explicitly. |
+| [CUDA](.github/workflows/cuda.yml) and [ROCm](.github/workflows/rocm.yml) have SDK/adapterless PR lanes and opt-in hardware lanes. [WGPU CI](.github/workflows/wgpu.yml) uses software Vulkan. [Metal CI](.github/workflows/metal.yml) sets required-device flags. [PR #565](https://github.com/ryancinsight/hephaestus/pull/565) reports 101 native Windows Host tests. | Preserve each result at its evidenced scope. Attach physical NVIDIA, AMD and Vulkan runs separately. Qualify Windows HIP only if explicitly added in a minor sprint and proven on hardware. |
+| The [Rust publish workflow](.github/workflows/rust-release.yml) names six packages and omits the facade. The [facade manifest](crates/hephaestus/Cargo.toml) has `publish = false` while facade rustdoc contains registry install examples. | v0.36.0 decides first publication, reconciles install instructions, and qualifies the facade under its supported features before advertising a package. |
+
+`Core`, `Host`, `WGPU`, `CUDA`, `ROCm`, `Metal`, `Compute`, `Conformance`, and `Python` below refer to the corresponding packages in the inventory. Each version is a distinct sprint. The exit column is the evidence needed to close that sprint. Sprints are ordered within a minor line. Independent evidence can be gathered earlier and attached to the relevant candidate when it runs.
+
+### v0.32 · Correctness and release baseline
+
+v0.32.0 is the published baseline for the five listed providers. Start at v0.32.1 with the current default tree.
+
+| Sprint | Crates and planned work | Exit evidence |
+| --- | --- | --- |
+| v0.32.1 | Metal, Host, Core, Compute, Conformance. Run sparse acceptance, confirm the dependency bridge, and reconcile the board's four existing findings and overlapping GPU work. | Native `prepared_sparse_dispatch_matches_reference` with both require-device flags. Host values and typed rejections recorded. Clean external graph with one Core and one identity per exchanged type. Record which old backlog entries still need action. |
+| v0.32.2 | Core, Host, WGPU/Metal, CUDA, ROCm, Conformance. Repair adaptive-pooling arithmetic inside the existing contract. | Both `65536 → 65536` and `65535 → 65537` last-window cases match a widened oracle or return the contract's documented typed rejection before writes. Exercise a nearby valid case and average/max modes. |
+| v0.32.3 | ROCm, Host, Conformance. Set the empty-sum result for nonempty single and batched matrix outputs. | On Linux AMD, `K=0` produces zeros without reading empty operands. Contiguous and sentinel-filled strided outputs preserve padding. Zero rows/columns and batch dimensions retain their defined behavior. |
+| v0.32.4 | Core, Host, CUDA, ROCm, Conformance. Verify f64 n-D roll plus f32/f64 zero-rate stateful constructor and device behavior. | Cover negative/oversized shifts, contiguous and strided views, and zero/negative/nonfinite learning rates. Check output and state changes against the operation's oracle on claimed lanes. |
+| v0.32.5 | Core, Host, Compute, ROCm. [PR #573](https://github.com/ryancinsight/hephaestus/pull/573) consolidates the locked API comparison in [Atlas #890](https://github.com/ryancinsight/atlas/pull/890). | Local replay distinguishes an API finding (100) from failed resolution (101) and resolves a newly imported Core item with isolated targets. Rust 1.95 verifies the exact Leto and Leto Ops 0.52.0 floor. Hosted SDK verification of both crates and the new Core import remains open. |
+| v0.32.6 | CUDA and Coeus. [PR #574](https://github.com/ryancinsight/hephaestus/pull/574) shares CUDA axis planning, specializes long f32/f64 sums and means, and bounds partial storage. | Local planner and generated CUDA C++ replay passed. Run the same-adapter baseline/candidate comparison for short, dense scalar, long contiguous and strided inputs. Verify prepared and eager-plus-readback timings separately and retain a kernel-only measurement. |
+| v0.32.7 | WGPU/Metal, CUDA, ROCm, Core. Review readback and driver-lifetime regressions, including timeout or delayed completion, transfer padding and in-flight ownership. | Required-device runs prove independent readback contents under contention, safe reuse after errors, unchanged destination on typed rejection, and correct odd-size transfer data. Repeat warm allocation accounting. |
+| v0.32.8 | All Rust packages. Verify minimal/default feature and currently published package compatibility. | Build isolated Host plus accelerator combinations against the selected registry versions. Compare each affected package with its own released API and run portable WGPU prepared-map-reduction to completion. |
+| v0.32.9 | All Rust packages. Review baseline evidence and queue recovery scenarios for the next patch. | Collect v0.32.1–v0.32.8 evidence, hardware blockers, remaining contract risks and the first reviewed Coeus operation list. |
+| v0.32.10 | All Rust packages. Rehearse a partial provider upgrade before closing the baseline line. | A clean external fixture detects the incompatible mixed Core graph, and the documented coordinated update restores one Core identity and passes the same sparse or transfer case. Record the selected release and registry receipts for changed packages. |
+
+### v0.33 · Tensor operation and Coeus integration
+
+| Sprint | Crates and planned work | Exit evidence |
+| --- | --- | --- |
+| v0.33.0 | Core, Host, Compute and vendor providers. Approve a per-operation Coeus capability matrix and land any needed new public seams. Reconcile current shape implementations first. Evaluate device-resident full reduction before routing the Coeus flattened sum through that seam. | Every required row names the operator, dtype, rank/layout, failure behavior, reference, and Coeus entry. Separate shared GPU contracts from caller binding gaps and review the migration of any public signature. |
+| v0.33.1 | Host, WGPU/Metal, CUDA, ROCm and Conformance. Qualify pad, roll and triangular masks. | Leto differential over odd extents, nonzero offsets, unsigned/signed axes or shifts as applicable, fill edges, and typed rejection before mutation. |
+| v0.33.2 | Core, Host, vendor providers, Conformance. Validate cat, split and stack rank and shape bookkeeping. | Round-trip split/cat and stack comparisons for empty slices, noncontiguous spans and short destinations. Assert sentinel preservation on failure. |
+| v0.33.3 | Host, vendor providers, Conformance. Qualify gather and index-select. | Cross-check repeated, boundary and out-of-range indices with the published contract on native devices. Verify exact integer indexing and resident operands. |
+| v0.33.4 | Host, vendor providers, Conformance. Qualify scatter, index-put and embedding scatter-add. | Exercise duplicate index policy, accumulation and index refusal against Host/Leto. Confirm all affected native kernels preserve unaffected output cells. |
+| v0.33.5 | Host, vendor providers, Conformance. Verify masked-fill, where and tile under the documented dtype and layout rules. | Include all-true/all-false masks, scalar/broadcast cases where accepted, empty output and invalid layout. Capture any materialization or readback on the supported path. |
+| v0.33.6 | Host, vendor providers, Conformance. Verify argmin/argmax, top-k, sort and nonzero. | Match the documented tie, NaN and ordering behavior with adversarial fixtures, `k=0`, bounds, and empty inputs. Verify metadata and output dtype through Coeus. |
+| v0.33.7 | Core, Host, vendor providers. Verify dot, norms and cross product through the actual Coeus bindings. | Check basis-vector identities, batches of triples, numeric bounds and invalid storage. A single reduced-scalar download is measured separately from operand transfer. |
+| v0.33.8 | Coeus consumer, Compute, Conformance and affected providers. Run tensor-level values and rejection cases with the released or staged graph. | Verify resolved identities, actual native dispatch, and the expected device/dtype/layout after one representative op from each required family. Compare runtime errors with the v0.33.0 matrix. |
+| v0.33.9 | All affected packages. Review tensor regressions and identify cases that need composed execution. | Confirm the case-level downstream and Host results are reproducible on the same candidate. Assign any new public API to a minor kickoff. |
+| v0.33.10 | Core, affected providers, Conformance and Coeus. Exercise an indexed tensor pipeline through the public consumer path. | Gather, mask and scatter-add run in sequence on the same device with a noncontiguous input. Compare the full output with the Leto reference and verify there is no implicit operand readback between operations. |
+
+### v0.34 · FFT, sparse solvers and stencils
+
+| Sprint | Crates and planned work | Exit evidence |
+| --- | --- | --- |
+| v0.34.0 | Core, Host, WGPU/Metal, CUDA, ROCm. Approve the Apollo/Kwavers/Athena public plan, stencil and solver surfaces. Land reviewed API additions and preserve existing FFT preflight. | Consumer migration and typed resource semantics are reviewed. Dense-only layout, feature restrictions and backend capabilities are explicit. |
+| v0.34.1 | Core, WGPU/Metal and Conformance. Qualify plan admission and capacity-query equivalence. | Compare requirements with measured preparation at exact and adjacent buffer, binding and dispatch limits. An oversized request returns the matching typed limit with no operand allocation. |
+| v0.34.2 | Core, WGPU/Metal and any claimed FFT backend. Verify transform arithmetic. | Independent DFT or CPU FFT for power-of-two and prime lengths, selected/reordered axes, forward/inverse scaling and split-complex values. Record precision and shape bounds. |
+| v0.34.3 | WGPU/Metal and Apollo. Verify repeated prepared submissions and workspace reuse. | Clean external consumer with correct repeat output and no unexpected workspace allocations. Include wrong-device and rejected plan/buffer combinations. |
+| v0.34.4 | Core, WGPU/Metal and Kwavers. Verify end-to-end capacity rejection and valid requested output. | Neighboring legal/illegal capacity cases through the Kwavers entry, independent valid result, and measured admission before allocation. |
+| v0.34.5 | Core, Host, WGPU/Metal and relevant vendor providers. Qualify typed collocated FDTD and fixed stencils. | An independently computed one-step pressure/velocity case with anisotropic spacing and boundary cells. Confirm typed units, output mutation ordering and invalid-layout reporting. |
+| v0.34.6 | Host, WGPU/Metal, CUDA, ROCm, Conformance. Verify the existing staggered pair and audit shared CUDA/HIP source. | Compare both directions with Host, exercise wall boundaries and a discrete dot-product adjoint check. Actual AMD and NVIDIA results are required for vendor parity claims. |
+| v0.34.7 | Host, Metal/WGPU, CUDA, ROCm and Athena where used. Qualify sparse SpMV/SpMM and decomposition paths. | Verify nontrivial sparse geometry, repeated prepared batches, singular/pivot/rank cases and residual bounds for required solves. Keep unsupported formats or algorithms explicit. |
+| v0.34.8 | Core, vendor providers and Conformance. Reproduce cross-queue ordering, workspace saturation and resource reuse on affected solver paths. | Same-device layout/buffer/alias validation, submit counts and peak working bytes with measured timing. Include invalid ranks and rejected capacity inputs. |
+| v0.34.9 | Core, affected providers and consumers. Review per-operation FFT/FDTD/sparse evidence. | Apollo and Kwavers attach runtime outputs from the packaged graph. Record affected Athena acceptance and unsupported solver/backend rows. |
+| v0.34.10 | Core, WGPU/Metal, Conformance and Kwavers. Qualify interleaved FFT and stencil stages through the consumer queue. | Verify FFT-to-stencil ordering on shared data using an independent combined oracle. Measure repeated-cycle workspace and submissions, and exercise capacity refusal on the same public path. |
+
+### v0.35 · Native backend and numerical qualification
+
+| Sprint | Crates and planned work | Exit evidence |
+| --- | --- | --- |
+| v0.35.0 | Core, Host, vendor providers and Conformance. Review any needed capability API additions and make the backend/OS/dtype/layout matrix executable. | State which native lanes cover each row, which typed rejection is contractual, and where extensions such as Windows HIP or broader Vulkan f64 need a separate verified decision. |
+| v0.35.1 | Host, vendor providers and Conformance. Qualify interpolation and adaptive pooling in admitted modes. | Endpoint/half-pixel and window/tail cases per method, plus f32/f64 behavior where offered. Use native runs and explicit error output for unsupported widths. |
+| v0.35.2 | Core, WGPU/Metal, CUDA, ROCm. Verify parameterized unary and fused expressions. | Test non-default parameters, kink gradients, silence of unsupported precision writes, numerical envelope, and Coeus route on the claimed devices. |
+| v0.35.3 | Core, WGPU/Metal, CUDA, ROCm. Qualify CTC, attention and loss on advertised feature sets. Resolve [Metal CTC limits](https://github.com/ryancinsight/hephaestus/issues/409). | Verify native values and invalid sequence errors. Exercise the storage-only and combined slot limits, proving typed refusal before mutation when the adapter is below the supported limit. |
+| v0.35.4 | WGPU/Metal, CUDA, ROCm, Conformance. Run transfer and device-ownership stress across the matrix. | Bounded wait, out-of-order completion, delayed or abandoned readback, transient-cache clearing and allocation reuse. Report peak memory and measured transfer volume over repeated runs. |
+| v0.35.5 | WGPU, Core, Conformance. Investigate [software Vulkan f64](https://github.com/ryancinsight/hephaestus/issues/408) and [Vulkan tail error](https://github.com/ryancinsight/hephaestus/issues/419). | Paired software and physical Vulkan with recorded precision/runtime limits. Probe tails, signed zero, NaN/infinity, underflow and values around zero using appropriate relative and absolute bounds. |
+| v0.35.6 | CUDA and ROCm. Qualify runtime/toolkit and native performance boundaries. | Device-required runs identify hardware and driver. Include discovery/admission, compute and transfer, one representative workload per claimed device family, and matched latency/throughput evidence. SDK-only results retain their own labels. |
+| v0.35.7 | Conformance, all providers. Fold supported seams into the shared qualification entry after individual clauses pass. | Ensure advertised rows have an executed assertion or an explicit rejection assertion. Run the negative controls and surface missing hardware in machine-readable results. |
+| v0.35.8 | WGPU/Metal, CUDA, ROCm and affected consumers. Recheck performance regressions against published pre-sprint packages. | Same machine/configuration for kernel and end-to-end timings, warm allocations, peak live bytes, and CPU fallback/readback observations. Compare numerical bounds before accepting performance claims. |
+| v0.35.9 | All workspace packages. Review provisional backend capability and evidence coverage. | Review critical operation/platform results, outstanding correctness items and incomplete claims before the multi-adapter and support-floor sprints. |
+| v0.35.10 | Core, Compute and available native providers. Verify ownership and selection on systems with multiple adapters. | Explicit selection reports the requested device. A buffer or prepared plan from one device is rejected by another before submission. Exercise same-device control cases and document each available hardware configuration. |
+| v0.35.11 | WGPU/Metal, CUDA, ROCm and Conformance. Check the lower driver and device bounds advertised for native support. | Run matched numerical and transfer fixtures at each claimed lower bound, and record tested OS, device, driver and toolkit. Update the support matrix to the evidenced floor or keep the row open. |
+
+### v0.36 · Distribution and freeze rehearsal
+
+| Sprint | Crates and planned work | Exit evidence |
+| --- | --- | --- |
+| v0.36.0 | Compute, Core, dependent providers and Python. Review first facade publication and approve any final minor API/feature changes. | Document supported package/import names. Confirm publisher ownership and registry workflow coverage before treating the facade as an artifact. Final breaking pre-1.0 changes carry migration instructions and updated consumers. |
+| v0.36.1 | Core, Host, vendor packages and Compute. Verify dependency floors, MSRV and fresh registry resolution. | Run supported minimal/default feature combinations on the reviewed Rust floor. External graphs select one Core plus intended Leto, Eunomia and Aequitas versions. |
+| v0.36.2 | All Rust packages. Rehearse the package dependency order and selective publish decisions. | Core first, then Host and providers in dependency order, WGPU before Metal, facade last if approved. Validate package contents, no local paths, checksum and appropriate published baseline for each API report. |
+| v0.36.3 | Compute and each provider. Verify supported feature combinations, unsupported platform diagnostics and backend acquisition. | External facade consumers build and run examples for the advertised features, with typed unavailable-device outcomes on adapterless hosts. |
+| v0.36.4 | Core, Host, Compute and public providers. Review rustdoc, examples, book and migration guidance against the actual public exports. | Published-style docs and doctests pass, install commands match registry reality, and supported buffer, layout, precision and wait contracts have runnable examples. |
+| v0.36.5 | Core, Host, providers and Coeus/Apollo/Kwavers. Run a packaged interoperability rehearsal. | Confirm one Core trait identity and recorded operation outputs from each required external workflow. Attach Athena/Moirai integration evidence where the final scope claims it. |
+| v0.36.6 | Conformance and every backend. Rehearse the stable hardware workflow and result capture. | Confirm flags prevent required-device skips, use fixed fixtures and independent oracles, and track exact successful revision, device, driver and toolkit. |
+| v0.36.7 | Python and Rust release owners. Align Python wheel and Rust staging provenance. | Current Python v0.29 staging evidence meets the applicable [wheel checklist](checklist.md#python-wheel-qualification) items. Complete the wheel track before beta. Practice Rust-to-Python beta/RC version normalization and staged artifact promotion. |
+| v0.36.8 | All crates. Resolve packaging, documentation and interoperability regressions. | Re-run changed API/feature, hardware and external installation lanes. Record remaining blockers with owners. |
+| v0.36.9 | All crates. Review the first full release rehearsal. | Link the completed v0.36 exits and Python track to candidate evidence. Record remaining validation and recovery work. |
+| v0.36.10 | Rust publishers and Compute. Rehearse recovery from partial publication in a staging registry. | After Core and part of the provider cohort are available, resume publication without replacing existing artifacts. Verify dependency order, checksum continuity and the restored external consumer graph. |
+| v0.36.11 | All release owners and required consumers. Rehearse upgrade and recovery with a previous published lockfile and the packaged candidate. | The documented upgrade resolves compatible package identities and passes Coeus, Apollo and Kwavers smoke tests. Recover the prior graph from its lockfile and record both install results before the freeze review. |
+
+### v1.0 · Stable promotion
+
+| Sprint | Qualification | Exit evidence |
+| --- | --- | --- |
+| v1.0.0-beta.1 | Freeze the public contract, defaults, typed errors, claimed precision, and backend/platform rows. Freeze the Rust distribution decision and Python installed surface. | The [stable checklist](checklist.md#stable-promotion) traces each critical requirement to an implementation and executable result. |
+| v1.0.0-rc.1 | Test the exact candidate through the full native, API, package and downstream matrix. | Independent external installs and computations pass. Record exact source, staged artifact hashes and each required hardware result. Increment the RC and rerun affected gates if corrections are needed. |
+| v1.0.0 | Confirm release authority and run affected gates on the final stable source. Promote artifacts in dependency order and publish the companion wheel. | Confirm install, provenance, checksums, documentation and regressions against the public artifacts. Internal Conformance advances with the workspace. |
+
+### Python source and release review
+
+[PyPI](https://pypi.org/project/hephaestus-python/0.20.1/) carries v0.20.1. The source manifest is v0.28.0, and the `pyproject.toml` version comment still describes workspace inheritance. Build and compare the v0.28.0 wheel before treating the manifest as a new release. Preserve the existing wheel tag and import names.
+
+The [Array binding](crates/hephaestus-python/src/array.rs) accepts contiguous one-dimensional NumPy f32 on upload and returns a flat host NumPy array on download. Test this contract, including the rejection of unsupported layouts and dtypes. Inspect reachable shape-product checks before extending Python shape support. [CuPy parity](crates/hephaestus-python/tests/test_cupy_parity.py) can skip at module load when CUDA is unavailable, so keep a NumPy oracle for installed portable wheels and a separate CUDA-required CuPy lane. Python CUDA claims apply to opt-in source builds unless a suitable wheel flavor is explicitly qualified.
+
+### Python v0.28 · Bridge and wheel correctness
+
+| Sprint | Planned work | Exit evidence |
+| --- | --- | --- |
+| v0.28.0 | Reconcile manifest, dynamic metadata, wheel tag and import. Compare the Python API and wheel matrix with published v0.20.1. | Every declared wheel installs in a clean interpreter and reports the intended version. Native WGPU completes NumPy upload, compute and readback. Verify current publisher state before authorized promotion. |
+| v0.28.1 | Verify actual NumPy dtype, rank and contiguity rules. | Check contiguous f32 values and explicit errors for unsupported dtype, rank, transposed or non-unit-stride input. |
+| v0.28.2 | Audit shape metadata and checked extents in exposed methods. | Verify zero extents, product-overflow rejection in reachable paths, flat download semantics and the intended exception classes with installed wheels. |
+| v0.28.3 | Verify backend selection and unsupported-device messages. | A wheel selects the advertised WGPU backend. Adapterless and unavailable CUDA requests produce documented errors with no successful fallback assertion. |
+| v0.28.4 | Qualify device/array lifetime and transfer ownership across bindings. | Drop Python references in different orders, repeat readbacks with allocation accounting, and check data validity after device handles are cloned or dropped. |
+| v0.28.5 | Establish portable NumPy parity for elementwise, reduction and scan. | Installed-wheel results cover exact fixtures plus boundary values and rank/axis failures. CI records passing tests without requiring CuPy. |
+| v0.28.6 | Check matrix, spectral and sparse APIs against independent NumPy/SciPy values. | Verify representative shape, decomposition residual, prepared FFT scaling and malformed-input exceptions for the exposed APIs. |
+| v0.28.7 | Verify native wheels by interpreter and architecture, including documented Linux, Windows and macOS variants. | Collect installation, import and metadata evidence for each built variant, and runtime evidence on representative hardware for each advertised platform row. |
+| v0.28.8 | Verify opt-in CUDA build and CuPy differential coverage. | On required NVIDIA hardware, build with the documented toolkit, run the CuPy comparison, and reject an all-skipped result. Confirm default wheels continue to install independently of the toolkit. |
+| v0.28.9 | Review the initial bridge results and verify published wheel provenance. | Link v0.28.0–v0.28.8 evidence and record intended Python behavior changes for v0.29.0. |
+| v0.28.10 | Compare in-place wheel upgrade from the published v0.20.1 baseline with a clean v0.28 installation. | Both environments import the expected module and produce the same NumPy reference values. Record the selected wheel and extension path, and verify stale wheel files or metadata cannot mask a failed upgrade. |
+
+### Python v0.29 · Provider alignment and stable wheel rehearsal
+
+| Sprint | Planned work | Exit evidence |
+| --- | --- | --- |
+| v0.29.0 | Move to qualified provider dependencies. Review public exception, dtype, shape and backend scope changes against v0.28. | Fresh wheel builds use the reviewed provider versions. Migration examples, definition of the public Python API, and capability scope are accepted. |
+| v0.29.1 | Recheck Python API and provider identity after the move. | Validate public module imports, classes, signatures and descriptors of documented behavior in each staged wheel. |
+| v0.29.2 | Verify numerical edge behavior and dtype bounds against CPU oracles. | Document tolerances and check tail values, zeros, NaN/infinity and expected unsupported dtype handling. |
+| v0.29.3 | Verify exceptions and feature-dependent behavior through the installed interface. | Matching documented Python exceptions for shapes, axes, capacity and device acquisition. Cross-device errors preserve output state. |
+| v0.29.4 | Validate repeated transfer and threaded use on supported paths. | Test the documented concurrency contract, independent results and bounded retained allocations. Compare to the v0.28 baseline. |
+| v0.29.5 | Run portable-wheel performance and allocation checks against the qualified Rust graph. | Reproduce upload, compute and readback on a fixed reference device, with cold/warm timings and transfer volume. |
+| v0.29.6 | Exercise documented Python examples and version-appropriate NumPy bounds. | Clean environments using the declared CPython/NumPy combinations run install and compute examples with pinned recorded dependencies. |
+| v0.29.7 | Verify staged wheels and attestations across the supported matrix. | Record archive tags, checksums and provenance, match them to the candidate source and check beta/RC version normalization. |
+| v0.29.8 | Rehearse protected publisher promotion and package recovery. | Validate that the intended staged wheels are the artifacts used by the publication job. Exercise interruption recovery without replacing already published version files. |
+| v0.29.9 | Review wheel feature and platform evidence before the final staging sprints. | Link coverage and outstanding package risks to Rust v0.36.7. |
+| v0.29.10 | Audit staged wheels for native linking and platform tag compatibility. | Inspect loader dependencies on Linux, Windows and macOS against the advertised wheel variants. Verify portable wheels import without a CUDA toolkit and wheel selection rejects incompatible platform tags. |
+| v0.29.11 | Rehearse the stable-candidate Python upgrade and recovery with the Rust staging graph. | Install the staged wheel from the intended artifact archive, run the installed public compute path, and verify recovery to the previous wheel in a clean environment. Attach hashes and provenance to the Rust release review. |
+
+Python v1.0.0b1, v1.0.0rc1 and v1.0.0 move with the corresponding Rust candidates. Rebuild on each approved source revision and complete the [wheel checklist](checklist.md#python-wheel-qualification) before promotion.
+
+### Work to reconcile in v0.32.1
+
+- Compare the old Eunomia cohort, Moirai package, Leto floor, and 0.29 SemVer entries with the current published manifests and release receipts. Retain only actionable residual checks in the active queue; retain old evidence in the existing records.
+- Reconcile the FFT plan requirements item with ADR 0090 and the 0.32.0 capacity evidence. Keep consumer and unverified backend coverage with the FFT integration sprint.
+- Recheck the Python release blocker against live PyPI and current workflow configuration. The remaining work is a current wheel build and publication rehearsal, with current publisher status verified in the release environment.
+- Carry the independent Hephaestus/Coeus GPU patch review forward as a dependency. Match any overlapping candidate by its exact revision and acceptance gates before implementing the same scope here.
 
 <a id="heph-eunomia-010-cohort"></a>
 ## HEPH-EUNOMIA-010-COHORT — restore provider compatibility [minor] — blocked
@@ -96,6 +269,7 @@
 <a id="heph-shape-ops-provider-1"></a>
 
 ## HEPH-SHAPE-OPS-PROVIDER-1 — Device-neutral shape/indexing seam [minor] [arch] — todo
+- Current review: Reinventory the operations at `92cc0ad2b62d` before adding a seam. The v0.33 sprint rows cover the current implementations and the Coeus acceptance needed for each family.
 - Priority: feature.
 - milestone: M-backend-parity. Exit check: its host and WGPU legs run in the M-compute-contracts host
   and WGPU exits, its Metal leg in `HEPH-MACOS-METAL-CONFORMANCE-1`; none exercises CUDA/ROCm (next ladder revision).
@@ -146,6 +320,7 @@
 <a id="heph-embedding-gather-provider-1"></a>
 
 ## HEPH-EMBEDDING-GATHER-PROVIDER-1 — Embedding-gather gradient (scatter-add) [minor] — todo
+- Current review: CUDA and ROCm have gather/scatter-add conformance entry points. v0.33.4 owns exact-source native and Coeus results. The aggregate coverage work runs in v0.35.7.
 - Priority: feature.
 - milestone: M-backend-parity. Exit check: its Metal leg is `HEPH-MACOS-METAL-CONFORMANCE-1`; none
   exercises its CUDA/ROCm outcome, which the next ladder revision decides.
@@ -243,6 +418,7 @@
 <a id="heph-fused-expr-rocm-metal-1"></a>
 
 ## HEPH-FUSED-EXPR-ROCM-METAL-1 — Fused-expression dispatch on ROCm [minor] [arch] — todo
+- Current review: ROCm already instantiates f32 and f64 fusion contracts. Verify the claimed widths on native AMD and qualify the Coeus path in v0.35.2.
 - Priority: feature.
 - milestone: M-backend-parity. Exit check: `HEPH-MACOS-METAL-CONFORMANCE-1` (Metal fusion contracts run in that lane).
 - Status: `RocmFusionOps` landed; the C-dialect generator, scalar
@@ -305,6 +481,7 @@
 
 ## HEPH-STAGGERED-3D-ROCM — ROCm kernels for the staggered pair [minor] — todo <a id="heph-staggered-3d-rocm"></a>
 
+- Current review: `RocmStaggered3DOps` is exercised by the ROCm contract source. v0.34.6 owns required-device evidence and checks CUDA/HIP source ownership.
 - milestone: M-backend-parity. No exit check fails without this item (the ladder has no ROCm exit); the next ladder revision decides.
 - **Outcome:** `RocmStaggered3DOps` implementing `Staggered3DOps<RocmDevice>`,
   judged by the same conformance clauses the WGPU and CUDA backends pass.
@@ -602,6 +779,7 @@
 
 ## HEPH-STATEFUL-ZERO-LR-1 [patch] — in-progress
 
+- Current review: Core constructor tests cover zero learning rate for the five rules at f32 and f64. Verify the relevant runtime consequences at v0.32.4.
 - milestone: M-compute-contracts.
 - Owner: Codex on `codex/hephaestus-zero-learning-rate`; scope: stateful-update
   parameter validation, focused contracts, and release records.
@@ -712,6 +890,7 @@ Source decision: [Atlas ADR 0001](../../docs/adr/0001-gpu-accelerator-substrate.
 
 ## HEPH-PYTHON-RELEASE-1 [patch] — blocked
 
+- Current review: PyPI carries v0.20.1. The v0.28–v0.29 wheel sprints own qualification and publication of later candidates. Recheck current publisher configuration in v0.28.0.
 - milestone: M-compute-contracts.
 - Owner: Codex `/root`; scope: the `hephaestus-python` release workflow,
   protected GitHub environment, distribution documentation, and PyPI trusted
@@ -932,6 +1111,7 @@ status ledger that stood here is program history; recover any entry with
 <a id="heph-fft-plan-requirements"></a>
 
 ## HEPH-FFT-PLAN-REQUIREMENTS — Report what an FFT plan needs before anything is allocated [major] — todo
+- Current review: The WGPU/Core sizing query is in the 0.32.0 package history. v0.34.1 and v0.34.4 own current equivalence and consumer evidence.
 - Priority: feature.
 - milestone: M-compute-contracts. No exit check of the ladder fails without this item; whether it joins the ladder is for the next ladder revision.
 - basis: 0a4e22f133e2c392554d640fb2a5606f052388fc.
