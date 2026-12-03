@@ -30,14 +30,16 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 [Scope and acceptance for this line](backlog.md#v032--correctness-and-release-baseline).
 
-- [ ] **v0.32.1** · Metal sparse and Host/provider graph.
+- [x] **v0.32.1** · Metal sparse and Host/provider graph.
+  Merged in [PR #568](https://github.com/ryancinsight/hephaestus/pull/568) after native Metal qualification.
 - [ ] **v0.32.2** · Adaptive-pool window arithmetic.
-  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at `97725c1e9afe`. Core, Host and WGSL checks passed. Hosted Metal passed. The ROCm run failed when API-comparison rustdoc could not resolve the new Core module, and the AMD hardware job was skipped. [Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260125) · [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260073).
+  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at `97725c1e9afe`. Core, Host and WGSL checks passed. Hosted Metal passed. The ROCm run failed when API-comparison rustdoc could not resolve the new Core module, and the AMD hardware job was skipped. [Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260125) · [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260073). The [isolated-target replay](https://github.com/ryancinsight/hephaestus/actions/runs/47127384602) is pending.
 - [ ] **v0.32.3** · Native HIP empty products.
   [Implementation PR #570](https://github.com/ryancinsight/hephaestus/pull/570) covers whole-buffer filling and strided zero-contraction dispatch. Hosted checks passed, including Linux ROCm SDK and adapterless coverage. The native AMD job skipped, so this row remains open. [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/47022381281).
 - [ ] **v0.32.4** · f64 roll and zero-rate stateful updates.
-  [Implementation PR #571](https://github.com/ryancinsight/hephaestus/pull/571) records rank specialization and the zero-rate differential. Core and Host tests, generated shader checks, and CPU kernel probes passed. Required native GPU execution remains open.
+  [Implementation PR #571](https://github.com/ryancinsight/hephaestus/pull/571) records rank specialization and the zero-rate differential. Core and Host tests, generated shader checks, and CPU kernel probes passed. Hosted Metal, WGPU and CUDA jobs passed. The [original ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/47124571035) hit the stale Core artifact. The revised workflow reruns that comparison. Required native GPU execution remains open.
 - [ ] **v0.32.5** · API comparison and dependency floors.
+  [Implementation PR #573](https://github.com/ryancinsight/hephaestus/pull/573) shares the verifier from [Atlas #890](https://github.com/ryancinsight/atlas/pull/890). The local replay reproduced the old Core import failure and passed with isolated build outputs. A deliberate API break returned 100, and dependency resolution failure returned 101. The Rust 1.95 workspace check passed with the locked Leto and Leto Ops 0.52.0 floor. Hosted SDK comparison remains pending.
 - [ ] **v0.32.6** · Long-axis CUDA reduction.
 - [ ] **v0.32.7** · Readback and driver lifetimes.
 - [ ] **v0.32.8** · Feature and package baseline.
