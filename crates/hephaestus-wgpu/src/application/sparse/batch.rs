@@ -3,6 +3,7 @@
 use super::{PreparedSpmm, PreparedSpmv};
 use eunomia::Pod;
 use hephaestus_core::{DialectScalar, HephaestusError, Result, Wgsl};
+use std::borrow::Borrow;
 
 /// A prepared sparse operation that can be recorded into a shared command
 /// encoder.
@@ -44,14 +45,31 @@ impl<T> PreparedSparseDispatch<'_, T> {
 pub fn submit_prepared_sparse_batch<T: DialectScalar<Wgsl> + Pod>(
     operations: &[PreparedSparseDispatch<'_, T>],
 ) -> Result<()> {
-    let Some((first, rest)) = operations.split_first() else {
+    submit_prepared_sparse_batch_iter(operations.iter())
+}
+
+/// Submit a prepared batch from a replayable iterator without staging it.
+///
+/// Used by backend adapters that translate borrowed operation descriptors.
+/// The iterator and its clone must yield the same prepared operations.
+///
+/// # Errors
+///
+/// Returns a dispatch error when the operations belong to different devices.
+#[doc(hidden)]
+pub fn submit_prepared_sparse_batch_iter<'op, T: DialectScalar<Wgsl> + Pod>(
+    mut operations: impl Iterator<Item = impl Borrow<PreparedSparseDispatch<'op, T>>> + Clone,
+) -> Result<()> {
+    let Some(first) = operations.next() else {
         return Ok(());
     };
 
+    let first = first.borrow();
     let device = first.device();
-    if rest
-        .iter()
-        .any(|op| !std::ptr::eq(op.device().inner(), device.inner()))
+    // Validate the complete batch before recording any operation.
+    if operations
+        .clone()
+        .any(|op| !std::ptr::eq(op.borrow().device().inner(), device.inner()))
     {
         return Err(HephaestusError::DispatchFailed {
             message: "prepared sparse batch contains operations from different WGPU devices"
@@ -64,8 +82,9 @@ pub fn submit_prepared_sparse_batch<T: DialectScalar<Wgsl> + Pod>(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hephaestus-sparse-batch"),
         });
+    first.encode(&mut encoder);
     for operation in operations {
-        operation.encode(&mut encoder);
+        operation.borrow().encode(&mut encoder);
     }
     device.queue().submit(Some(encoder.finish()));
     Ok(())

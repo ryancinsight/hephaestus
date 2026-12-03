@@ -94,18 +94,15 @@ pub enum PreparedSparseDispatch<'a, T> {
 pub fn submit_prepared_sparse_batch<T: DialectScalar<Wgsl> + Pod>(
     operations: &[PreparedSparseDispatch<'_, T>],
 ) -> Result<()> {
-    let operations = operations
-        .iter()
-        .map(|operation| match operation {
-            PreparedSparseDispatch::Spmv(operation) => {
-                wgpu_backend::PreparedSparseDispatch::Spmv(&operation.inner)
-            }
-            PreparedSparseDispatch::Spmm(operation) => {
-                wgpu_backend::PreparedSparseDispatch::Spmm(&operation.inner)
-            }
-        })
-        .collect::<Vec<_>>();
-    wgpu_backend::submit_prepared_sparse_batch(&operations)
+    let operations = operations.iter().map(|operation| match operation {
+        PreparedSparseDispatch::Spmv(operation) => {
+            wgpu_backend::PreparedSparseDispatch::Spmv(&operation.inner)
+        }
+        PreparedSparseDispatch::Spmm(operation) => {
+            wgpu_backend::PreparedSparseDispatch::Spmm(&operation.inner)
+        }
+    });
+    wgpu_backend::application::sparse::submit_prepared_sparse_batch_iter(operations)
 }
 
 /// Prepare `y = A · x` for repeated dispatch into fixed Metal storage.
