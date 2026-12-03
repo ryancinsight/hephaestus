@@ -38,7 +38,7 @@ impl WgpuDevice {
         ];
 
         for (kind, options) in candidates {
-            match futures::executor::block_on(instance.request_adapter(&options)) {
+            match moirai_executor::block_on(instance.request_adapter(&options)) {
                 Err(error) => {
                     failures.push(format!("{backends:?}/{kind}: no adapter ({error})"));
                 }
