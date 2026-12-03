@@ -208,16 +208,11 @@ fn staging_mapping_is_reusable_after_consumer_unwind() {
     let expected = [1_u32, 2, 3, 4];
     let buffer = device.upload(&expected).expect("upload");
     let byte_len = WgpuDevice::byte_size::<u32>(expected.len()).expect("byte length");
-    let padded = WgpuDevice::padded_size::<u32>(expected.len()).expect("padded length");
 
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = device.stage_and_read(
-            buffer.raw(),
-            ReadbackRegion {
-                byte_offset: 0,
-                padded,
-                byte_len,
-            },
+            &buffer,
+            ReadbackRegion::new(0, byte_len).expect("region"),
             device_wait_deadline(),
             "hephaestus-staging-unwind",
             |_| panic!("intentional mapped-consumer unwind"),

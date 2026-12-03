@@ -2,6 +2,63 @@
 
 use super::*;
 
+#[cfg(feature = "decomposition")]
+#[test]
+fn matrix_readback_reuses_completion_and_host_storage() -> Result<()> {
+    use crate::application::decomposition::region::{MatrixRegion, MatrixRegionDownloadWorkspace};
+
+    let device = match WgpuDevice::try_default("matrix region readback") {
+        Ok(device) => device,
+        Err(HephaestusError::AdapterUnavailable { .. })
+            if std::env::var_os("HEPHAESTUS_WGPU_REQUIRE_DEVICE").is_none() =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let host: [f32; 12] = std::array::from_fn(|i| i as f32 + 1.0);
+    let source = device.upload(&host)?;
+    let scratch = device.alloc_zeroed::<f32>(8)?;
+    let mut workspace = MatrixRegionDownloadWorkspace::new(&device, &source, &scratch, 8)?;
+    let mut out = Vec::with_capacity(8);
+    let host_allocation = out.as_ptr();
+    let completion_pool = Arc::clone(&device.map_completion_pool);
+    let initial_overflow = completion_pool.overflow_allocation_count();
+    // The workspace keeps its provider and staging storage alive independently.
+    drop(device);
+    let region = MatrixRegion {
+        stride: 4,
+        row_start: 1,
+        col_start: 1,
+        rows: 1,
+        cols: 3,
+    };
+
+    workspace.download_into(region, &mut out)?;
+    assert_eq!(out, [6.0, 7.0, 8.0]);
+    assert!(matches!(
+        workspace.download_into(MatrixRegion { rows: 3, ..region }, &mut out),
+        Err(HephaestusError::TransferFailed { .. })
+    ));
+    assert_eq!(out, [6.0, 7.0, 8.0]);
+    workspace.download_into(
+        MatrixRegion {
+            row_start: 0,
+            col_start: 2,
+            cols: 2,
+            ..region
+        },
+        &mut out,
+    )?;
+    assert_eq!(out, [3.0, 4.0]);
+    assert_eq!(out.as_ptr(), host_allocation);
+    assert_eq!(
+        completion_pool.overflow_allocation_count(),
+        initial_overflow
+    );
+    Ok(())
+}
+
 /// Steady-state evidence: repeated same-size readbacks must be served by
 /// the staging pool (at most the first pays a fresh allocation), pinning
 /// the warm hit-rate contract the idle-decay deadline is designed around.

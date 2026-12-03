@@ -27,7 +27,7 @@ pub(super) use retention::StagingPoolAccounting;
 pub use state::WgpuDevice;
 
 use hephaestus_core::{HephaestusError, Result};
-use mapping::{MappingLifecycle, ReadbackRegion};
+use mapping::ReadbackRegion;
 use retention::{
     STAGING_POOL_MAX_BUFFERS, STAGING_POOL_MAX_BYTES, UNIFORM_POOL_MAX_BUFFERS,
     UNIFORM_POOL_MAX_BYTES,
