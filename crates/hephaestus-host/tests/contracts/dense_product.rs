@@ -6,7 +6,7 @@
 
 use hephaestus_conformance::{
     assert_dense_composition_contract, assert_dense_matrix_function_contract,
-    assert_dense_product_contract,
+    assert_dense_product_contract, assert_empty_dense_product_contract,
 };
 use hephaestus_core::{ComputeDevice, DenseProductOps, StridedView};
 use hephaestus_host::{HostDenseProductOps, HostDevice};
@@ -18,6 +18,12 @@ fn host_satisfies_the_dense_linalg_contracts() {
     assert_dense_product_contract(&device, &HostDenseProductOps);
     assert_dense_composition_contract(&device, &HostDenseProductOps);
     assert_dense_matrix_function_contract(&device, &HostDenseProductOps);
+}
+
+#[test]
+fn host_dense_products_write_the_empty_sum() {
+    assert_empty_dense_product_contract::<_, _, f32>(&HostDevice::new(), &HostDenseProductOps)
+        .expect("host empty-product contract");
 }
 
 /// `[[1,2],[3,4]] · [[5,6],[7,8]] = [[19,22],[43,50]]`, exact in `f64` — the

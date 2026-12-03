@@ -8,6 +8,7 @@ use hephaestus_core::{
 };
 use leto::Layout;
 
+use super::empty_product::{empty_factors, try_fill_zero};
 use super::{GpuMatrixLayout, map_layout, map_layout_err, to_i64};
 use crate::RocmDevice;
 use crate::application::pipeline::{LaunchConfig, PipelineKey, cached_kernel, launch_kernel};
@@ -98,11 +99,20 @@ extern "C" __global__ void batched_matmul_kernel(
     )
 }
 
+fn map_matrix_slice(layout: &Layout<3>) -> Result<GpuMatrixLayout> {
+    let [_, rows, cols] = layout.shape();
+    let [_, row_stride, col_stride] = layout.strides();
+    let matrix = Layout::try_new([rows, cols], [row_stride, col_stride], layout.offset())
+        .map_err(map_layout_err)?;
+    map_layout(&matrix)
+}
+
 /// Compute broadcasted batched matrix products into a caller-owned buffer.
 ///
 /// Singleton input batches broadcast to the output batch count. Each HIP
 /// block owns one 16×16 output tile for one batch, and launches are chunked at
 /// the grid-z limit rather than serializing one launch per batch.
+/// A zero contracted extent writes the empty sum to each output cell.
 ///
 /// # Errors
 ///
@@ -159,45 +169,37 @@ where
                 .to_string(),
         });
     }
-    if batch == 0 || rows == 0 || cols == 0 || lhs_shared == 0 {
+    if batch == 0 || rows == 0 || cols == 0 {
         return Ok(());
     }
 
-    let lhs_batch_stride = if lhs_batch == 1 {
-        0
+    let (a_meta, b_meta, a_batch_stride, b_batch_stride) = if lhs_shared == 0 {
+        if try_fill_zero(device, &out)? {
+            return Ok(());
+        }
+        let (a_meta, b_meta) = empty_factors(rows, cols)?;
+        (a_meta, b_meta, 0, 0)
     } else {
-        lhs.layout.strides()[0]
+        let batch_stride = |layout: &Layout<3>, label| {
+            let stride = if layout.shape()[0] == 1 {
+                0
+            } else {
+                layout.strides()[0]
+            };
+            to_i64(stride, label)
+        };
+        (
+            map_matrix_slice(lhs.layout)?,
+            map_matrix_slice(rhs.layout)?,
+            batch_stride(lhs.layout, "lhs batch stride")?,
+            batch_stride(rhs.layout, "rhs batch stride")?,
+        )
     };
-    let rhs_batch_stride = if rhs_batch == 1 {
-        0
-    } else {
-        rhs.layout.strides()[0]
-    };
-    let out_batch_stride = out.layout.strides()[0];
-    let lhs_matrix_layout = Layout::try_new(
-        [rows, lhs_shared],
-        [lhs.layout.strides()[1], lhs.layout.strides()[2]],
-        lhs.layout.offset(),
-    )
-    .expect("invariant: submatrix layout derives from a validated parent");
-    let rhs_matrix_layout = Layout::try_new(
-        [rhs_shared, cols],
-        [rhs.layout.strides()[1], rhs.layout.strides()[2]],
-        rhs.layout.offset(),
-    )
-    .expect("invariant: submatrix layout derives from a validated parent");
-    let out_matrix_layout = Layout::try_new(
-        [out_rows, out_cols],
-        [out.layout.strides()[1], out.layout.strides()[2]],
-        out.layout.offset(),
-    )
-    .expect("invariant: submatrix layout derives from a validated parent");
-    let a_meta = map_layout(&lhs_matrix_layout)?;
-    let b_meta = map_layout(&rhs_matrix_layout)?;
-    let c_meta = map_layout(&out_matrix_layout)?;
-    let a_batch_stride = to_i64(lhs_batch_stride, "lhs batch stride")?;
-    let b_batch_stride = to_i64(rhs_batch_stride, "rhs batch stride")?;
-    let c_batch_stride = to_i64(out_batch_stride, "out batch stride")?;
+    let c_meta = map_matrix_slice(out.layout)?;
+    let c_batch_stride = to_i64(out.layout.strides()[0], "out batch stride")?;
+    u32::try_from(batch - 1).map_err(|_| HephaestusError::DispatchFailed {
+        message: "batched matmul batch index exceeds u32 range".to_string(),
+    })?;
     let key = PipelineKey::BatchedMatmul {
         marker: core::any::TypeId::of::<BatchedMatmulKernel<T>>(),
         scalar: core::any::TypeId::of::<T>(),

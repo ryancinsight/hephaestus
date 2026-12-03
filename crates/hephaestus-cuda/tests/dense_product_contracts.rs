@@ -5,7 +5,7 @@
 use eunomia::NumericElement;
 use hephaestus_conformance::{
     assert_dense_composition_contract, assert_dense_matrix_function_contract,
-    assert_dense_product_contract,
+    assert_dense_product_contract, assert_empty_dense_product_contract,
 };
 use hephaestus_core::{
     ComputeDevice, CudaC, DenseProductOps, DialectScalar, HephaestusError, Result, StridedView,
@@ -169,85 +169,13 @@ fn empty_shared_extent_writes_zero<T: NumericElement + DialectScalar<CudaC>>(
 ) -> Result<()> {
     let _span =
         tracing::info_span!("empty_shared_extent", scalar = core::any::type_name::<T>()).entered();
-    let value = |n: usize| {
-        T::try_from_count(n)
-            .expect("invariant: every fixture constant is at most 99, exact in every tested scalar")
-    };
-    let sentinel = value(7);
-    // Rank-2 `[2,0] x [0,3] -> [2,3]`, strided output over padded
-    // backing: view cells {2,3,4,6,7,8} must zero, the other six backing
-    // cells must keep their sentinel.
-    let lhs_storage = device.upload(&[sentinel; 8])?;
-    let rhs_storage = device.upload(&[sentinel; 8])?;
-    let out_storage = device.upload(&[sentinel; 12])?;
-    let lhs_layout =
-        Layout::try_new([2, 0], [3, 1], 1).expect("invariant: empty-k row view is representable");
-    let rhs_layout = Layout::try_new([0, 3], [3, 1], 1)
-        .expect("invariant: empty-k column view is representable");
-    let out_layout =
-        Layout::try_new([2, 3], [4, 1], 2).expect("invariant: padded output view is representable");
-    CudaDenseProductOps.matmul_into(
-        device,
-        StridedView::new(&lhs_storage, &lhs_layout),
-        StridedView::new(&rhs_storage, &rhs_layout),
-        StridedView::new(&out_storage, &out_layout),
-    )?;
-    let mut backing = [T::ZERO; 12];
-    device.download(&out_storage, &mut backing)?;
-    let zero = T::ZERO;
-    assert_eq!(
-        backing,
-        [
-            sentinel, sentinel, zero, zero, zero, sentinel, zero, zero, zero, sentinel, sentinel,
-            sentinel
-        ]
-    );
-    // Inputs are never read when the shared extent is zero.
-    let mut lhs_backing = [T::ZERO; 8];
-    device.download(&lhs_storage, &mut lhs_backing)?;
-    assert_eq!(lhs_backing, [sentinel; 8]);
-    let mut rhs_backing = [T::ZERO; 8];
-    device.download(&rhs_storage, &mut rhs_backing)?;
-    assert_eq!(rhs_backing, [sentinel; 8]);
-
-    // Batched `[2,2,0] x [2,0,3] -> [2,2,3]`, dense sentinel output.
-    let batch_lhs = device.upload(&[sentinel; 8])?;
-    let batch_rhs = device.upload(&[sentinel; 8])?;
-    let batch_out = device.upload(&[sentinel; 12])?;
-    let batch_lhs_layout = Layout::try_new([2, 2, 0], [4, 3, 1], 0)
-        .expect("invariant: batched empty-k view is representable");
-    let batch_rhs_layout = Layout::try_new([2, 0, 3], [4, 1, 1], 0)
-        .expect("invariant: batched empty-k view is representable");
-    let batch_out_layout =
-        Layout::c_contiguous([2, 2, 3]).expect("invariant: batched output is representable");
-    CudaDenseProductOps.batched_matmul_into(
-        device,
-        StridedView::new(&batch_lhs, &batch_lhs_layout),
-        StridedView::new(&batch_rhs, &batch_rhs_layout),
-        StridedView::new(&batch_out, &batch_out_layout),
-    )?;
-    let mut batch_backing = [T::ZERO; 12];
-    device.download(&batch_out, &mut batch_backing)?;
-    assert_eq!(batch_backing, [T::ZERO; 12]);
-
-    // Empty output stays a no-op and succeeds (separate buffers: the
-    // alias rejection fires before the empty short-circuit by design).
-    let empty_lhs = device.upload(&[sentinel; 4])?;
-    let empty_rhs = device.upload(&[sentinel; 4])?;
-    let empty_out = device.upload(&[sentinel; 4])?;
-    let empty_layout =
-        Layout::c_contiguous([0, 0]).expect("invariant: empty matrix is representable");
-    CudaDenseProductOps.matmul_into(
-        device,
-        StridedView::new(&empty_lhs, &empty_layout),
-        StridedView::new(&empty_rhs, &empty_layout),
-        StridedView::new(&empty_out, &empty_layout),
-    )?;
-    let mut empty_backing = [T::ZERO; 4];
-    device.download(&empty_out, &mut empty_backing)?;
-    assert_eq!(empty_backing, [sentinel; 4]);
-
-    // Allocating forms return initialized zeros for the same shapes.
+    assert_empty_dense_product_contract::<_, _, T>(device, &CudaDenseProductOps)?;
+    let lhs_storage = device.alloc_zeroed::<T>(0)?;
+    let rhs_storage = device.alloc_zeroed::<T>(0)?;
+    let lhs_layout = Layout::c_contiguous([2, 0]).expect("empty lhs");
+    let rhs_layout = Layout::c_contiguous([0, 3]).expect("empty rhs");
+    let batch_lhs_layout = Layout::c_contiguous([1, 2, 0]).expect("empty broadcast batch");
+    let batch_rhs_layout = Layout::c_contiguous([2, 0, 3]).expect("empty batched rhs");
     let out = matmul(
         device,
         StridedOperand {
@@ -259,21 +187,21 @@ fn empty_shared_extent_writes_zero<T: NumericElement + DialectScalar<CudaC>>(
             layout: &rhs_layout,
         },
     )?;
-    let mut allocated = [sentinel; 6];
+    let mut allocated = [T::try_from_count(7).expect("sentinel"); 6];
     device.download(&out, &mut allocated)?;
     assert_eq!(allocated, [T::ZERO; 6]);
     let batch_allocated = batched_matmul(
         device,
         StridedOperand {
-            buffer: &batch_lhs,
+            buffer: &lhs_storage,
             layout: &batch_lhs_layout,
         },
         StridedOperand {
-            buffer: &batch_rhs,
+            buffer: &rhs_storage,
             layout: &batch_rhs_layout,
         },
     )?;
-    let mut batch_allocated_backing = [sentinel; 12];
+    let mut batch_allocated_backing = [T::try_from_count(7).expect("sentinel"); 12];
     device.download(&batch_allocated, &mut batch_allocated_backing)?;
     assert_eq!(batch_allocated_backing, [T::ZERO; 12]);
     Ok(())
