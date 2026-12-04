@@ -47,17 +47,15 @@ use super::view::StridedView;
 pub trait GatherOps<D: ComputeDevice, T: Pod> {
     /// Write `output[i] = input[i with dim := index[i]]` for every `i`.
     ///
-    /// The output buffer must not alias the input buffer: every thread
-    /// reads the input while other threads write the output, so sharing
-    /// storage would race. (The index buffer holds `u32` against the
-    /// output's `T`, so the two cannot name one buffer.)
+    /// The output buffer must not alias either the input or the index buffer:
+    /// every thread reads both while other threads write the output.
     ///
     /// # Errors
     ///
     /// Returns a typed dispatch error when `dim` is out of range, a
     /// non-`dim` dimension disagrees, the output shape does not match the
     /// index shape, any index value is out of range for the input's `dim`
-    /// extent, the output buffer aliases the input buffer, a layout is
+    /// extent, the output buffer aliases a read operand, a layout is
     /// unsupported, or the backend dispatch fails.
     fn gather_into<const N: usize>(
         &self,

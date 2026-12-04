@@ -62,6 +62,7 @@ Check a version only when its [backlog exit](../../backlog.md#hephaestus-stable-
 - [ ] **v0.33.2** · Cat, split and stack.
   The Host probe joined two f32 inputs of 256×512 with destinations already allocated. The largest allocation during each call fell from 1,048,576 bytes to 224 bytes for dense cat, dense stack and strided stack. Host split validates every destination before copying. The provider contracts exercise a strided split/cat round trip with an empty segment and check that a short late destination leaves earlier segments untouched. Stack compares reversed input and padded output against Leto. Device execution remains part of the sprint exit.
 - [ ] **v0.33.3** · Gather and index-select.
+  Index-select reuses the gather dispatch through a const-rank broadcast layout. The GPU paths share one pipeline cache entry per scalar and workgroup width while the original index buffer stays resident. The shared fixture checks exact u32 values, repeated and boundary indices, reversed strides, output padding, short storage and read-buffer aliasing. It rejects an output aliasing the indices before dispatch. Nine Core selection tests and all 96 Host contracts passed locally. The CUDA and HIP generated sources passed a CPU replay, and Naga validated WGSL. Record hosted and physical-device coverage at the tested revision.
 - [ ] **v0.33.4** · Scatter, index-put and embedding gradients.
 - [ ] **v0.33.5** · Mask, where and tile.
 - [ ] **v0.33.6** · Arg reduction, top-k, sort and nonzero.

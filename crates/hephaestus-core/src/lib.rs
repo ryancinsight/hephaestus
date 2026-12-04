@@ -95,7 +95,7 @@ pub use domain::fusion::{
 };
 pub use domain::gather::{GatherOps, validate_gather_shape};
 pub use domain::index_put::{IndexPutOps, validate_index_put_shape};
-pub use domain::index_select::{IndexSelectOps, validate_index_select_shape};
+pub use domain::index_select::{IndexSelectOps, plan_index_select, validate_index_select_shape};
 pub use domain::interface::{
     Access, BindingDecl, GroupedBindingDecl, GroupedKernelInterface, GroupedKernelSource,
     KernelInterface, KernelSource,
