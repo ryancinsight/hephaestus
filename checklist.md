@@ -56,6 +56,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 [Scope and acceptance for this line](backlog.md#v033--tensor-operation-and-coeus-integration).
 
 - [ ] **v0.33.0** · Coeus capability scope and public changes.
+  The [operation matrix](docs/verification/coeus-tensor-capabilities.md) records existing seams, Coeus binding gaps and first-pass cases. The prepared full reduction now composes the shared pack and reduction in one WGPU submission, including Metal. Close after the Host, software Vulkan and native Metal results confirm that a prepared offset view observes input writes and preserves output padding.
 - [ ] **v0.33.1** · Pad, roll and triangular masks.
 - [ ] **v0.33.2** · Cat, split and stack.
 - [ ] **v0.33.3** · Gather and index-select.

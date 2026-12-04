@@ -5,7 +5,7 @@ use hephaestus_core::{
 };
 use leto::Layout;
 
-use crate::application::elementwise_seam::WgpuElementwiseOps;
+use crate::application::elementwise_seam::{PreparedElementwise, WgpuElementwiseOps};
 use crate::application::prepared::{
     checked_submit, device_owner, validate_buffer_owner, validate_device_owner,
 };
@@ -18,42 +18,14 @@ use crate::infrastructure::device::{PipelineCache, WgpuDevice};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuFullReductionOps;
 
-/// Prepared full reduction over a retained contiguous input handle.
+/// Prepared full reduction with optional packing of the bound input view.
 pub struct PreparedFullReduction<T> {
     owner: PipelineCache,
     inner: PreparedReduction<T>,
+    packing: Option<Box<PreparedElementwise>>,
     output_buffer: WgpuBuffer<T>,
     output_byte_offset: u64,
     _source: WgpuBuffer<T>,
-}
-
-fn contiguous_reduction_source<T, const N: usize>(
-    device: &WgpuDevice,
-    input: StridedView<'_, WgpuBuffer<T>, N>,
-) -> Result<WgpuBuffer<T>>
-where
-    T: DialectScalar<Wgsl> + Pod + Send + Sync + 'static,
-{
-    let logical_len = input.layout.checked_size().map_err(map_layout_err)?;
-    input
-        .layout
-        .validate_storage_len(input.buffer.len)
-        .map_err(map_layout_err)?;
-    if logical_len == 0 {
-        return device.alloc_uninitialized(0);
-    }
-    if input.layout.is_c_contiguous() && logical_len == input.buffer.len {
-        return Ok(input.buffer.clone());
-    }
-
-    let out_layout = Layout::c_contiguous(input.layout.shape()).map_err(map_layout_err)?;
-    let contig = device.alloc_uninitialized::<T>(logical_len)?;
-    WgpuElementwiseOps.unary_into::<IdentityOp, N>(
-        device,
-        input,
-        StridedView::new(&contig, &out_layout),
-    )?;
-    Ok(contig)
 }
 
 impl<T> FullReductionOps<WgpuDevice, T> for WgpuFullReductionOps
@@ -89,11 +61,31 @@ where
             });
         }
 
-        let source = contiguous_reduction_source(device, input)?;
+        let logical_len = input.layout.checked_size().map_err(map_layout_err)?;
+        input
+            .layout
+            .validate_storage_len(input.buffer.len)
+            .map_err(map_layout_err)?;
+        let (source, packing) = if input.layout.is_c_contiguous() && logical_len == input.buffer.len
+        {
+            (input.buffer.clone(), None)
+        } else if logical_len == 0 {
+            (device.alloc_uninitialized(0)?, None)
+        } else {
+            let layout = Layout::c_contiguous(input.layout.shape()).map_err(map_layout_err)?;
+            let staging = device.alloc_uninitialized::<T>(logical_len)?;
+            let packing = WgpuElementwiseOps.prepare_unary_into::<IdentityOp, N>(
+                device,
+                input,
+                StridedView::new(&staging, &layout),
+            )?;
+            (staging, Some(Box::new(packing)))
+        };
         let prepared = prepare_reduction_with_width::<Op, T>(device, &source, BlockWidth::DEFAULT)?;
         Ok(PreparedFullReduction {
             owner: device_owner(device),
             inner: prepared,
+            packing,
             output_buffer: output.buffer.clone(),
             output_byte_offset: WgpuDevice::byte_size::<T>(output.layout.offset())?,
             _source: source,
@@ -112,6 +104,9 @@ where
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hephaestus-prepared-full-reduction"),
             });
+        if let Some(packing) = &prepared.packing {
+            packing.encode(&mut encoder, "hephaestus-full-reduction-pack");
+        }
         prepared.inner.encode(&mut encoder)?;
         let src = prepared.inner.output();
         encoder.copy_buffer_to_buffer(
