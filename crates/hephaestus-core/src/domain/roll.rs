@@ -123,6 +123,9 @@ pub fn validate_roll_shape<const N: usize>(
 /// Validate roll geometry and fold repeated axes into one normalized shift per
 /// axis. Empty axes have shift zero. Every other result is less than its extent.
 ///
+/// Each shift reduces to its residue through its unsigned magnitude and residues
+/// combine by overflow-free modular addition, so no width conversion is needed.
+///
 /// # Errors
 ///
 /// Returns the geometry errors documented by [`validate_roll_shape`].
@@ -133,19 +136,31 @@ pub fn plan_roll_shifts<const N: usize>(
     output_shape: [usize; N],
 ) -> Result<[usize; N]> {
     validate_roll_shape(input_shape, shifts, dims, output_shape)?;
-    let mut totals = [0_i128; N];
+    let mut plan = [0_usize; N];
     for (&shift, &dim) in shifts.iter().zip(dims) {
-        // Even a full addressable slice of isize values fits in an i128 sum.
-        totals[dim] += shift as i128;
-    }
-    Ok(core::array::from_fn(|axis| {
-        let extent = input_shape[axis];
+        let extent = input_shape[dim];
         if extent == 0 {
-            0
-        } else {
-            totals[axis].rem_euclid(extent as i128) as usize
+            continue;
         }
-    }))
+        let residue = shift.unsigned_abs() % extent;
+        let forward = if shift < 0 && residue != 0 {
+            extent - residue
+        } else {
+            residue
+        };
+        plan[dim] = add_modulo(plan[dim], forward, extent);
+    }
+    Ok(plan)
+}
+
+/// `(left + right) % extent` for residues below `extent`, without forming the
+/// sum.
+const fn add_modulo(left: usize, right: usize, extent: usize) -> usize {
+    if right >= extent - left {
+        right - (extent - left)
+    } else {
+        left + right
+    }
 }
 
 #[cfg(test)]
@@ -173,10 +188,31 @@ mod tests {
         let shape = [5, 0, 1];
         let shifts = [isize::MAX, isize::MAX, isize::MIN, isize::MIN, 3];
         let dims = [0, 0, 0, 1, 2];
-        let expected = ((isize::MAX % 5) * 2 + isize::MIN % 5).rem_euclid(5) as usize;
+        // 2 * (2^63 - 1) - 2^63 = 2^63 - 2 and 2^63 = 3 (mod 5), so the axis-0
+        // total is 1 (mod 5). Axis 1 is empty and axis 2 has extent one.
         assert_eq!(
             plan_roll_shifts(shape, &shifts, &dims, shape).expect("roll plan"),
-            [expected, 0, 0],
+            [1, 0, 0],
+        );
+    }
+
+    #[test]
+    fn combines_residues_beyond_half_the_address_space() {
+        // Three shifts of 2^63 - 1 total 2^64 + 2^63 - 3, which is
+        // 2^63 - 2 (mod 2^64 - 1); the residue sums exceed usize::MAX.
+        let shape = [usize::MAX];
+        let shifts = [isize::MAX; 3];
+        assert_eq!(
+            plan_roll_shifts(shape, &shifts, &[0; 3], shape).expect("roll plan"),
+            [usize::MAX / 2 - 1],
+        );
+    }
+
+    #[test]
+    fn residues_summing_to_the_extent_wrap_to_zero() {
+        assert_eq!(
+            plan_roll_shifts([5], &[2, 3], &[0, 0], [5]).expect("roll plan"),
+            [0],
         );
     }
 
