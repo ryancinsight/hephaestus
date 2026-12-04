@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use hephaestus_core::{BlockWidth, Result};
 
-use super::resources::same_device;
 use crate::application::pipeline::{
     LaunchConfig, PipelineKey, RocmKernel, cached_kernel, grid_size, launch_kernel,
 };
@@ -199,7 +198,7 @@ impl<'a, T> PreparedConvolutionBackward<'a, T> {
 }
 
 fn validate_device(owner: &RocmDevice, requested: &RocmDevice) -> Result<()> {
-    if same_device(owner, requested) {
+    if owner.same_context(requested) {
         Ok(())
     } else {
         Err(hephaestus_core::HephaestusError::DispatchFailed {
