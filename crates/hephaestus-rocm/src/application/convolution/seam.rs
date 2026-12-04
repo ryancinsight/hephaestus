@@ -10,12 +10,12 @@ use leto::{ConvolutionParameters, TransposedConvolutionParameters};
 use super::prepared::{
     PreparedConvolutionBackward, PreparedConvolutionForward, PreparedConvolutionGradient, compile,
 };
-use super::resources::{
-    backward_aliases, forward_aliases, validate_backward_device, validate_forward_device,
-};
 use crate::infrastructure::RocmBuffer;
 use crate::infrastructure::device::RocmDevice;
 use hephaestus_core::domain::accelerator::convolution::metadata::ConvolutionMeta;
+use hephaestus_core::domain::accelerator::convolution::resources::{
+    backward_aliases, forward_aliases, validate_backward_device, validate_forward_device,
+};
 use hephaestus_core::domain::accelerator::convolution::routing::{
     BiasMode, ConvolutionDirection, GradientTarget, forward_label, gradient_label,
     validate_spatial_rank,
@@ -67,7 +67,7 @@ where
         let plan = plan_convolution_forward::<T, _, R, S>(
             &operands,
             parameters,
-            forward_aliases(&operands),
+            forward_aliases::<RocmDevice, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::regular_forward(
@@ -105,7 +105,7 @@ where
         let plan = plan_convolution_backward::<T, _, R, S>(
             &operands,
             parameters,
-            backward_aliases(&operands),
+            backward_aliases::<RocmDevice, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::regular_backward(
@@ -136,7 +136,7 @@ where
         let plan = plan_transposed_convolution_forward::<T, _, R, S>(
             &operands,
             parameters,
-            forward_aliases(&operands),
+            forward_aliases::<RocmDevice, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::transposed_forward(
@@ -174,7 +174,7 @@ where
         let plan = plan_transposed_convolution_backward::<T, _, R, S>(
             &operands,
             parameters,
-            backward_aliases(&operands),
+            backward_aliases::<RocmDevice, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::transposed_backward(

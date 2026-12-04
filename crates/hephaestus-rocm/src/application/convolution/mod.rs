@@ -1,7 +1,6 @@
 //! Native ROCm implementation of the provider-owned convolution seam.
 
 mod prepared;
-mod resources;
 mod seam;
 
 pub use seam::RocmConvolutionOps;

@@ -8,6 +8,8 @@
 pub mod key;
 /// Device-ABI convolution metadata.
 pub mod metadata;
+/// Operand device membership and aliasing checks.
+pub mod resources;
 /// Kernel selection: direction, bias presence, gradient target and entry names.
 pub mod routing;
 /// C-family convolution kernel source.
