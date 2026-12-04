@@ -13,7 +13,7 @@ use crate::domain::launch::BlockWidth;
 
 const BLOCK_WIDTH: BlockWidth = BlockWidth::DEFAULT;
 
-pub fn compile<D, T: 'static>(
+pub(super) fn compile<D, T: 'static>(
     device: &D,
     entry: &'static str,
     spatial_rank: usize,
@@ -45,7 +45,7 @@ pub struct PreparedConvolutionForward<'a, D: DeviceApi, T: Pod> {
 }
 
 impl<'a, D: DeviceApi, T: Pod> PreparedConvolutionForward<'a, D, T> {
-    pub fn new<const R: usize>(
+    pub(super) fn new<const R: usize>(
         device: &'a D,
         kernel: Option<D::Kernel>,
         operands: ConvolutionForwardOperands<'a, D::Buffer<T>, R>,
@@ -64,7 +64,7 @@ impl<'a, D: DeviceApi, T: Pod> PreparedConvolutionForward<'a, D, T> {
         }
     }
 
-    pub fn dispatch(&self, device: &D) -> Result<()> {
+    pub(super) fn dispatch(&self, device: &D) -> Result<()> {
         validate_device(self.device, device)?;
         let Some(kernel) = self.kernel.as_ref() else {
             return Ok(());
@@ -81,7 +81,7 @@ impl<'a, D: DeviceApi, T: Pod> PreparedConvolutionForward<'a, D, T> {
     }
 }
 
-pub struct PreparedConvolutionGradient<'a, D: DeviceApi, T: Pod> {
+pub(super) struct PreparedConvolutionGradient<'a, D: DeviceApi, T: Pod> {
     kernel: Option<D::Kernel>,
     first: &'a D::Buffer<T>,
     second: Option<&'a D::Buffer<T>>,
@@ -133,7 +133,7 @@ pub struct PreparedConvolutionBackward<'a, D: DeviceApi, T: Pod> {
 }
 
 impl<'a, D: DeviceApi, T: Pod> PreparedConvolutionBackward<'a, D, T> {
-    pub const fn new(
+    pub(super) const fn new(
         device: &'a D,
         input: Option<PreparedConvolutionGradient<'a, D, T>>,
         weight: Option<PreparedConvolutionGradient<'a, D, T>>,
@@ -147,7 +147,7 @@ impl<'a, D: DeviceApi, T: Pod> PreparedConvolutionBackward<'a, D, T> {
         }
     }
 
-    pub fn gradient(
+    pub(super) fn gradient(
         kernel: Option<D::Kernel>,
         first: &'a D::Buffer<T>,
         second: Option<&'a D::Buffer<T>>,
@@ -158,7 +158,7 @@ impl<'a, D: DeviceApi, T: Pod> PreparedConvolutionBackward<'a, D, T> {
         PreparedConvolutionGradient::new(kernel, first, second, target, metadata, elements)
     }
 
-    pub fn dispatch(&self, device: &D) -> Result<()> {
+    pub(super) fn dispatch(&self, device: &D) -> Result<()> {
         validate_device(self.device, device)?;
         for gradient in [&self.input, &self.weight, &self.bias]
             .into_iter()

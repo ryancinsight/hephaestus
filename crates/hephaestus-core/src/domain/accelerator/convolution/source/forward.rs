@@ -1,8 +1,7 @@
 use super::super::routing::{BiasMode, ConvolutionDirection};
 use super::prelude::prelude;
 
-#[must_use]
-pub fn forward_source(
+pub(in super::super) fn forward_source(
     scalar: &str,
     entry: &str,
     direction: ConvolutionDirection,
