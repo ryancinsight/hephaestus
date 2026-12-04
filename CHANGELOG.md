@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking
+
+- [major] `DeviceApi` gains `same_device` and `owns_buffer`, which the
+  generic convolution family uses to keep its device-membership checks.
+  Out-of-tree `DeviceApi` implementors must add both.
+
 ## [0.32.0]
 
 ### Breaking

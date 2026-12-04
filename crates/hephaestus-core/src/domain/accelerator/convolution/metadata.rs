@@ -1,12 +1,16 @@
-use hephaestus_core::{HephaestusError, Result};
+//! Device-ABI convolution metadata shared by every C-family kernel.
+
+use eunomia::{Pod, Zeroable};
+
+use crate::domain::error::{HephaestusError, Result};
 use leto::{ConvolutionParameters, Layout, TransposedConvolutionParameters};
 
 const TENSOR_AXES: usize = 5;
 const SPATIAL_AXES: usize = 3;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(super) struct LayoutMeta {
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct LayoutMeta {
     shape: [i32; TENSOR_AXES],
     strides: [i32; TENSOR_AXES],
     offset: i32,
@@ -17,7 +21,7 @@ impl LayoutMeta {
     fn new<const R: usize>(layout: &Layout<R>) -> Result<Self> {
         if R > TENSOR_AXES {
             return Err(invalid(format!(
-                "convolution rank {R} exceeds ROCm metadata rank {TENSOR_AXES}"
+                "convolution rank {R} exceeds C-family metadata rank {TENSOR_AXES}"
             )));
         }
         let (minimum, maximum) = layout.checked_min_max_offsets().map_err(|error| {
@@ -27,12 +31,12 @@ impl LayoutMeta {
         })?;
         i32::try_from(minimum).map_err(|_| {
             invalid(format!(
-                "layout minimum offset {minimum} exceeds signed ROCm address range"
+                "layout minimum offset {minimum} exceeds signed C-family address range"
             ))
         })?;
         i32::try_from(maximum).map_err(|_| {
             invalid(format!(
-                "layout maximum offset {maximum} exceeds signed ROCm address range"
+                "layout maximum offset {maximum} exceeds signed C-family address range"
             ))
         })?;
 
@@ -60,11 +64,11 @@ impl LayoutMeta {
             strides,
             offset: i32::try_from(layout.offset()).map_err(|_| {
                 invalid(format!(
-                    "layout offset {} exceeds signed ROCm address range",
+                    "layout offset {} exceeds signed C-family address range",
                     layout.offset()
                 ))
             })?,
-            rank: i32::try_from(R).expect("invariant: ROCm metadata rank fits i32"),
+            rank: i32::try_from(R).expect("invariant: C-family metadata rank fits i32"),
         })
     }
 
@@ -79,8 +83,8 @@ impl LayoutMeta {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ConvolutionMeta {
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ConvolutionMeta {
     input: LayoutMeta,
     weight: LayoutMeta,
     output: LayoutMeta,
@@ -91,7 +95,7 @@ pub(super) struct ConvolutionMeta {
 }
 
 impl ConvolutionMeta {
-    pub(super) fn regular_forward<const R: usize, const S: usize>(
+    pub fn regular_forward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         output: &Layout<R>,
@@ -109,7 +113,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub(super) fn transposed_forward<const R: usize, const S: usize>(
+    pub fn transposed_forward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         output: &Layout<R>,
@@ -127,7 +131,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub(super) fn regular_backward<const R: usize, const S: usize>(
+    pub fn regular_backward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         grad_output: &Layout<R>,
@@ -144,7 +148,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub(super) fn transposed_backward<const R: usize, const S: usize>(
+    pub fn transposed_backward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         grad_output: &Layout<R>,
@@ -161,7 +165,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub(super) fn with_target<const R: usize>(mut self, target: &Layout<R>) -> Result<Self> {
+    pub fn with_target<const R: usize>(mut self, target: &Layout<R>) -> Result<Self> {
         self.destination = LayoutMeta::new(target)?;
         Ok(self)
     }
@@ -190,7 +194,7 @@ impl ConvolutionMeta {
 fn parameters<const S: usize>(values: &[usize; S], name: &str) -> Result<[i32; SPATIAL_AXES]> {
     if S > SPATIAL_AXES {
         return Err(invalid(format!(
-            "convolution spatial rank {S} exceeds ROCm metadata rank {SPATIAL_AXES}"
+            "convolution spatial rank {S} exceeds C-family metadata rank {SPATIAL_AXES}"
         )));
     }
     let mut result = [0; SPATIAL_AXES];
@@ -211,7 +215,7 @@ fn validate_product(extents: &[i32], name: &str) -> Result<()> {
     for (axis, &extent) in extents.iter().enumerate() {
         product = product.checked_mul(extent).ok_or_else(|| {
             invalid(format!(
-                "layout {name} element product overflows ROCm i32 at axis {axis}"
+                "layout {name} element product overflows C-family i32 at axis {axis}"
             ))
         })?;
     }
@@ -229,7 +233,7 @@ fn validate_axis_span(extent: usize, stride: isize, axis: usize) -> Result<()> {
         })?;
     if span > i32::MAX as usize {
         return Err(invalid(format!(
-            "layout address span {span} on axis {axis} exceeds signed ROCm range"
+            "layout address span {span} on axis {axis} exceeds signed C-family range"
         )));
     }
     Ok(())

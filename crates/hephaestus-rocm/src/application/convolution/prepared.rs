@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use hephaestus_core::{BlockWidth, Result};
 
-use super::metadata::ConvolutionMeta;
 use super::resources::same_device;
 use crate::application::pipeline::{
     LaunchConfig, PipelineKey, RocmKernel, cached_kernel, grid_size, launch_kernel,
 };
 use crate::infrastructure::RocmBuffer;
 use crate::infrastructure::device::RocmDevice;
+use hephaestus_core::domain::accelerator::convolution::metadata::ConvolutionMeta;
 
 const BLOCK_WIDTH: BlockWidth = BlockWidth::DEFAULT;
 

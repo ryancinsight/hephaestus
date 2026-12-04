@@ -119,7 +119,6 @@ pub(crate) enum PipelineKey {
     ColPivQr(ColPivQrStage),
     MultiStorage(u64),
     Stream(u64),
-    #[cfg(all(feature = "rocm", target_os = "linux"))]
     Convolution {
         entry: &'static str,
         scalar: TypeId,

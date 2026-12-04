@@ -6,7 +6,6 @@ use hephaestus_core::{
 };
 use leto::{ConvolutionParameters, TransposedConvolutionParameters};
 
-use super::metadata::ConvolutionMeta;
 use super::prepared::{
     PreparedConvolutionBackward, PreparedConvolutionForward, PreparedConvolutionGradient, compile,
 };
@@ -15,6 +14,7 @@ use super::resources::{
 };
 use crate::infrastructure::buffer::CudaBuffer;
 use crate::infrastructure::device::CudaDevice;
+use hephaestus_core::domain::accelerator::convolution::metadata::ConvolutionMeta;
 use hephaestus_core::domain::accelerator::convolution::routing::{
     BiasMode, ConvolutionDirection, GradientTarget, forward_label, gradient_label,
     validate_spatial_rank,

@@ -112,6 +112,18 @@ pub trait DeviceApi: ComputeDevice {
     /// Used to reject in-place operand aliasing before dispatch.
     fn buffers_alias<T: Pod>(lhs: &Self::Buffer<T>, rhs: &Self::Buffer<T>) -> bool;
 
+    /// Whether `self` and `other` drive the same device context.
+    ///
+    /// Prepared launches record the device they were planned on and refuse
+    /// dispatch on any other context.
+    fn same_device(&self, other: &Self) -> bool;
+
+    /// Whether `buffer` was allocated on this device's context.
+    ///
+    /// Families that launch against several operands check every operand
+    /// before planning, so a foreign allocation never reaches the driver.
+    fn owns_buffer<T: Pod>(&self, buffer: &Self::Buffer<T>) -> bool;
+
     /// Launch `kernel` over `geometry` with `params` followed by `operands`
     /// as its argument list.
     ///
