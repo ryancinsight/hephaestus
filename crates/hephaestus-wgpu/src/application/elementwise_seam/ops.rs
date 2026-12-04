@@ -54,7 +54,7 @@ where
         device: &WgpuDevice,
         prepared: &Self::PreparedUnary<'_, N>,
     ) -> Result<()> {
-        dispatch_prepared::<N>(device, prepared, "hephaestus-seam-unary")
+        dispatch_prepared(device, prepared, "hephaestus-seam-unary")
     }
 
     fn prepare_binary_into<'op, Op, const N: usize>(
@@ -75,7 +75,7 @@ where
         device: &WgpuDevice,
         prepared: &Self::PreparedBinary<'_, N>,
     ) -> Result<()> {
-        dispatch_prepared::<N>(device, prepared, "hephaestus-seam-binary")
+        dispatch_prepared(device, prepared, "hephaestus-seam-binary")
     }
 
     fn prepare_scalar_into<'op, Op, const N: usize>(
@@ -96,7 +96,7 @@ where
         device: &WgpuDevice,
         prepared: &Self::PreparedScalar<'_, N>,
     ) -> Result<()> {
-        dispatch_prepared::<N>(device, prepared, "hephaestus-seam-scalar")
+        dispatch_prepared(device, prepared, "hephaestus-seam-scalar")
     }
 
     fn prepare_typed_binary_into<'op, Op, const N: usize>(
@@ -124,6 +124,6 @@ where
         device: &WgpuDevice,
         prepared: &Self::PreparedTypedBinary<'_, N>,
     ) -> Result<()> {
-        dispatch_prepared::<N>(device, prepared, "hephaestus-seam-typed-binary")
+        dispatch_prepared(device, prepared, "hephaestus-seam-typed-binary")
     }
 }

@@ -55,7 +55,8 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 [Scope and acceptance for this line](backlog.md#v033--tensor-operation-and-coeus-integration).
 
-- [ ] **v0.33.0** · Coeus capability scope and public changes.
+- [x] **v0.33.0** · Coeus capability scope and prepared full reduction.
+  The [operation matrix](docs/verification/coeus-tensor-capabilities.md) records existing seams, Coeus binding gaps and first-pass cases. The prepared full reduction composes the shared pack and reduction in one WGPU submission, including Metal. All 94 local Host contracts passed at `d0ec694e5b14`, including the offset-input rewrite and output-padding clause. WGPU's minimal-feature build and warning-denied WGPU/Metal library Clippy passed. [Required software Vulkan](https://github.com/ryancinsight/hephaestus/actions/runs/47241276144) and [native Metal](https://github.com/ryancinsight/hephaestus/actions/runs/47241276047) passed at `a623311f0732`. [PR #579](https://github.com/ryancinsight/hephaestus/pull/579) merged as `b70ad85d1271`.
 - [ ] **v0.33.1** · Pad, roll and triangular masks.
   Host padding uses Leto's caller-owned output path when both buffers can be borrowed together. A local f32 allocation probe around the operation on a 511×509 input and 514×514 output measured one 1,056,784-byte allocation before the change and zero after it, for both dense and strided destinations. The shared roll plan reduces signed shifts once per axis. Provider fixtures cover extreme repeated shifts, short pad storage, and f32 triangular masks with reversed input and padded output. Device execution remains part of the sprint exit.
 - [ ] **v0.33.2** · Cat, split and stack.
