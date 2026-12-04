@@ -196,7 +196,7 @@ pub use full_reduction::assert_full_reduction_contract;
 pub use fusion::assert_fusion_contract;
 pub use gather::assert_gather_contract;
 pub use index_put::assert_index_put_contract;
-pub use index_select::assert_index_select_contract;
+pub use index_select::{assert_index_select_contract, assert_indexed_copy_contract};
 pub use interpolation::assert_interpolation_contract;
 pub use masked_fill::{assert_masked_fill_contract, assert_masked_fill_special_mask_values};
 pub use nonzero::{

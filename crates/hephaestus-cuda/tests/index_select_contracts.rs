@@ -1,8 +1,8 @@
 //! CUDA instantiation of the shared index-selection conformance clauses.
 
 #![cfg(feature = "cuda")]
-use hephaestus_conformance::assert_index_select_contract;
-use hephaestus_cuda::{CudaDevice, CudaIndexSelectOps};
+use hephaestus_conformance::{assert_index_select_contract, assert_indexed_copy_contract};
+use hephaestus_cuda::{CudaDevice, CudaGatherOps, CudaIndexSelectOps};
 
 #[test]
 fn cuda_satisfies_the_index_select_contract() {
@@ -16,4 +16,5 @@ fn cuda_satisfies_the_index_select_contract() {
     };
     assert_index_select_contract::<_, _, i32>(&device, &CudaIndexSelectOps);
     assert_index_select_contract::<_, _, f32>(&device, &CudaIndexSelectOps);
+    assert_indexed_copy_contract(&device, &CudaGatherOps, &CudaIndexSelectOps);
 }

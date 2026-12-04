@@ -17,6 +17,7 @@
 //! bounds-checks one width.
 
 use eunomia::Pod;
+use leto::Layout;
 
 use super::device::ComputeDevice;
 use super::error::{HephaestusError, Result};
@@ -49,17 +50,15 @@ use super::view::StridedView;
 pub trait IndexSelectOps<D: ComputeDevice, T: Pod> {
     /// Write `output[i] = input[i with dim := index[i_dim]]` for every `i`.
     ///
-    /// The output buffer must not alias the input buffer: every thread
-    /// reads the input while other threads write the output, so sharing
-    /// storage would race. (The index buffer holds `u32` against the
-    /// output's `T`, so the two cannot name one buffer.)
+    /// The output buffer must not alias either the input or the index buffer:
+    /// every thread reads both while other threads write the output.
     ///
     /// # Errors
     ///
     /// Returns a typed dispatch error when `dim` is out of range, a
     /// non-`dim` dimension disagrees, the output's `dim` extent is not the
     /// index length, any index value is out of range for the input's `dim`
-    /// extent, the output buffer aliases the input buffer, a layout is
+    /// extent, the output buffer aliases a read operand, a layout is
     /// unsupported, or the backend dispatch fails.
     fn index_select_into<const N: usize>(
         &self,
@@ -116,9 +115,52 @@ pub fn validate_index_select_shape<const N: usize>(
     Ok(())
 }
 
+/// Plan index selection as a broadcast gather without materializing indices.
+///
+/// The returned layout preserves the source index offset and signed stride.
+/// Only the selected axis advances through the rank-one index buffer.
+///
+/// # Errors
+///
+/// Returns the shape errors from [`validate_index_select_shape`] or a
+/// dispatch error if the original index storage or lifted layout is invalid.
+pub fn plan_index_select<const N: usize>(
+    input_shape: [usize; N],
+    dim: usize,
+    index: &Layout<1>,
+    index_storage_len: usize,
+    output_shape: [usize; N],
+) -> Result<Layout<N>> {
+    validate_index_select_shape(input_shape, dim, index.shape()[0], output_shape)?;
+    index
+        .validate_storage_len(index_storage_len)
+        .map_err(crate::map_layout_err)?;
+    let mut strides = [0; N];
+    strides[dim] = index.strides()[0];
+    Layout::try_new(output_shape, strides, index.offset()).map_err(crate::map_layout_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_a_reversed_index_view_without_copying() {
+        let index = Layout::try_new([4], [-2], 7).expect("rank-one view");
+        let lifted = plan_index_select([3, 2], 0, &index, 8, [4, 2]).expect("lifted view");
+        assert_eq!(lifted.shape(), [4, 2]);
+        assert_eq!(lifted.strides(), [-2, 0]);
+        assert_eq!(lifted.offset(), 7);
+        assert_eq!(lifted.offset_of([3, 1]).expect("last index"), 1);
+    }
+
+    #[test]
+    fn validates_original_index_storage_even_for_an_empty_output() {
+        let index = Layout::c_contiguous([2]).expect("rank-one view");
+        let error = plan_index_select([3, 0], 0, &index, 1, [2, 0])
+            .expect_err("a short original index must fail");
+        assert!(matches!(error, HephaestusError::DispatchFailed { .. }));
+    }
 
     #[test]
     fn accepts_the_exact_index_select_geometry() {

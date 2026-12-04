@@ -163,10 +163,6 @@ pub(crate) enum PipelineKey {
         scalar: TypeId,
         width: u32,
     },
-    IndexSelect {
-        scalar: TypeId,
-        width: u32,
-    },
     IndexPut {
         scalar: TypeId,
         width: u32,

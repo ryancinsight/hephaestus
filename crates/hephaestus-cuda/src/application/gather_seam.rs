@@ -75,16 +75,14 @@ fn gather_source<T: DialectScalar<CudaC>>() -> String {
     int in_off = (int)cmeta.offsets[0];
     int idx_off = (int)cmeta.offsets[1];
     int out_off = (int)cmeta.offsets[2];
-    unsigned int dim_coord = 0u;
     for (int p = 7; p >= 0; --p) {{
         unsigned int out_dim = cmeta.out_shape[p];
         unsigned int c = rem % out_dim;
         rem = rem / out_dim;
-        in_off = in_off + (int)c * cmeta.in_strides[p];
         idx_off = idx_off + (int)c * cmeta.idx_strides[p];
         out_off = out_off + (int)c * cmeta.out_strides[p];
-        if (p == dim_lane) {{
-            dim_coord = c;
+        if (p != dim_lane) {{
+            in_off = in_off + (int)c * cmeta.in_strides[p];
         }}
     }}
     unsigned int g = indices[(unsigned int)idx_off];
@@ -93,7 +91,7 @@ fn gather_source<T: DialectScalar<CudaC>>() -> String {
         return;
     }}
     int dim_stride = cmeta.in_strides[dim_lane];
-    in_off = in_off - (int)dim_coord * dim_stride + (int)g * dim_stride;
+    in_off = in_off + (int)g * dim_stride;
     out[(unsigned int)out_off] = input[(unsigned int)in_off];
 }}
 "#,
@@ -130,101 +128,120 @@ where
             output.layout.shape(),
         )?;
 
-        let in_layout = input.layout;
-        let idx_layout = index.layout;
-        let out_layout = output.layout;
-        in_layout
-            .validate_storage_len(input.buffer.len())
-            .map_err(map_layout_err)?;
-        idx_layout
-            .validate_storage_len(index.buffer.len())
-            .map_err(map_layout_err)?;
-        out_layout
-            .validate_storage_len(output.buffer.len())
-            .map_err(map_layout_err)?;
-        if !out_layout.is_injective().map_err(map_layout_err)? {
-            return Err(HephaestusError::DispatchFailed {
-                message: "gather output layout must be non-overlapping".to_string(),
-            });
-        }
-        if output.buffer.aliases(input.buffer) {
-            return Err(HephaestusError::DispatchFailed {
-                message: "gather output buffer must not alias the input buffer".to_string(),
-            });
-        }
-        let len = out_layout.checked_size().map_err(map_layout_err)?;
-        if len == 0 {
-            return Ok(());
-        }
-
-        let dim_extent = in_layout.shape()[dim];
-        if dim_extent == 0 {
-            // No input cell exists for any thread to read, so the kernel
-            // could not even bind its source — but every index is
-            // trivially out of range for an empty gather dimension.
-            return Err(HephaestusError::InvalidConfiguration {
-                message: format!(
-                    "gather encountered an index out of range for dim {dim} extent {dim_extent}",
-                ),
-            });
-        }
-
-        let width = BlockWidth::DEFAULT;
-        let key = PipelineKey::Gather {
-            scalar: TypeId::of::<T>(),
-            width: width.get(),
-        };
-        let kernel = cached_kernel(device, key, "gather_kernel", || gather_source::<T>())?;
-
-        let mut meta = GatherNdMeta {
-            out_shape: pad_shape(out_layout.shape())?,
-            in_strides: pad_strides(in_layout.strides())?,
-            idx_strides: pad_strides(idx_layout.strides())?,
-            out_strides: pad_strides(out_layout.strides())?,
-            offsets: [
-                to_u32(in_layout.offset(), "input offset")?,
-                to_u32(idx_layout.offset(), "index offset")?,
-                to_u32(out_layout.offset(), "output offset")?,
-                to_u32(len, "dispatch size")?,
-            ],
-            params: [
-                to_u32(8 - N + dim, "gather dim lane")?,
-                to_u32(dim_extent, "gather dim extent")?,
-                0,
-                0,
-            ],
-        };
-        let error_flag = device.alloc_zeroed::<u32>(1)?;
-        let mut input_ptr = input.buffer.raw();
-        let mut index_ptr = index.buffer.raw();
-        let mut out_ptr = output.buffer.raw();
-        let mut flag_ptr = error_flag.raw();
-
-        // Argument list mirrors `gather_kernel(GatherNdMeta, const T*,
-        // const unsigned int*, T*, unsigned int*)`.
-        let mut args: [*mut core::ffi::c_void; 5] = [
-            core::ptr::addr_of_mut!(meta).cast::<GatherNdMeta>().cast(),
-            core::ptr::addr_of_mut!(input_ptr).cast::<u64>().cast(),
-            core::ptr::addr_of_mut!(index_ptr).cast::<u64>().cast(),
-            core::ptr::addr_of_mut!(out_ptr).cast::<u64>().cast(),
-            core::ptr::addr_of_mut!(flag_ptr).cast::<u64>().cast(),
-        ];
-        launch_kernel(
-            device,
-            &kernel,
-            LaunchConfig::linear(grid_size(len, width)?, width),
-            &mut args,
-        )?;
-
-        let mut flag_host = [0u32; 1];
-        device.download(&error_flag, &mut flag_host)?;
-        if flag_host[0] != 0 {
-            return Err(HephaestusError::InvalidConfiguration {
-                message: format!(
-                    "gather encountered an index out of range for dim {dim} extent {dim_extent}",
-                ),
-            });
-        }
-        Ok(())
+        dispatch_gather(device, input, dim, index, output, "gather")
     }
+}
+
+pub(crate) fn dispatch_gather<T, const N: usize>(
+    device: &CudaDevice,
+    input: StridedView<'_, CudaBuffer<T>, N>,
+    dim: usize,
+    index: StridedView<'_, CudaBuffer<u32>, N>,
+    output: StridedView<'_, CudaBuffer<T>, N>,
+    operation: &str,
+) -> Result<()>
+where
+    T: DialectScalar<CudaC> + Pod,
+{
+    let in_layout = input.layout;
+    let idx_layout = index.layout;
+    let out_layout = output.layout;
+    in_layout
+        .validate_storage_len(input.buffer.len())
+        .map_err(map_layout_err)?;
+    idx_layout
+        .validate_storage_len(index.buffer.len())
+        .map_err(map_layout_err)?;
+    out_layout
+        .validate_storage_len(output.buffer.len())
+        .map_err(map_layout_err)?;
+    if !out_layout.is_injective().map_err(map_layout_err)? {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!("{operation} output layout must be non-overlapping"),
+        });
+    }
+    if output.buffer.aliases(input.buffer) {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!("{operation} output buffer must not alias the input buffer"),
+        });
+    }
+    if output.buffer.aliases(index.buffer) {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!("{operation} output buffer must not alias the index buffer"),
+        });
+    }
+    let len = out_layout.checked_size().map_err(map_layout_err)?;
+    if len == 0 {
+        return Ok(());
+    }
+
+    let dim_extent = in_layout.shape()[dim];
+    if dim_extent == 0 {
+        // No input cell exists for any thread to read, so the kernel
+        // could not even bind its source — but every index is
+        // trivially out of range for an empty gather dimension.
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "{operation} encountered an index out of range for dim {dim} extent {dim_extent}",
+            ),
+        });
+    }
+
+    let width = BlockWidth::DEFAULT;
+    let key = PipelineKey::Gather {
+        scalar: TypeId::of::<T>(),
+        width: width.get(),
+    };
+    let kernel = cached_kernel(device, key, "gather_kernel", || gather_source::<T>())?;
+
+    let mut meta = GatherNdMeta {
+        out_shape: pad_shape(out_layout.shape())?,
+        in_strides: pad_strides(in_layout.strides())?,
+        idx_strides: pad_strides(idx_layout.strides())?,
+        out_strides: pad_strides(out_layout.strides())?,
+        offsets: [
+            to_u32(in_layout.offset(), "input offset")?,
+            to_u32(idx_layout.offset(), "index offset")?,
+            to_u32(out_layout.offset(), "output offset")?,
+            to_u32(len, "dispatch size")?,
+        ],
+        params: [
+            to_u32(8 - N + dim, "gather dim lane")?,
+            to_u32(dim_extent, "gather dim extent")?,
+            0,
+            0,
+        ],
+    };
+    let error_flag = device.alloc_zeroed::<u32>(1)?;
+    let mut input_ptr = input.buffer.raw();
+    let mut index_ptr = index.buffer.raw();
+    let mut out_ptr = output.buffer.raw();
+    let mut flag_ptr = error_flag.raw();
+
+    // Argument list mirrors `gather_kernel(GatherNdMeta, const T*,
+    // const unsigned int*, T*, unsigned int*)`.
+    let mut args: [*mut core::ffi::c_void; 5] = [
+        core::ptr::addr_of_mut!(meta).cast::<GatherNdMeta>().cast(),
+        core::ptr::addr_of_mut!(input_ptr).cast::<u64>().cast(),
+        core::ptr::addr_of_mut!(index_ptr).cast::<u64>().cast(),
+        core::ptr::addr_of_mut!(out_ptr).cast::<u64>().cast(),
+        core::ptr::addr_of_mut!(flag_ptr).cast::<u64>().cast(),
+    ];
+    launch_kernel(
+        device,
+        &kernel,
+        LaunchConfig::linear(grid_size(len, width)?, width),
+        &mut args,
+    )?;
+
+    let mut flag_host = [0u32; 1];
+    device.download(&error_flag, &mut flag_host)?;
+    if flag_host[0] != 0 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "{operation} encountered an index out of range for dim {dim} extent {dim_extent}",
+            ),
+        });
+    }
+    Ok(())
 }

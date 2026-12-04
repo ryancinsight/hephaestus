@@ -80,18 +80,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var in_off = i32(gmeta.offsets.x);
     var idx_off = i32(gmeta.offsets.y);
     var out_off = i32(gmeta.offsets.z);
-    var dim_coord = 0u;
     for (var p: i32 = 7; p >= 0; p = p - 1) {{
         let group = p / 4;
         let lane = p % 4;
         let out_dim = gmeta.out_shape[group][lane];
         let c = rem % out_dim;
         rem = rem / out_dim;
-        in_off = in_off + i32(c) * gmeta.in_strides[group][lane];
         idx_off = idx_off + i32(c) * gmeta.idx_strides[group][lane];
         out_off = out_off + i32(c) * gmeta.out_strides[group][lane];
-        if (p == dim_lane) {{
-            dim_coord = c;
+        if (p != dim_lane) {{
+            in_off = in_off + i32(c) * gmeta.in_strides[group][lane];
         }}
     }}
     let g = indices[u32(idx_off)];
@@ -102,7 +100,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let stride_group = dim_lane / 4;
     let stride_lane = dim_lane % 4;
     let dim_stride = gmeta.in_strides[stride_group][stride_lane];
-    in_off = in_off - i32(dim_coord) * dim_stride + i32(g) * dim_stride;
+    in_off = in_off + i32(g) * dim_stride;
     out[u32(out_off)] = input[u32(in_off)];
 }}
 "#,
@@ -142,7 +140,7 @@ where
 /// Returns a typed dispatch error when `dim` is out of range, a non-`dim`
 /// dimension disagrees, the output shape does not match the index shape,
 /// any index value is out of range for the input's `dim` extent, the
-/// output buffer aliases the input buffer, a layout is unsupported, or the
+/// output buffer aliases a read operand, a layout is unsupported, or the
 /// backend dispatch fails.
 pub fn gather_into<T, const N: usize>(
     device: &WgpuDevice,
@@ -166,6 +164,21 @@ where
         output.layout.shape(),
     )?;
 
+    dispatch_gather(device, input, dim, index, output, block_width, "gather")
+}
+
+pub(crate) fn dispatch_gather<T, const N: usize>(
+    device: &WgpuDevice,
+    input: StridedView<'_, WgpuBuffer<T>, N>,
+    dim: usize,
+    index: StridedView<'_, WgpuBuffer<u32>, N>,
+    output: StridedView<'_, WgpuBuffer<T>, N>,
+    block_width: BlockWidth,
+    operation: &str,
+) -> Result<()>
+where
+    T: DialectScalar<Wgsl> + Pod,
+{
     let in_layout = input.layout;
     let idx_layout = index.layout;
     let out_layout = output.layout;
@@ -180,12 +193,17 @@ where
         .map_err(map_layout_err)?;
     if !out_layout.is_injective().map_err(map_layout_err)? {
         return Err(HephaestusError::DispatchFailed {
-            message: "gather output layout must be non-overlapping".to_string(),
+            message: format!("{operation} output layout must be non-overlapping"),
         });
     }
     if output.buffer.aliases(input.buffer) {
         return Err(HephaestusError::DispatchFailed {
-            message: "gather output buffer must not alias the input buffer".to_string(),
+            message: format!("{operation} output buffer must not alias the input buffer"),
+        });
+    }
+    if output.buffer.aliases(index.buffer) {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!("{operation} output buffer must not alias the index buffer"),
         });
     }
     let len = out_layout.checked_size().map_err(map_layout_err)?;
@@ -200,7 +218,7 @@ where
         // range for an empty gather dimension.
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
-                "gather encountered an index out of range for dim {dim} extent {dim_extent}",
+                "{operation} encountered an index out of range for dim {dim} extent {dim_extent}",
             ),
         });
     }
@@ -293,7 +311,7 @@ where
     if flag_host[0] != 0 {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
-                "gather encountered an index out of range for dim {dim} extent {dim_extent}",
+                "{operation} encountered an index out of range for dim {dim} extent {dim_extent}",
             ),
         });
     }
