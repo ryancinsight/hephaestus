@@ -1,6 +1,6 @@
 # Coeus tensor operation matrix
 
-The v0.33.0 review uses [Coeus at `f4e5cbca3914`](https://github.com/ryancinsight/coeus/tree/f4e5cbca39143695ca81182b796e24fa1f87f9ef). Its accelerator adapters use the released Hephaestus 0.32.0 graph. The matrix identifies the existing Core seams and the cases to qualify against the public Coeus entry points. A seam's presence establishes a candidate binding. The [release checklist](../../checklist.md) records executed evidence.
+The v0.33.0 review uses [Coeus at `f4e5cbca3914`](https://github.com/ryancinsight/coeus/tree/f4e5cbca39143695ca81182b796e24fa1f87f9ef). Its accelerator adapters use the released Hephaestus 0.32.0 graph. The matrix identifies the existing Core seams and the cases to qualify against the public Coeus entry points. A seam's presence establishes a candidate binding. The [release checklist](../release/checklist.md) records executed evidence.
 
 Use f32 values for the first pass. Check other scalar types against each backend's declared capabilities before adding them to the supported matrix. Ranks and layouts describe the initial cases to qualify. Shape, layout and alias checks must return typed errors before changing caller-owned output where the seam promises that behavior. Compare host-visible results against the listed oracle and preserve the public Coeus output shape and type.
 

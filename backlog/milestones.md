@@ -1,6 +1,6 @@
 # Hephaestus milestone ladder
 
-[Release scope and support policy](../docs/adr/0088-release-scope-1-0.md) · [Versioned backlog](../backlog.md#hephaestus-stable-qualification) · [Release checklist](../checklist.md)
+[Release scope and support policy](../docs/adr/0088-release-scope-1-0.md) · [Versioned backlog](../backlog.md#hephaestus-stable-qualification) · [Release checklist](../docs/release/checklist.md)
 
 <a id="M-compute-contracts"></a>
 **M-compute-contracts** (0.32.10) needs: (none) — current device and reference contracts, v0.32.1–v0.32.10.
@@ -23,5 +23,5 @@ The versions shown are current planning targets. Each minor closes when all requ
 
 - v0.36 exit (currently planned through v0.36.11): rehearse ordered Rust packaging and Python wheel validation, complete the facade distribution decision, test public features and supported platforms, and verify partial publication recovery and downstream upgrades.
 - Beta exit: freeze and document the critical support and public API matrix after review.
-- RC exit: exact-source acceptance and independent consumer results pass with all applicable hardware and distribution gates in the [release checklist](../checklist.md#stable-promotion).
+- RC exit: exact-source acceptance and independent consumer results pass with all applicable hardware and distribution gates in the [release checklist](../docs/release/checklist.md#stable-promotion).
 - Stable exit: release authority is recorded, verified artifacts are published in dependency order, and independent installs succeed. Internal conformance advances with the repository release.
