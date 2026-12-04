@@ -77,7 +77,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         rem = rem / out_dim;
         // Input and output share shape, so the output extent is the roll
         // modulus; the back-shift is already reduced below it.
-        let src_c = (c + out_dim - rmeta.back_shifts[group][lane]) % out_dim;
+        let back = rmeta.back_shifts[group][lane];
+        var src_c: u32;
+        if (c >= back) {{
+            src_c = c - back;
+        }} else {{
+            src_c = out_dim - (back - c);
+        }}
         in_off = in_off + i32(src_c) * rmeta.in_strides[group][lane];
         out_off = out_off + i32(c) * rmeta.out_strides[group][lane];
     }}
@@ -136,7 +142,7 @@ where
         assert!(N <= MAX_STRIDED_RANK, "roll dispatch supports rank <= 8");
     }
 
-    hephaestus_core::validate_roll_shape(
+    let shifts = hephaestus_core::plan_roll_shifts(
         input.layout.shape(),
         shifts,
         dims,
@@ -168,23 +174,9 @@ where
         return Ok(());
     }
 
-    // Fold every pair into one effective per-axis shift in i128, then
-    // reduce modulo the extent: exact, once per axis, never per thread.
-    let mut totals = [0i128; N];
-    for (&shift, &dim) in shifts.iter().zip(dims.iter()) {
-        totals[dim] += shift as i128;
-    }
     let mut back_shifts = [0u32; 8];
-    for (d, &total) in totals.iter().enumerate() {
-        let extent = in_layout.shape()[d];
-        // The reduced shift is below the extent, hence below `usize::MAX`;
-        // the fallible conversion keeps the function total regardless.
-        let reduced = total.rem_euclid(extent as i128);
-        let reduced_usize =
-            usize::try_from(reduced).map_err(|_| HephaestusError::InvalidConfiguration {
-                message: format!("roll back-shift {reduced} exceeds the usize range"),
-            })?;
-        back_shifts[8 - N + d] = to_u32(reduced_usize, "roll back-shift")?;
+    for (d, shift) in shifts.into_iter().enumerate() {
+        back_shifts[8 - N + d] = to_u32(shift, "roll back-shift")?;
     }
 
     let meta = RollMeta {

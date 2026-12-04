@@ -18,7 +18,7 @@ use std::any::TypeId;
 use eunomia::{Pod, Zeroable};
 use hephaestus_core::{
     BlockWidth, DeviceBuffer, DialectScalar, HephaestusError, HipC, MAX_STRIDED_RANK, Result,
-    RollOps, StridedView, map_layout_err, pad_shape, pad_strides, to_u32, validate_roll_shape,
+    RollOps, StridedView, map_layout_err, pad_shape, pad_strides, plan_roll_shifts, to_u32,
 };
 
 use crate::RocmDevice;
@@ -73,7 +73,8 @@ fn roll_source<T: DialectScalar<HipC>>() -> String {
         unsigned int out_dim = cmeta.out_shape[p];
         unsigned int c = rem % out_dim;
         rem = rem / out_dim;
-        unsigned int src_c = (c + out_dim - cmeta.back_shifts[p]) % out_dim;
+        unsigned int back = cmeta.back_shifts[p];
+        unsigned int src_c = c >= back ? c - back : out_dim - (back - c);
         in_off = in_off + (int)src_c * cmeta.in_strides[p];
         out_off = out_off + (int)c * cmeta.out_strides[p];
     }}
@@ -106,7 +107,7 @@ where
             assert!(N <= MAX_STRIDED_RANK, "roll dispatch supports rank <= 8");
         }
 
-        validate_roll_shape(input.layout.shape(), shifts, dims, output.layout.shape())?;
+        let shifts = plan_roll_shifts(input.layout.shape(), shifts, dims, output.layout.shape())?;
 
         let in_layout = input.layout;
         let out_layout = output.layout;
@@ -133,24 +134,9 @@ where
             return Ok(());
         }
 
-        // Fold every pair into one effective per-axis shift in i128, then
-        // reduce modulo the extent: exact, once per axis, never per
-        // thread. The reduced shift is below the extent, hence below
-        // `usize::MAX`; the fallible conversion keeps the function total
-        // regardless.
-        let mut totals = [0i128; N];
-        for (&shift, &dim) in shifts.iter().zip(dims.iter()) {
-            totals[dim] += shift as i128;
-        }
         let mut back_shifts = [0u32; 8];
-        for (d, &total) in totals.iter().enumerate() {
-            let extent = in_layout.shape()[d];
-            let reduced = total.rem_euclid(extent as i128);
-            let reduced_usize =
-                usize::try_from(reduced).map_err(|_| HephaestusError::InvalidConfiguration {
-                    message: format!("roll back-shift {reduced} exceeds the usize range"),
-                })?;
-            back_shifts[8 - N + d] = to_u32(reduced_usize, "roll back-shift")?;
+        for (d, shift) in shifts.into_iter().enumerate() {
+            back_shifts[8 - N + d] = to_u32(shift, "roll back-shift")?;
         }
 
         let width = BlockWidth::DEFAULT;
