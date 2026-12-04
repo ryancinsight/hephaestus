@@ -6,13 +6,12 @@ use hephaestus_core::{
 use leto::Layout;
 
 use crate::CudaDevice;
-use crate::application::pipeline::{PipelineKey, cached_kernel};
+use crate::application::prepared_axis_reduction::prepare_reduce_axis_into;
 use crate::application::strided::{StridedOperand, map_layout_err};
 use crate::infrastructure::buffer::CudaBuffer;
 
 use super::full::reduction;
-use super::plan::{launch_axis_dispatch, plan_axis_reduction_dispatch};
-use super::shaders::axis_reduction_shader_source;
+use super::plan::validate_axis;
 
 /// Whether a rank-2 layout is a dense scalar collapse along `axis` —
 /// one output over a C-contiguous full-extent input.
@@ -31,25 +30,19 @@ pub(crate) fn is_dense_scalar_layout(layout: &Layout<2>, axis: usize) -> bool {
 /// Whether a rank-2 axis reduction collapses to a scalar over a dense
 /// full-buffer input — exactly a full reduction.
 ///
-/// The axis kernel spawns one thread per output with serial per-thread
-/// accumulation, so a scalar reduction over N elements runs on ONE thread
-/// (~13.5ms at N=1M, measured). The parallel full reduction does the same
-/// work in ~120us end-to-end. The dense full-buffer conditions below are
-/// what make the two spellings identical element-for-element.
+/// This layout can use the dedicated full-reduction kernel.
 fn is_dense_scalar_reduction<T>(input: &StridedOperand<'_, T, 2>, axis: usize) -> bool {
     let shape = input.layout.shape();
-    // Non-empty: on an empty axis the kernel path writes the identity while
-    // the full reduction returns an empty buffer, so empty stays slow.
+    // Keep empty-axis handling in the shared strided planner.
     is_dense_scalar_layout(input.layout, axis)
         && !input.buffer.is_empty()
-        && input.buffer.len() == shape[0] * shape[1]
+        && shape[0].checked_mul(shape[1]) == Some(input.buffer.len())
 }
 
 /// Reduce a rank-2 strided matrix along `axis`, preserving the reduced axis as length one.
 ///
-/// A scalar reduction over a dense full-buffer input dispatches to the
-/// parallel full reduction instead of the one-thread-per-output axis kernel;
-/// all other shapes take the axis path.
+/// Long f32 and f64 sums use a parallel tree. Floating-point rounding can
+/// differ from a left-to-right sum.
 pub fn reduce_axis_into<Op, T>(
     device: &CudaDevice,
     input: StridedOperand<'_, T, 2>,
@@ -61,28 +54,11 @@ where
     Op: CombineExpr<CudaC>,
     T: DialectScalar<CudaC> + Pod + OpIdentity<Op> + IdentityToken<Op, CudaC>,
 {
-    let Some(dispatch) = plan_axis_reduction_dispatch(input, axis, output, width)? else {
-        return Ok(());
-    };
-
-    if is_dense_scalar_reduction(&input, axis) {
-        let full = reduction::<Op, T>(device, input.buffer)?;
-        device.copy_buffer(&full, output.buffer)?;
-        return Ok(());
+    if is_dense_scalar_reduction(&input, axis) && output.buffer.len() == 1 {
+        validate_axis(input, axis, output, width)?;
+        return device.copy_buffer(&reduction::<Op, T>(device, input.buffer)?, output.buffer);
     }
-
-    let key = PipelineKey::AxisReduction {
-        op: std::any::TypeId::of::<Op>(),
-        scalar: std::any::TypeId::of::<T>(),
-        axis,
-        width: width.get(),
-    };
-
-    let kernel = cached_kernel(device, key, "axis_reduction_kernel", || {
-        axis_reduction_shader_source::<Op, T>()
-    })?;
-
-    launch_axis_dispatch(device, &kernel, dispatch, &input, &output, width)
+    prepare_reduce_axis_into::<Op, T>(device, input, axis, output, width)?.dispatch(device)
 }
 
 /// Reduce a rank-2 strided matrix along `axis`, allocating a C-contiguous output buffer.
