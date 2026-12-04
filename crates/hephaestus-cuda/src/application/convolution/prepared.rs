@@ -73,19 +73,19 @@ impl<'a, T> PreparedConvolutionForward<'a, T> {
         let mut bias = self.bias.map(CudaBuffer::raw);
         if let Some(bias) = bias.as_mut() {
             let mut args = [
+                argument(&mut metadata),
                 argument(&mut input),
                 argument(&mut weight),
                 argument(bias),
                 argument(&mut output),
-                argument(&mut metadata),
             ];
             return launch(device, kernel, self.elements, &mut args);
         }
         let mut args = [
+            argument(&mut metadata),
             argument(&mut input),
             argument(&mut weight),
             argument(&mut output),
-            argument(&mut metadata),
         ];
         launch(device, kernel, self.elements, &mut args)
     }
@@ -129,17 +129,17 @@ impl<'a, T> PreparedConvolutionGradient<'a, T> {
         let mut metadata = self.metadata;
         if let Some(second) = second.as_mut() {
             let mut args = [
+                argument(&mut metadata),
                 argument(&mut first),
                 argument(second),
                 argument(&mut target),
-                argument(&mut metadata),
             ];
             return launch(device, kernel, self.elements, &mut args);
         }
         let mut args = [
+            argument(&mut metadata),
             argument(&mut first),
             argument(&mut target),
-            argument(&mut metadata),
         ];
         launch(device, kernel, self.elements, &mut args)
     }

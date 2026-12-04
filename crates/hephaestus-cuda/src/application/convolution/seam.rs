@@ -6,7 +6,6 @@ use hephaestus_core::{
 };
 use leto::{ConvolutionParameters, TransposedConvolutionParameters};
 
-use super::kernel::{backward_source, forward_source};
 use super::metadata::ConvolutionMeta;
 use super::prepared::{
     PreparedConvolutionBackward, PreparedConvolutionForward, PreparedConvolutionGradient, compile,
@@ -14,12 +13,13 @@ use super::prepared::{
 use super::resources::{
     backward_aliases, forward_aliases, validate_backward_device, validate_forward_device,
 };
-use super::routing::{
+use crate::infrastructure::buffer::CudaBuffer;
+use crate::infrastructure::device::CudaDevice;
+use hephaestus_core::domain::accelerator::convolution::routing::{
     BiasMode, ConvolutionDirection, GradientTarget, forward_label, gradient_label,
     validate_spatial_rank,
 };
-use crate::infrastructure::buffer::CudaBuffer;
-use crate::infrastructure::device::CudaDevice;
+use hephaestus_core::domain::accelerator::convolution::source::{backward_source, forward_source};
 
 trait CudaConvolutionScalar: DialectScalar<CudaC> + Pod + Send + Sync + 'static {}
 
