@@ -1,6 +1,8 @@
-//! Native ROCm implementation of the provider-owned convolution seam.
+//! ROCm provider for generic regular and transposed convolution.
 
-mod prepared;
-mod seam;
+use hephaestus_core::CFamilyConvolutionOps;
 
-pub use seam::RocmConvolutionOps;
+use crate::RocmDevice;
+
+/// ROCm's generic convolution provider.
+pub type RocmConvolutionOps = CFamilyConvolutionOps<RocmDevice>;

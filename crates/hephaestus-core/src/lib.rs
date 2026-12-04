@@ -24,7 +24,9 @@ pub mod domain;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 
-pub use domain::accelerator::convolution::key::ConvolutionKey;
+pub use domain::accelerator::convolution::{
+    CFamilyConvolutionOps, ConvolutionDialect, ConvolutionKey,
+};
 pub use domain::accelerator::device_api::{DeviceApi, LaunchGeometry};
 pub use domain::accelerator::scan::{
     AXIS_SCAN_ENTRY, AxisScanDialect, AxisScanKey, AxisScanLaunch, AxisScanOps, PreparedAxisScan,

@@ -1,64 +1,98 @@
+//! Generic C-family implementation of the provider-owned convolution seam.
+
+use core::marker::PhantomData;
+
 use eunomia::Pod;
-use hephaestus_core::{
-    ConvolutionBackwardOperands, ConvolutionForwardOperands, ConvolutionOps, CudaC, DialectScalar,
-    HephaestusError, Result, StridedView, plan_convolution_backward, plan_convolution_forward,
-    plan_transposed_convolution_backward, plan_transposed_convolution_forward,
-};
 use leto::{ConvolutionParameters, TransposedConvolutionParameters};
 
-use crate::infrastructure::buffer::CudaBuffer;
-use crate::infrastructure::device::CudaDevice;
-use hephaestus_core::domain::accelerator::convolution::metadata::ConvolutionMeta;
-use hephaestus_core::domain::accelerator::convolution::prepared::{
+use super::key::ConvolutionKey;
+use super::metadata::ConvolutionMeta;
+use super::prepared::{
     PreparedConvolutionBackward, PreparedConvolutionForward, PreparedConvolutionGradient, compile,
 };
-use hephaestus_core::domain::accelerator::convolution::resources::{
+use super::resources::{
     backward_aliases, forward_aliases, validate_backward_device, validate_forward_device,
 };
-use hephaestus_core::domain::accelerator::convolution::routing::{
+use super::routing::{
     BiasMode, ConvolutionDirection, GradientTarget, forward_label, gradient_label,
     validate_spatial_rank,
 };
-use hephaestus_core::domain::accelerator::convolution::source::{backward_source, forward_source};
+use super::source::{backward_source, forward_source};
+use crate::domain::accelerator::device_api::DeviceApi;
+use crate::domain::convolution::{
+    ConvolutionBackwardOperands, ConvolutionForwardOperands, ConvolutionOps,
+    plan_convolution_backward, plan_convolution_forward, plan_transposed_convolution_backward,
+    plan_transposed_convolution_forward,
+};
+use crate::domain::dialect::{CudaC, DialectScalar, HipC, KernelDialect};
+use crate::domain::error::{HephaestusError, Result};
+use crate::domain::view::StridedView;
 
-trait CudaConvolutionScalar: DialectScalar<CudaC> + Pod + Send + Sync + 'static {}
+/// A kernel dialect that compiles the shared C-family convolution source.
+///
+/// CUDA C and HIP C accept the same text, so both opt in; a dialect whose
+/// launch ABI or syntax differs (WGSL, MSL) keeps its own provider.
+pub trait ConvolutionDialect: KernelDialect {}
 
-impl CudaConvolutionScalar for f32 {}
-impl CudaConvolutionScalar for f64 {}
+impl ConvolutionDialect for CudaC {}
+impl ConvolutionDialect for HipC {}
 
-/// CUDA implementation of provider-owned convolution.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CudaConvolutionOps;
+/// Device bound shared by the generic convolution helpers.
+trait Device: DeviceApi<CacheKey: From<ConvolutionKey>, Dialect: ConvolutionDialect> {}
 
-impl<T> ConvolutionOps<CudaDevice, T> for CudaConvolutionOps
+impl<D> Device for D where D: DeviceApi<CacheKey: From<ConvolutionKey>, Dialect: ConvolutionDialect> {}
+
+/// Generic C-family implementation of regular and transposed convolution.
+///
+/// Monomorphizes per [`DeviceApi`]; vendor crates alias it instead of
+/// carrying a copy of the planning, metadata, source and launch code.
+#[derive(Clone, Copy, Debug)]
+pub struct CFamilyConvolutionOps<D>(PhantomData<fn() -> D>);
+
+impl<D> CFamilyConvolutionOps<D> {
+    /// Construct the convolution operation marker for device `D`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<D> Default for CFamilyConvolutionOps<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D, T> ConvolutionOps<D, T> for CFamilyConvolutionOps<D>
 where
-    T: CudaConvolutionScalar,
+    D: Device + 'static,
+    T: DialectScalar<D::Dialect> + Pod + Send + Sync + 'static,
 {
     type PreparedForward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionForward<'a, CudaDevice, T>
+        = PreparedConvolutionForward<'a, D, T>
     where
-        CudaDevice: 'a,
+        D: 'a,
         T: 'a;
     type PreparedBackward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionBackward<'a, CudaDevice, T>
+        = PreparedConvolutionBackward<'a, D, T>
     where
-        CudaDevice: 'a,
+        D: 'a,
         T: 'a;
     type PreparedTransposedForward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionForward<'a, CudaDevice, T>
+        = PreparedConvolutionForward<'a, D, T>
     where
-        CudaDevice: 'a,
+        D: 'a,
         T: 'a;
     type PreparedTransposedBackward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionBackward<'a, CudaDevice, T>
+        = PreparedConvolutionBackward<'a, D, T>
     where
-        CudaDevice: 'a,
+        D: 'a,
         T: 'a;
 
     fn prepare_convolution_forward<'a, const R: usize, const S: usize>(
         &self,
-        device: &'a CudaDevice,
-        operands: ConvolutionForwardOperands<'a, CudaBuffer<T>, R>,
+        device: &'a D,
+        operands: ConvolutionForwardOperands<'a, D::Buffer<T>, R>,
         parameters: ConvolutionParameters<S>,
     ) -> Result<Self::PreparedForward<'a, R, S>> {
         validate_spatial_rank::<S>()?;
@@ -66,7 +100,7 @@ where
         let plan = plan_convolution_forward::<T, _, R, S>(
             &operands,
             parameters,
-            forward_aliases::<CudaDevice, T, R>(&operands),
+            forward_aliases::<D, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::regular_forward(
@@ -87,7 +121,7 @@ where
 
     fn dispatch_convolution_forward<const R: usize, const S: usize>(
         &self,
-        device: &CudaDevice,
+        device: &D,
         prepared: &Self::PreparedForward<'_, R, S>,
     ) -> Result<()> {
         prepared.dispatch(device)
@@ -95,8 +129,8 @@ where
 
     fn prepare_convolution_backward<'a, const R: usize, const S: usize>(
         &self,
-        device: &'a CudaDevice,
-        operands: ConvolutionBackwardOperands<'a, CudaBuffer<T>, R>,
+        device: &'a D,
+        operands: ConvolutionBackwardOperands<'a, D::Buffer<T>, R>,
         parameters: ConvolutionParameters<S>,
     ) -> Result<Self::PreparedBackward<'a, R, S>> {
         validate_spatial_rank::<S>()?;
@@ -104,7 +138,7 @@ where
         let plan = plan_convolution_backward::<T, _, R, S>(
             &operands,
             parameters,
-            backward_aliases::<CudaDevice, T, R>(&operands),
+            backward_aliases::<D, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::regular_backward(
@@ -118,7 +152,7 @@ where
 
     fn dispatch_convolution_backward<const R: usize, const S: usize>(
         &self,
-        device: &CudaDevice,
+        device: &D,
         prepared: &Self::PreparedBackward<'_, R, S>,
     ) -> Result<()> {
         prepared.dispatch(device)
@@ -126,8 +160,8 @@ where
 
     fn prepare_convolution_transposed_forward<'a, const R: usize, const S: usize>(
         &self,
-        device: &'a CudaDevice,
-        operands: ConvolutionForwardOperands<'a, CudaBuffer<T>, R>,
+        device: &'a D,
+        operands: ConvolutionForwardOperands<'a, D::Buffer<T>, R>,
         parameters: TransposedConvolutionParameters<S>,
     ) -> Result<Self::PreparedTransposedForward<'a, R, S>> {
         validate_spatial_rank::<S>()?;
@@ -135,7 +169,7 @@ where
         let plan = plan_transposed_convolution_forward::<T, _, R, S>(
             &operands,
             parameters,
-            forward_aliases::<CudaDevice, T, R>(&operands),
+            forward_aliases::<D, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::transposed_forward(
@@ -156,7 +190,7 @@ where
 
     fn dispatch_convolution_transposed_forward<const R: usize, const S: usize>(
         &self,
-        device: &CudaDevice,
+        device: &D,
         prepared: &Self::PreparedTransposedForward<'_, R, S>,
     ) -> Result<()> {
         prepared.dispatch(device)
@@ -164,8 +198,8 @@ where
 
     fn prepare_convolution_transposed_backward<'a, const R: usize, const S: usize>(
         &self,
-        device: &'a CudaDevice,
-        operands: ConvolutionBackwardOperands<'a, CudaBuffer<T>, R>,
+        device: &'a D,
+        operands: ConvolutionBackwardOperands<'a, D::Buffer<T>, R>,
         parameters: TransposedConvolutionParameters<S>,
     ) -> Result<Self::PreparedTransposedBackward<'a, R, S>> {
         validate_spatial_rank::<S>()?;
@@ -173,7 +207,7 @@ where
         let plan = plan_transposed_convolution_backward::<T, _, R, S>(
             &operands,
             parameters,
-            backward_aliases::<CudaDevice, T, R>(&operands),
+            backward_aliases::<D, T, R>(&operands),
         )?;
         plan.validate_address_limit(signed_address_limit())?;
         let metadata = ConvolutionMeta::transposed_backward(
@@ -187,22 +221,23 @@ where
 
     fn dispatch_convolution_transposed_backward<const R: usize, const S: usize>(
         &self,
-        device: &CudaDevice,
+        device: &D,
         prepared: &Self::PreparedTransposedBackward<'_, R, S>,
     ) -> Result<()> {
         prepared.dispatch(device)
     }
 }
 
-fn prepare_forward<'a, T, const R: usize>(
-    device: &'a CudaDevice,
-    operands: ConvolutionForwardOperands<'a, CudaBuffer<T>, R>,
+fn prepare_forward<'a, D, T, const R: usize>(
+    device: &'a D,
+    operands: ConvolutionForwardOperands<'a, D::Buffer<T>, R>,
     metadata: ConvolutionMeta,
     elements: usize,
     direction: ConvolutionDirection,
-) -> Result<PreparedConvolutionForward<'a, CudaDevice, T>>
+) -> Result<PreparedConvolutionForward<'a, D, T>>
 where
-    T: CudaConvolutionScalar,
+    D: Device + 'static,
+    T: DialectScalar<D::Dialect> + Pod + 'static,
 {
     let (_, entry) = forward_label(direction);
     let bias_mode = if operands.bias.is_some() {
@@ -214,7 +249,7 @@ where
         None
     } else {
         let source = forward_source(T::TYPE_TOKEN, entry, direction, bias_mode, R - 2);
-        Some(compile::<CudaDevice, T>(
+        Some(compile::<D, T>(
             device,
             entry,
             R - 2,
@@ -227,14 +262,15 @@ where
     ))
 }
 
-fn prepare_backward<'a, T, const R: usize>(
-    device: &'a CudaDevice,
-    operands: ConvolutionBackwardOperands<'a, CudaBuffer<T>, R>,
+fn prepare_backward<'a, D, T, const R: usize>(
+    device: &'a D,
+    operands: ConvolutionBackwardOperands<'a, D::Buffer<T>, R>,
     metadata: ConvolutionMeta,
     direction: ConvolutionDirection,
-) -> Result<PreparedConvolutionBackward<'a, CudaDevice, T>>
+) -> Result<PreparedConvolutionBackward<'a, D, T>>
 where
-    T: CudaConvolutionScalar,
+    D: Device + 'static,
+    T: DialectScalar<D::Dialect> + Pod + 'static,
 {
     let input = operands
         .gradients
@@ -274,16 +310,17 @@ where
     ))
 }
 
-fn prepare_gradient<'a, T, const R: usize>(
-    device: &CudaDevice,
-    operands: &ConvolutionBackwardOperands<'a, CudaBuffer<T>, R>,
-    target: StridedView<'a, CudaBuffer<T>, R>,
+fn prepare_gradient<'a, D, T, const R: usize>(
+    device: &D,
+    operands: &ConvolutionBackwardOperands<'a, D::Buffer<T>, R>,
+    target: StridedView<'a, D::Buffer<T>, R>,
     metadata: ConvolutionMeta,
     direction: ConvolutionDirection,
     gradient: GradientTarget,
-) -> Result<PreparedConvolutionGradient<'a, CudaDevice, T>>
+) -> Result<PreparedConvolutionGradient<'a, D, T>>
 where
-    T: CudaConvolutionScalar,
+    D: Device + 'static,
+    T: DialectScalar<D::Dialect> + Pod + 'static,
 {
     let (_, entry) = gradient_label(direction, gradient);
     let elements = target.layout.checked_size().map_err(layout_error)?;
@@ -291,13 +328,7 @@ where
         None
     } else {
         let source = backward_source(T::TYPE_TOKEN, entry, direction, gradient, R - 2);
-        Some(compile::<CudaDevice, T>(
-            device,
-            entry,
-            R - 2,
-            false,
-            source,
-        )?)
+        Some(compile::<D, T>(device, entry, R - 2, false, source)?)
     };
     let metadata = metadata.with_target(target.layout)?;
     let second = match gradient {
@@ -319,15 +350,16 @@ where
     ))
 }
 
-fn prepare_bias_gradient<'a, T, const R: usize>(
-    device: &CudaDevice,
-    operands: &ConvolutionBackwardOperands<'a, CudaBuffer<T>, R>,
-    target: StridedView<'a, CudaBuffer<T>, 1>,
+fn prepare_bias_gradient<'a, D, T, const R: usize>(
+    device: &D,
+    operands: &ConvolutionBackwardOperands<'a, D::Buffer<T>, R>,
+    target: StridedView<'a, D::Buffer<T>, 1>,
     metadata: ConvolutionMeta,
     direction: ConvolutionDirection,
-) -> Result<PreparedConvolutionGradient<'a, CudaDevice, T>>
+) -> Result<PreparedConvolutionGradient<'a, D, T>>
 where
-    T: CudaConvolutionScalar,
+    D: Device + 'static,
+    T: DialectScalar<D::Dialect> + Pod + 'static,
 {
     let gradient = GradientTarget::Bias;
     let (_, entry) = gradient_label(direction, gradient);
@@ -336,13 +368,7 @@ where
         None
     } else {
         let source = backward_source(T::TYPE_TOKEN, entry, direction, gradient, R - 2);
-        Some(compile::<CudaDevice, T>(
-            device,
-            entry,
-            R - 2,
-            false,
-            source,
-        )?)
+        Some(compile::<D, T>(device, entry, R - 2, false, source)?)
     };
     Ok(PreparedConvolutionBackward::gradient(
         kernel,
@@ -355,7 +381,7 @@ where
 }
 
 fn signed_address_limit() -> usize {
-    usize::try_from(i32::MAX).expect("invariant: supported CUDA hosts represent i32 in usize")
+    usize::try_from(i32::MAX).expect("invariant: supported hosts represent i32 in usize")
 }
 
 fn layout_error(error: leto::LetoError) -> HephaestusError {
