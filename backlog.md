@@ -733,21 +733,6 @@ Source decision: [Atlas ADR 0001](../../docs/adr/0001-gpu-accelerator-substrate.
   authority plus PyPI trusted-publisher registration; neither is implied by the
   active provider-development scope.
 
-## [HEPH-SCAN-LIMIT-AUDIT] [patch] — done
-
-- Owner: Codex; scope: scan theorem/ADR and synchronized provider PM records.
-- Acceptance: determine whether the current one-workgroup tiled scan actually
-  hits a line-length workgroup/shared-memory limit before adding a multi-pass
-  kernel; record the algebraic bound and a concrete re-open trigger.
-- Evidence: both WGPU and CUDA contracts already exercise `L = 513` with
-  `BlockWidth::DEFAULT` (`W = 256`), so `L > W` is covered. Each lane loops
-  over `ceil(L/W)` values while shared storage remains exactly `W` partials;
-  shared-memory use is therefore `O(W)`, independent of `L`. No correctness
-  gap justifies a multi-pass implementation in this increment.
-- Closure: KS-5b remains a performance follow-up only; reopen when a measured
-  device-specific line-length or latency budget is exceeded, with a derived
-  floating-point bound for any reordered multi-pass path.
-
 ## Open
 
 The KS-1 … KS-10 kernel-seam program this section tracked is delivered: the core
@@ -964,3 +949,17 @@ status ledger that stood here is program history; recover any entry with
 - Outcome: windows equal `adaptive_window` for every u32 `in_len`, `out_len`, by an exact multiply-divide in the kernel or a typed refusal of `in_len * out_len + out_len - 1 > u32::MAX` at dispatch validation (a bound of `in_len * out_len` alone admits the 65535 x 65537 case).
 - Acceptance: a test that fails at the basis evaluates both bounds at `in_len = out_len = 65536`, at `in_len = 65535`, `out_len = 65537`, `out_idx = 65536`, and at the u32 edges against `adaptive_window`; device tests on the 65536 case where an adapter exists.
 - Needs: none. Next step: choose exact arithmetic or refusal against the seam contract, then pin the window expressions as the tile counts are pinned in `index_arithmetic.rs`.
+
+<a id="heph-wgpu-test-abort-1"></a>
+## HEPH-WGPU-TEST-ABORT-1 — WGPU test process aborts with 0xc0000005 under load [patch] — todo
+- priority: correctness
+- milestone: M-compute-contracts
+- needs: none
+- basis: 18476c90391897813c8d42b454067a34ed8aa08a
+- Scope: `crates/hephaestus-wgpu/src/test_support.rs`; the `module_cases_share_process_state` tests in 14 files under `crates/hephaestus-wgpu/src/`; `crates/hephaestus-wgpu/src/infrastructure/device/acquisition.rs`. `.config/nextest.toml` is read, not changed.
+- Observed: in a pre-push tests stage log, `hephaestus-wgpu application::convolution::tests::module_cases_share_process_state` ended `ABORT` after 5.516 s with `code 0xc0000005: Invalid access to memory location. (os error 998)`; 882 of 883 started tests passed and 110 of 993 never ran after nextest cancelled. The log names no adapter, backend or case. In source at the basis: `.config/nextest.toml` already places `hephaestus-wgpu` in test-group `gpu-serial` (max-threads 1), citing this exit code, so one invocation never overlaps GPU tests; a second process on the adapter is outside the group. `run_cases` runs the cases of a test under `catch_unwind` in one process (an access violation is not a panic: the process ends and no case is named), and each case acquires a device through `WgpuDevice::try_default`, which builds a new `wgpu::Instance` (`acquisition.rs` lines 13 to 16). ADR 0072 records an f64 builtin dispatch access violation on a named Vulkan adapter, a separate cause class until a reproduction says otherwise.
+- Reported, unverified: the aborting test passes alone in 3 of 3 runs; a full `-p hephaestus-wgpu` run aborted `stream_setup::module_cases_share_process_state`; a full run on unmodified origin/master aborted two tests (`loss`, `stream`) once, then passed 133 of 133.
+- Hypothesis (unverified): a driver or wgpu fault in repeated per-case Instance and device creation and teardown, made likely by GPU contention from other host processes (builds, peer test runs). The evidence does not exclude a defect in the code under test.
+- Outcome: full `-p hephaestus-wgpu` runs complete without a process abort under host load; the faulting shared state is identified and fixed where it is touched, never by retry, extra serialization, a raised timeout or a smaller workload.
+- Acceptance: at the basis, a stated reproduction (nextest invocation, concurrent load, run count R) aborts with 0xc0000005 at a measured rate p. At the fix, N = ceil(ln 0.05 / ln(1 - p)) consecutive full `cargo nextest run -p hephaestus-wgpu` runs under that load show zero aborts, bounding the residual rate below p at 95 percent confidence ((1 - p)^N <= 0.05), and a named regression test for the identified cause fails at the basis and passes at the fix. A cause outside this repository closes only with the reproduction filed upstream and the mitigation owned by its own item.
+- Next step: reproduce with no profile or retry change: loop `cargo nextest run -p hephaestus-wgpu -E 'test(module_cases_share_process_state)' --no-capture` alone, then beside a second concurrent invocation on the same adapter plus a CPU-saturating build, recording each exit code; have `run_cases` emit each case name through tracing before it runs so the aborting case is named; read the Windows Application Error event (faulting module and offset) or take a minidump; record the adapter and backend; classify the shared state touched.
