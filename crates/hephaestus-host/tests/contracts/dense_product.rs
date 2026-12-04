@@ -4,7 +4,7 @@
 //! function roles per ADR 0044/0046: the same clause suites the GPU backends
 //! run execute against the CPU reference pair.
 
-use eunomia::{Bf16, F16, NumericElement, Pod};
+use eunomia::{Bf16, Complex, F16, NumericElement, Pod};
 use hephaestus_conformance::{
     assert_dense_composition_contract, assert_dense_matrix_function_contract,
     assert_dense_product_contract, assert_empty_dense_product_contract,
@@ -43,6 +43,16 @@ fn host_dense_products_write_the_empty_sum_for_every_shipped_scalar() {
     empty_products_write_the_additive_zero::<u32>();
     empty_products_write_the_additive_zero::<F16>();
     empty_products_write_the_additive_zero::<Bf16>();
+    empty_products_write_the_additive_zero::<i8>();
+    empty_products_write_the_additive_zero::<u8>();
+    empty_products_write_the_additive_zero::<i16>();
+    empty_products_write_the_additive_zero::<u16>();
+    empty_products_write_the_additive_zero::<i64>();
+    empty_products_write_the_additive_zero::<u64>();
+    empty_products_write_the_additive_zero::<isize>();
+    empty_products_write_the_additive_zero::<usize>();
+    empty_products_write_the_additive_zero::<Complex<f32>>();
+    empty_products_write_the_additive_zero::<Complex<f64>>();
 }
 
 /// `[[1,2],[3,4]] · [[5,6],[7,8]] = [[19,22],[43,50]]`, exact in `f64` — the

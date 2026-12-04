@@ -1,3 +1,4 @@
+use eunomia::layout::cast_slice;
 use eunomia::{NumericElement, Pod};
 use hephaestus_core::{ComputeDevice, DenseProductOps, Result, StridedView};
 use leto::Layout;
@@ -15,8 +16,8 @@ struct OutputCase<const R: usize> {
 /// Empty inputs are presented both as canonical views and as offset or
 /// strided views over live storage. Outputs are dense, padded, and (batched)
 /// reversed, each over a sentinel-filled allocation: the addressed cells must
-/// become zero, padding must keep its sentinel, and the inputs are never
-/// written. Empty output shapes must leave the backing allocation untouched.
+/// hold the all-zero bit pattern, which for floats is `+0.0` and rejects
+/// `-0.0`, padding must keep its sentinel, and the inputs are never written. Empty output shapes must leave the backing allocation untouched.
 ///
 /// # Errors
 ///
@@ -31,28 +32,34 @@ where
     P: DenseProductOps<D, T>,
     T: NumericElement + Pod,
 {
-    let sentinel = T::try_from_count(7).expect("seven fits in every fixture scalar");
+    let sentinel = T::try_from_count(7).expect("invariant: seven is exact in every fixture scalar");
     let lhs = device.upload(&[sentinel; 8])?;
     let rhs = device.upload(&[sentinel; 8])?;
 
     let matrix_inputs = [
         (
-            Layout::c_contiguous([2, 0]).expect("empty shared axis"),
-            Layout::c_contiguous([0, 3]).expect("empty shared axis"),
+            Layout::c_contiguous([2, 0])
+                .expect("invariant: the empty shared axis layout is representable"),
+            Layout::c_contiguous([0, 3])
+                .expect("invariant: the empty shared axis layout is representable"),
         ),
         (
-            Layout::try_new([2, 0], [3, 1], 1).expect("offset empty row view"),
-            Layout::try_new([0, 3], [3, 1], 1).expect("offset empty column view"),
+            Layout::try_new([2, 0], [3, 1], 1)
+                .expect("invariant: the offset empty row view layout is representable"),
+            Layout::try_new([0, 3], [3, 1], 1)
+                .expect("invariant: the offset empty column view layout is representable"),
         ),
     ];
     let matrix_outputs = [
         OutputCase {
-            layout: Layout::c_contiguous([2, 3]).expect("dense output"),
+            layout: Layout::c_contiguous([2, 3])
+                .expect("invariant: the dense output layout is representable"),
             backing_len: 6,
             addressed: &[0, 1, 2, 3, 4, 5],
         },
         OutputCase {
-            layout: Layout::try_new([2, 3], [4, 1], 2).expect("padded output"),
+            layout: Layout::try_new([2, 3], [4, 1], 2)
+                .expect("invariant: the padded output layout is representable"),
             backing_len: 12,
             addressed: &[2, 3, 4, 6, 7, 8],
         },
@@ -72,22 +79,28 @@ where
 
     let batch_inputs = [
         (
-            Layout::c_contiguous([1, 2, 0]).expect("broadcast empty batch"),
-            Layout::c_contiguous([2, 0, 3]).expect("two empty-k matrices"),
+            Layout::c_contiguous([1, 2, 0])
+                .expect("invariant: the broadcast empty batch layout is representable"),
+            Layout::c_contiguous([2, 0, 3])
+                .expect("invariant: the two empty-k matrices layout is representable"),
         ),
         (
-            Layout::try_new([2, 2, 0], [4, 3, 1], 0).expect("batched empty row view"),
-            Layout::try_new([2, 0, 3], [4, 1, 1], 0).expect("batched empty column view"),
+            Layout::try_new([2, 2, 0], [4, 3, 1], 0)
+                .expect("invariant: the batched empty row view layout is representable"),
+            Layout::try_new([2, 0, 3], [4, 1, 1], 0)
+                .expect("invariant: the batched empty column view layout is representable"),
         ),
     ];
     let batch_outputs = [
         OutputCase {
-            layout: Layout::c_contiguous([2, 2, 3]).expect("dense batched output"),
+            layout: Layout::c_contiguous([2, 2, 3])
+                .expect("invariant: the dense batched output layout is representable"),
             backing_len: 12,
             addressed: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         },
         OutputCase {
-            layout: Layout::try_new([2, 2, 3], [11, 4, -1], 3).expect("reversed batched output"),
+            layout: Layout::try_new([2, 2, 3], [11, 4, -1], 3)
+                .expect("invariant: the reversed batched output layout is representable"),
             backing_len: 22,
             addressed: &[1, 2, 3, 5, 6, 7, 12, 13, 14, 16, 17, 18],
         },
@@ -106,14 +119,16 @@ where
     }
 
     let untouched = device.upload(&[sentinel; 4])?;
-    let empty = Layout::c_contiguous([0, 0]).expect("empty matrix");
+    let empty =
+        Layout::c_contiguous([0, 0]).expect("invariant: the empty matrix layout is representable");
     ops.matmul_into(
         device,
         StridedView::new(&lhs, &empty),
         StridedView::new(&rhs, &empty),
         StridedView::new(&untouched, &empty),
     )?;
-    let empty_batch = Layout::c_contiguous([0, 0, 0]).expect("empty batch");
+    let empty_batch = Layout::c_contiguous([0, 0, 0])
+        .expect("invariant: the empty batch layout is representable");
     ops.batched_matmul_into(
         device,
         StridedView::new(&lhs, &empty_batch),
@@ -142,10 +157,10 @@ fn assert_backing<D: ComputeDevice, T: NumericElement + Pod>(
 ) -> Result<()> {
     let mut actual = vec![T::ZERO; expected.len()];
     device.download(buffer, &mut actual)?;
-    assert_eq!(
-        actual,
-        expected,
-        "{}: empty {clause}",
+    // Bit patterns, not `==`: IEEE equality treats `-0.0` as `+0.0`.
+    assert!(
+        cast_slice::<T, u8>(&actual) == cast_slice::<T, u8>(expected),
+        "{}: empty {clause}: {actual:?} != {expected:?}",
         device.backend_name()
     );
     Ok(())
