@@ -72,6 +72,7 @@ pub mod roll;
 pub mod scan;
 /// Direct-loop n-D scatter-add seam implementor.
 pub mod scatter;
+mod shape_join;
 /// Leto-backed unfold/fold seam implementor.
 pub mod sliding_window;
 /// Leto-backed stable-sort seam implementor.

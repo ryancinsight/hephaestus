@@ -22,40 +22,54 @@ where
     T: leto_ops::Scalar + From<i8> + eunomia::Pod,
 {
     let name = device.backend_name();
-    let first: Vec<T> = (0..6i8).map(T::from).collect();
-    let second: Vec<T> = (6..12i8).map(T::from).collect();
-    let third: Vec<T> = (12..18i8).map(T::from).collect();
-    let in_layout = Layout::c_contiguous([2, 3]).expect("input layout");
-    let out_layout = Layout::c_contiguous([2, 3, 3]).expect("output layout");
+    let first: Vec<T> = (0..8i8).map(T::from).collect();
+    let second: Vec<T> = (8..16i8).map(T::from).collect();
+    let third: Vec<T> = (16..24i8).map(T::from).collect();
+    let in_layout = Layout::try_new([2, 3], [4, -1], 3).expect("reversed input");
+    let out_layout = Layout::try_new([2, 3, 3], [20, 6, 2], 1).expect("padded output");
+    let sentinel = T::from(-9);
 
     let first_buf = device.upload(&first).expect("first upload");
     let second_buf = device.upload(&second).expect("second upload");
     let third_buf = device.upload(&third).expect("third upload");
-    let output = device.alloc_zeroed::<T>(18).expect("output alloc");
+    let output = device.upload(&[sentinel; 40]).expect("output alloc");
+    let inputs = [
+        hephaestus_core::StridedView::new(&first_buf, &in_layout),
+        hephaestus_core::StridedView::new(&second_buf, &in_layout),
+        hephaestus_core::StridedView::new(&third_buf, &in_layout),
+    ];
+    let short = device.upload(&[sentinel; 37]).expect("short output");
+    let error = ops
+        .stack_into::<2, 3>(
+            device,
+            &inputs,
+            1,
+            hephaestus_core::StridedView::new(&short, &out_layout),
+        )
+        .expect_err("short stack output must be rejected");
+    assert!(matches!(error, HephaestusError::DispatchFailed { .. }));
+    assert_eq!(
+        device.download_owned(&short).expect("short download"),
+        [sentinel; 37]
+    );
 
     ops.stack_into::<2, 3>(
         device,
-        &[
-            hephaestus_core::StridedView::new(&first_buf, &in_layout),
-            hephaestus_core::StridedView::new(&second_buf, &in_layout),
-            hephaestus_core::StridedView::new(&third_buf, &in_layout),
-        ],
+        &inputs,
         1,
         hephaestus_core::StridedView::new(&output, &out_layout),
     )
     .expect("stack dispatch");
 
-    let leto_first = leto::Array::from_shape_vec([2, 3], first).expect("leto first");
-    let leto_second = leto::Array::from_shape_vec([2, 3], second).expect("leto second");
-    let leto_third = leto::Array::from_shape_vec([2, 3], third).expect("leto third");
-    let expected = leto::stack::<T, 2, 3>(
-        &[leto_first.view(), leto_second.view(), leto_third.view()],
-        1,
-    )
-    .expect("leto stack")
-    .into_vec();
+    let views = [&first, &second, &third]
+        .map(|buffer| leto::ArrayView::try_new(in_layout, buffer).expect("Leto input"));
+    let stacked = leto::stack::<T, 2, 3>(&views, 1).expect("leto stack");
+    let mut expected = [sentinel; 40];
+    for (index, value) in stacked.indexed_iter() {
+        expected[out_layout.offset_of(index).expect("output offset")] = *value;
+    }
 
-    let mut got = vec![T::from(0i8); 18];
+    let mut got = [sentinel; 40];
     device.download(&output, &mut got).expect("download");
     assert_eq!(
         got, expected,

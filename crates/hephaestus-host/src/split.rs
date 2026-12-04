@@ -8,7 +8,7 @@
 //! semantics, not a second implementation of them.
 
 use eunomia::Pod;
-use hephaestus_core::{Result, SplitOps, StridedView};
+use hephaestus_core::{DeviceBuffer, Result, SplitOps, StridedView};
 use leto::ArrayView;
 
 use crate::{HostBuffer, HostDevice, map_leto_error};
@@ -45,6 +45,13 @@ where
                     message: "split output buffers must not alias each other".to_string(),
                 });
             }
+        }
+        // Validate the entire destination set before writing the first segment.
+        for output in outputs {
+            output
+                .layout
+                .validate_storage_len(output.buffer.len())
+                .map_err(map_leto_error)?;
         }
 
         // The segments borrow the input's read guard, so it stays alive

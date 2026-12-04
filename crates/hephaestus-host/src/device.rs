@@ -61,6 +61,10 @@ impl<T> HostBuffer<T> {
         }
     }
 
+    pub(crate) fn allocation_identity(&self) -> *const () {
+        Arc::as_ptr(&self.cells).cast::<()>()
+    }
+
     pub(crate) fn aliases<U>(&self, other: &HostBuffer<U>) -> bool {
         // Allocation identity through the shared block's address: two
         // live blocks never overlap, and one block has one address, so
@@ -68,10 +72,7 @@ impl<T> HostBuffer<T> {
         // while also answering across element types (a `u32` index
         // buffer against a `T` value buffer), the way the device
         // backends' pointer-typed `aliases` does.
-        std::ptr::eq(
-            Arc::as_ptr(&self.cells).cast::<()>(),
-            Arc::as_ptr(&other.cells).cast::<()>(),
-        )
+        std::ptr::eq(self.allocation_identity(), other.allocation_identity())
     }
 }
 
