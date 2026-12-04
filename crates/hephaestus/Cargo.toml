@@ -31,8 +31,8 @@ hephaestus-core = { path = "../hephaestus-core", version = "0.32.0", default-fea
 # never pulled in by default. Runtime backend selection still probes the actual
 # machine; these features govern what is compiled in, not what is chosen.
 hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.32.0", default-features = false, optional = true }
-hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.32.0", default-features = false, optional = true }
-hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.32.0", default-features = false, optional = true }
+hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.33.0", default-features = false, optional = true }
+hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.33.0", default-features = false, optional = true }
 hephaestus-metal = { path = "../hephaestus-metal", version = "0.32.0", default-features = false, optional = true }
 
 [features]
