@@ -34,58 +34,10 @@
 - Outcome: macOS CI triggers on WGPU, core, conformance, facade, and test-policy
   changes; it runs minimal/default WGPU and existing Metal contracts with Metal
   acquisition and both required-device flags. Existing public APIs remain stable.
-- Evidence: 2026-10-13, aarch64 macOS, Rust 1.95.0, standalone `--locked` graph:
-  151 default WGPU/Metal, 85 minimal, 88 decomposition-only, 85 sparse-only,
-  and 341 core/conformance/host Nextest tests pass with zero skips; strict
-  Clippy, feature/facade checks, four doctests, and warning-denied rustdoc pass.
-  All 191/142/189/147 consolidated cases retain their value or rejection
-  contracts. Unsupported FP64 executes typed rejection before mutation for
-  fusion, stateful updates, and cross-entropy backward. The shared local
-  Hermes/Hephaestus consumer reduces 515 exact dyadic inputs to -37.625 on
-  both native NEON and Metal under Rust 1.97.0.
 - Design: ADR 0047 makes Metal an adapter of WGPU. FFT, fusion, triangular
   masking, cross product, arg-reduction/top-k, interpolation, and adaptive
   pooling therefore use the existing WGPU implementations on Metal.
-- Publication closure: partition upstream decomposition aggregation, WGPU
-  device ownership/lifetimes, and shared CTC dispatch into leaf modules, and
-  replace the old utility modules with identity/tolerance and storage-binding
-  responsibilities. Integrate upstream `cf811ae9`, partition its typed
-  comparison/arithmetic dispatch and host decomposition type/solve utilities,
-  and remove the internal upload-only forwarding function. Mathematical operation order remains unchanged; later
-  conversion closure makes representation boundaries explicit.
-  Implementation-bearing manifests fall from 17 to
-  the recorded 14; utility modules fall from two to zero. See the scoped
-  [design note](docs/verification/macos/design.md).
-- Upstream conversion closure: replace 64 moved casts without exclusions;
-  preserve pointer identity, validated grids, native canary inputs, and Python
-  integers. Reject oversized CUDA count words before dispatch. Three new
-  bit-pattern/reference/boundary tests raise the complete required-Metal
-  workspace run to 780 passing tests; strict Clippy also passes.
-- Hosted calibration closure: replace the empirical precision cuts with
-  operation/precision error envelopes derived from the portable builtin model;
-  preserve every probe value, reported error, and live grade assertion. Exact
-  rational tests prove outward bounds; zero identities and required Metal
-  acquisition reject invalid results and device faults.
-- Python closure: remove the deprecated workspace-wide extension feature that
-  prevents embedded test executables from linking Python. Preserve Maturin's
-  environment-selected extension mode and use PyO3's cdylib build helper. Both
-  Rust tests pass; the WGPU lifecycle executes its three binding clauses, and
-  a real imported extension computes exact add/sum/min/max Metal values without
-  linking the interpreter library. External dependency identities stay fixed.
-- Loader closure: recognize dyld's direct-image missing-path grammar without
-  concealing dependency, invalid-image, or missing-symbol faults. Driver/NVRTC
-  symbol tests select the real macOS system library. Nine loader contracts
-  pass, and required CUDA still rejects absent hardware. The complete locked
-  Rust 1.97.0 workspace passes 777 tests with zero Nextest skips.
-- Conversion closure: replace bare casts throughout fixed/staggered FD
-  conformance, CTC and window metadata, host CTC/FD, prepared-output identity
-  tests, and Metal Laplacian fixtures with checked/lossless/native-precision
-  conversions. Conformance/core/host/ROCm/WGPU counts fall from
-  50/48/37/169/319 to 30/24/19/162/298 under the unchanged budget. Fixture
-  domains, values, tolerances, and operation order retain their contracts.
-- Residual: hosted workflow execution and Intel hardware are unmeasured;
-  the separate forwarding-crate retirement and native-kernel/performance
-  roadmap retain their existing scope. Target version: 0.20.4.
+- History: the resolved `HEPH-MACOS-METAL-CONFORMANCE-1` entry in `gap_audit.md` holds the evidence and the publication, conversion, calibration, Python link and CUDA portability findings; the scoped [design note](docs/verification/macos/design.md) holds the design.
 
 <a id="heph-shape-ops-provider-1"></a>
 
