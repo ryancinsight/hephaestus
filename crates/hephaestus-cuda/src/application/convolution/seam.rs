@@ -6,12 +6,12 @@ use hephaestus_core::{
 };
 use leto::{ConvolutionParameters, TransposedConvolutionParameters};
 
-use super::prepared::{
-    PreparedConvolutionBackward, PreparedConvolutionForward, PreparedConvolutionGradient, compile,
-};
 use crate::infrastructure::buffer::CudaBuffer;
 use crate::infrastructure::device::CudaDevice;
 use hephaestus_core::domain::accelerator::convolution::metadata::ConvolutionMeta;
+use hephaestus_core::domain::accelerator::convolution::prepared::{
+    PreparedConvolutionBackward, PreparedConvolutionForward, PreparedConvolutionGradient, compile,
+};
 use hephaestus_core::domain::accelerator::convolution::resources::{
     backward_aliases, forward_aliases, validate_backward_device, validate_forward_device,
 };
@@ -35,22 +35,22 @@ where
     T: CudaConvolutionScalar,
 {
     type PreparedForward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionForward<'a, T>
+        = PreparedConvolutionForward<'a, CudaDevice, T>
     where
         CudaDevice: 'a,
         T: 'a;
     type PreparedBackward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionBackward<'a, T>
+        = PreparedConvolutionBackward<'a, CudaDevice, T>
     where
         CudaDevice: 'a,
         T: 'a;
     type PreparedTransposedForward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionForward<'a, T>
+        = PreparedConvolutionForward<'a, CudaDevice, T>
     where
         CudaDevice: 'a,
         T: 'a;
     type PreparedTransposedBackward<'a, const R: usize, const S: usize>
-        = PreparedConvolutionBackward<'a, T>
+        = PreparedConvolutionBackward<'a, CudaDevice, T>
     where
         CudaDevice: 'a,
         T: 'a;
@@ -200,7 +200,7 @@ fn prepare_forward<'a, T, const R: usize>(
     metadata: ConvolutionMeta,
     elements: usize,
     direction: ConvolutionDirection,
-) -> Result<PreparedConvolutionForward<'a, T>>
+) -> Result<PreparedConvolutionForward<'a, CudaDevice, T>>
 where
     T: CudaConvolutionScalar,
 {
@@ -214,7 +214,7 @@ where
         None
     } else {
         let source = forward_source(T::TYPE_TOKEN, entry, direction, bias_mode, R - 2);
-        Some(compile::<T>(
+        Some(compile::<CudaDevice, T>(
             device,
             entry,
             R - 2,
@@ -232,7 +232,7 @@ fn prepare_backward<'a, T, const R: usize>(
     operands: ConvolutionBackwardOperands<'a, CudaBuffer<T>, R>,
     metadata: ConvolutionMeta,
     direction: ConvolutionDirection,
-) -> Result<PreparedConvolutionBackward<'a, T>>
+) -> Result<PreparedConvolutionBackward<'a, CudaDevice, T>>
 where
     T: CudaConvolutionScalar,
 {
@@ -281,7 +281,7 @@ fn prepare_gradient<'a, T, const R: usize>(
     metadata: ConvolutionMeta,
     direction: ConvolutionDirection,
     gradient: GradientTarget,
-) -> Result<PreparedConvolutionGradient<'a, T>>
+) -> Result<PreparedConvolutionGradient<'a, CudaDevice, T>>
 where
     T: CudaConvolutionScalar,
 {
@@ -291,7 +291,13 @@ where
         None
     } else {
         let source = backward_source(T::TYPE_TOKEN, entry, direction, gradient, R - 2);
-        Some(compile::<T>(device, entry, R - 2, false, source)?)
+        Some(compile::<CudaDevice, T>(
+            device,
+            entry,
+            R - 2,
+            false,
+            source,
+        )?)
     };
     let metadata = metadata.with_target(target.layout)?;
     let second = match gradient {
@@ -319,7 +325,7 @@ fn prepare_bias_gradient<'a, T, const R: usize>(
     target: StridedView<'a, CudaBuffer<T>, 1>,
     metadata: ConvolutionMeta,
     direction: ConvolutionDirection,
-) -> Result<PreparedConvolutionGradient<'a, T>>
+) -> Result<PreparedConvolutionGradient<'a, CudaDevice, T>>
 where
     T: CudaConvolutionScalar,
 {
@@ -330,7 +336,13 @@ where
         None
     } else {
         let source = backward_source(T::TYPE_TOKEN, entry, direction, gradient, R - 2);
-        Some(compile::<T>(device, entry, R - 2, false, source)?)
+        Some(compile::<CudaDevice, T>(
+            device,
+            entry,
+            R - 2,
+            false,
+            source,
+        )?)
     };
     Ok(PreparedConvolutionBackward::gradient(
         kernel,
