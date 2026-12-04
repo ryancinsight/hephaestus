@@ -1,6 +1,6 @@
 //! WGPU instantiation of the shared triangular-masking conformance clause.
 
-use hephaestus_conformance::{assert_triangular_contract, assert_triangular_f32_contract};
+use hephaestus_conformance::{assert_triangular_contract, assert_triangular_strided_contract};
 use hephaestus_core::{ComputeDevice, StridedView, TriangularMode, TriangularOps};
 use hephaestus_wgpu::{HephaestusError, WgpuDevice, WgpuTriangularOps};
 use leto::Layout;
@@ -10,7 +10,8 @@ pub(super) fn wgpu_satisfies_the_triangular_contract() {
         return;
     };
     assert_triangular_contract(&device, &WgpuTriangularOps);
-    assert_triangular_f32_contract(&device, &WgpuTriangularOps);
+    assert_triangular_strided_contract::<_, _, i32>(&device, &WgpuTriangularOps);
+    assert_triangular_strided_contract::<_, _, f32>(&device, &WgpuTriangularOps);
 }
 
 pub(super) fn oversized_storage_binding_fails_before_output_mutation() {

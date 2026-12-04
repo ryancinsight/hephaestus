@@ -8,23 +8,26 @@
 use hephaestus_core::{ComputeDevice, StridedView, TriangularMode, TriangularOps};
 use leto::Layout;
 
-/// Check f32 masks on a rectangular view with reversed columns and padding.
+/// Check masks on a rectangular view with reversed columns and a padded
+/// output at `T`, across moderate and `i64`-extreme diagonals.
 ///
 /// # Panics
 ///
 /// Panics if a mask differs from the coordinate reference or changes padding.
-pub fn assert_triangular_f32_contract<D, M>(device: &D, ops: &M)
+pub fn assert_triangular_strided_contract<D, M, T>(device: &D, ops: &M)
 where
     D: ComputeDevice,
-    M: TriangularOps<D, f32>,
+    M: TriangularOps<D, T>,
+    T: leto_ops::Scalar + From<i8> + eunomia::Pod,
 {
-    let input = device
-        .upload(&[9.0_f32, 0.5, 1.5, 2.5, 9.0, 3.5, 4.5, 5.5])
-        .expect("f32 mask input");
+    let zero = T::from(0_i8);
+    let sentinel = T::from(-9_i8);
+    let backing: [T; 8] = [9, 1, 2, 3, 9, 4, 5, 6].map(T::from);
+    let logical: [[T; 3]; 2] = [[3, 2, 1], [6, 5, 4]].map(|row| row.map(T::from));
+    let input = device.upload(&backing).expect("mask input");
     let in_layout = Layout::try_new([2, 3], [4, -1], 3).expect("reversed input");
     let out_layout = Layout::try_new([2, 3], [7, 2], 1).expect("padded output");
-    let logical = [[2.5_f32, 1.5, 0.5], [5.5, 4.5, 3.5]];
-    let output = device.upload(&[-9.0; 14]).expect("f32 mask output");
+    let output = device.upload(&[sentinel; 14]).expect("mask output");
     for (mode, diagonal) in [
         (TriangularMode::Lower, -1_i64),
         (TriangularMode::Upper, 1),
@@ -40,23 +43,23 @@ where
             diagonal,
             StridedView::new(&output, &out_layout),
         )
-        .expect("f32 triangular dispatch");
-        let mut expected = [-9.0; 14];
-        for (row, values) in logical.into_iter().enumerate() {
-            for (column, value) in values.into_iter().enumerate() {
-                let difference = column as i64 - row as i64;
+        .expect("triangular dispatch");
+        let mut expected = [sentinel; 14];
+        for (row, values) in (0_u8..).zip(logical) {
+            for (column, value) in (0_u8..).zip(values) {
+                let difference = i64::from(column) - i64::from(row);
                 let keep = match mode {
                     TriangularMode::Lower => difference <= diagonal,
                     TriangularMode::Upper => difference >= diagonal,
                 };
-                expected[out_layout.offset_of([row, column]).expect("mask offset")] =
-                    if keep { value } else { 0.0 };
+                let offset = out_layout
+                    .offset_of([usize::from(row), usize::from(column)])
+                    .expect("mask offset");
+                expected[offset] = if keep { value } else { zero };
             }
         }
-        let mut got = [0.0; 14];
-        device
-            .download(&output, &mut got)
-            .expect("f32 mask download");
+        let mut got = [zero; 14];
+        device.download(&output, &mut got).expect("mask download");
         assert_eq!(
             got,
             expected,
