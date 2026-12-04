@@ -43,7 +43,6 @@ pub use application::arg_reduce_seam::RocmArgReduceOps;
 pub use application::attention::RocmAttentionOps;
 pub use application::axis_reduction_seam::RocmAxisReductionOps;
 pub use application::cat_seam::RocmCatOps;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
 pub use application::convolution::RocmConvolutionOps;
 pub use application::cross_product_seam::RocmCrossProductOps;
 #[cfg(feature = "decomposition")]

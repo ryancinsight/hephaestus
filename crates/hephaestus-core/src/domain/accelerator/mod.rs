@@ -17,8 +17,7 @@
 //! performed for blocked LU, generalized to the launch layer and — unlike
 //! that trait — parameterized over the scalar rather than fixed to `f32`.
 
-/// Shared C-family convolution source and kernel selection.
-#[doc(hidden)]
+/// Generic regular and transposed convolution over the device-API seam.
 pub mod convolution;
 /// The device-API seam: compiled kernels, device pointers, and launches.
 pub mod device_api;

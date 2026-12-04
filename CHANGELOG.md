@@ -4,6 +4,14 @@
 
 ### Breaking
 
+- [major] CUDA and ROCm convolution now share one generic provider,
+  `hephaestus_core::CFamilyConvolutionOps<D>`. `CudaConvolutionOps` and
+  `RocmConvolutionOps` are type aliases of it, so construct them with
+  `::new()` or `::default()` instead of the unit-struct literal. Code that
+  names them only as types, as Coeus does, needs no change. The ROCm
+  provider is now available in every build, like pooling and sliding
+  windows; without the `rocm` feature it reports the backend unavailable at
+  device acquisition.
 - [major] `DeviceApi` gains `same_device` and `owns_buffer`, which the
   generic convolution family uses to keep its device-membership checks.
   Out-of-tree `DeviceApi` implementors must add both.

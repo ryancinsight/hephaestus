@@ -15,6 +15,6 @@ fn cuda_satisfies_the_convolution_contract() {
         }
         Err(error) => panic!("CUDA convolution conformance requires a physical device: {error}"),
     };
-    assert_convolution_contract::<_, _, f32>(&device, &CudaConvolutionOps);
-    assert_convolution_contract::<_, _, f64>(&device, &CudaConvolutionOps);
+    assert_convolution_contract::<_, _, f32>(&device, &CudaConvolutionOps::new());
+    assert_convolution_contract::<_, _, f64>(&device, &CudaConvolutionOps::new());
 }
