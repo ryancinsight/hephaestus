@@ -8,6 +8,8 @@
 pub mod key;
 /// Device-ABI convolution metadata.
 pub mod metadata;
+/// Prepared convolution launches with borrowed device operands.
+pub mod prepared;
 /// Operand device membership and aliasing checks.
 pub mod resources;
 /// Kernel selection: direction, bias presence, gradient target and entry names.
