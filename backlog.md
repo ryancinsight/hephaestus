@@ -103,9 +103,11 @@ Reviewed [Coeus source at 905d9406e47b](https://github.com/ryancinsight/coeus/tr
 
 ### v0.33 · Tensor operation and Coeus integration
 
+[Coeus tensor operation matrix](docs/verification/coeus-tensor-capabilities.md) records the existing Core contracts, public Coeus routes, and qualification cases.
+
 | Sprint | Crates and planned work | Exit evidence |
 | --- | --- | --- |
-| v0.33.0 | Core, Host, Compute and vendor providers. Approve a per-operation Coeus capability matrix and land any needed new public seams. Reconcile current shape implementations first. Evaluate device-resident full reduction before routing the Coeus flattened sum through that seam. | Every required row names the operator, dtype, rank/layout, failure behavior, reference, and Coeus entry. Separate shared GPU contracts from caller binding gaps and review the migration of any public signature. |
+| v0.33.0 | Review existing Coeus and provider contracts. Fix prepared WGPU/Metal full reductions so a strided input is refreshed in the same submission as the scalar reduction. | The matrix records the operator, dtype, rank/layout, oracle and typed failures for the initial routes. Host, software Vulkan and native Metal must pass the offset-input rewrite and output-padding clause. The current CUDA/HIP scalar round trip and Coeus adoption remain tracked. |
 | v0.33.1 | Host, WGPU/Metal, CUDA, ROCm and Conformance. Qualify pad, roll and triangular masks. | Leto differential over odd extents, nonzero offsets, unsigned/signed axes or shifts as applicable, fill edges, and typed rejection before mutation. |
 | v0.33.2 | Core, Host, vendor providers, Conformance. Validate cat, split and stack rank and shape bookkeeping. | Round-trip split/cat and stack comparisons for empty slices, noncontiguous spans and short destinations. Assert sentinel preservation on failure. |
 | v0.33.3 | Host, vendor providers, Conformance. Qualify gather and index-select. | Cross-check repeated, boundary and out-of-range indices with the published contract on native devices. Verify exact integer indexing and resident operands. |

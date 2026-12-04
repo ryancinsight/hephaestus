@@ -55,7 +55,8 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 [Scope and acceptance for this line](backlog.md#v033--tensor-operation-and-coeus-integration).
 
-- [ ] **v0.33.0** · Coeus capability scope and public changes.
+- [ ] **v0.33.0** · Coeus capability scope and prepared full reduction.
+  The [operation matrix](docs/verification/coeus-tensor-capabilities.md) records existing seams, Coeus binding gaps and first-pass cases. The prepared full reduction composes the shared pack and reduction in one WGPU submission, including Metal. All 94 local Host contracts passed at `d0ec694e5b14`, including the offset-input rewrite and output-padding clause. WGPU's minimal-feature build and warning-denied WGPU/Metal library Clippy passed. Close after the software Vulkan and native Metal lanes confirm the same clause.
 - [ ] **v0.33.1** · Pad, roll and triangular masks.
 - [ ] **v0.33.2** · Cat, split and stack.
 - [ ] **v0.33.3** · Gather and index-select.
