@@ -4,9 +4,10 @@
 //! function roles per ADR 0044/0046: the same clause suites the GPU backends
 //! run execute against the CPU reference pair.
 
+use eunomia::{Bf16, F16, NumericElement, Pod};
 use hephaestus_conformance::{
     assert_dense_composition_contract, assert_dense_matrix_function_contract,
-    assert_dense_product_contract,
+    assert_dense_product_contract, assert_empty_dense_product_contract,
 };
 use hephaestus_core::{ComputeDevice, DenseProductOps, StridedView};
 use hephaestus_host::{HostDenseProductOps, HostDevice};
@@ -18,6 +19,30 @@ fn host_satisfies_the_dense_linalg_contracts() {
     assert_dense_product_contract(&device, &HostDenseProductOps);
     assert_dense_composition_contract(&device, &HostDenseProductOps);
     assert_dense_matrix_function_contract(&device, &HostDenseProductOps);
+}
+
+fn empty_products_write_the_additive_zero<T>()
+where
+    T: NumericElement + Pod,
+    HostDenseProductOps: DenseProductOps<HostDevice, T>,
+{
+    assert_empty_dense_product_contract::<_, _, T>(&HostDevice::new(), &HostDenseProductOps)
+        .unwrap_or_else(|error| {
+            panic!(
+                "host empty products at {}: {error}",
+                core::any::type_name::<T>()
+            )
+        });
+}
+
+#[test]
+fn host_dense_products_write_the_empty_sum_for_every_shipped_scalar() {
+    empty_products_write_the_additive_zero::<f32>();
+    empty_products_write_the_additive_zero::<f64>();
+    empty_products_write_the_additive_zero::<i32>();
+    empty_products_write_the_additive_zero::<u32>();
+    empty_products_write_the_additive_zero::<F16>();
+    empty_products_write_the_additive_zero::<Bf16>();
 }
 
 /// `[[1,2],[3,4]] · [[5,6],[7,8]] = [[19,22],[43,50]]`, exact in `f64` — the
