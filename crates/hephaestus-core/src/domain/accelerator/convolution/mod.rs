@@ -4,6 +4,10 @@
 //! kernel selection live here once; the vendor crates call them while the
 //! rest of the provider moves into this module.
 
+/// Pipeline-cache identity for generated convolution kernels.
+pub mod key;
+/// Device-ABI convolution metadata.
+pub mod metadata;
 /// Kernel selection: direction, bias presence, gradient target and entry names.
 pub mod routing;
 /// C-family convolution kernel source.
