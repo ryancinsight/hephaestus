@@ -8,6 +8,64 @@
 use hephaestus_core::{ComputeDevice, StridedView, TriangularMode, TriangularOps};
 use leto::Layout;
 
+/// Check f32 masks on a rectangular view with reversed columns and padding.
+///
+/// # Panics
+///
+/// Panics if a mask differs from the coordinate reference or changes padding.
+pub fn assert_triangular_f32_contract<D, M>(device: &D, ops: &M)
+where
+    D: ComputeDevice,
+    M: TriangularOps<D, f32>,
+{
+    let input = device
+        .upload(&[9.0_f32, 0.5, 1.5, 2.5, 9.0, 3.5, 4.5, 5.5])
+        .expect("f32 mask input");
+    let in_layout = Layout::try_new([2, 3], [4, -1], 3).expect("reversed input");
+    let out_layout = Layout::try_new([2, 3], [7, 2], 1).expect("padded output");
+    let logical = [[2.5_f32, 1.5, 0.5], [5.5, 4.5, 3.5]];
+    let output = device.upload(&[-9.0; 14]).expect("f32 mask output");
+    for (mode, diagonal) in [
+        (TriangularMode::Lower, -1_i64),
+        (TriangularMode::Upper, 1),
+        (TriangularMode::Lower, i64::MIN),
+        (TriangularMode::Upper, i64::MIN),
+        (TriangularMode::Lower, i64::MAX),
+        (TriangularMode::Upper, i64::MAX),
+    ] {
+        ops.triangular_into(
+            device,
+            StridedView::new(&input, &in_layout),
+            mode,
+            diagonal,
+            StridedView::new(&output, &out_layout),
+        )
+        .expect("f32 triangular dispatch");
+        let mut expected = [-9.0; 14];
+        for (row, values) in logical.into_iter().enumerate() {
+            for (column, value) in values.into_iter().enumerate() {
+                let difference = column as i64 - row as i64;
+                let keep = match mode {
+                    TriangularMode::Lower => difference <= diagonal,
+                    TriangularMode::Upper => difference >= diagonal,
+                };
+                expected[out_layout.offset_of([row, column]).expect("mask offset")] =
+                    if keep { value } else { 0.0 };
+            }
+        }
+        let mut got = [0.0; 14];
+        device
+            .download(&output, &mut got)
+            .expect("f32 mask download");
+        assert_eq!(
+            got,
+            expected,
+            "{}: {mode:?} at {diagonal}",
+            device.backend_name()
+        );
+    }
+}
+
 /// `tril`/`triu` at `diagonal` 0, +1, and -1, checked against hand-derived
 /// values.
 ///

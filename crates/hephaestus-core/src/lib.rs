@@ -141,7 +141,7 @@ pub use domain::reduction::{
     StridedComputeBackend, checked_shared_bytes, plan_axis_reduction, reduction_pass_count,
     validate_reduction_width,
 };
-pub use domain::roll::{RollOps, validate_roll_shape};
+pub use domain::roll::{RollOps, plan_roll_shifts, validate_roll_shape};
 pub use domain::scan::{AxisScanDispatch, AxisScanMeta, ScanDirection, ScanOps, plan_axis_scan};
 pub use domain::scatter::{ScatterOps, validate_scatter_shape};
 pub use domain::sliding_window::{

@@ -1,7 +1,7 @@
 //! ROCm instantiation of the shared triangular conformance clause.
 
 #![cfg(all(feature = "rocm", target_os = "linux"))]
-use hephaestus_conformance::assert_triangular_contract;
+use hephaestus_conformance::{assert_triangular_contract, assert_triangular_f32_contract};
 use hephaestus_rocm::{RocmDevice, RocmTriangularOps};
 
 #[test]
@@ -15,4 +15,5 @@ fn rocm_satisfies_the_triangular_contract() {
         Err(error) => panic!("ROCm triangular conformance requires a physical device: {error}"),
     };
     assert_triangular_contract(&device, &RocmTriangularOps);
+    assert_triangular_f32_contract(&device, &RocmTriangularOps);
 }

@@ -51,6 +51,16 @@ impl<T> HostBuffer<T> {
             .expect("invariant: host buffer lock is never poisoned")
     }
 
+    pub(crate) fn try_write(&self) -> Option<RwLockWriteGuard<'_, Vec<T>>> {
+        match self.cells.try_write() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                panic!("invariant: host buffer lock is never poisoned")
+            }
+        }
+    }
+
     pub(crate) fn aliases<U>(&self, other: &HostBuffer<U>) -> bool {
         // Allocation identity through the shared block's address: two
         // live blocks never overlap, and one block has one address, so

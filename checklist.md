@@ -57,6 +57,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 - [ ] **v0.33.0** · Coeus capability scope and public changes.
 - [ ] **v0.33.1** · Pad, roll and triangular masks.
+  Host padding uses Leto's caller-owned output path when both buffers can be borrowed together. A local f32 allocation probe around the operation on a 511×509 input and 514×514 output measured one 1,056,784-byte allocation before the change and zero after it, for both dense and strided destinations. The shared roll plan reduces signed shifts once per axis. Provider fixtures cover extreme repeated shifts, short pad storage, and f32 triangular masks with reversed input and padded output. Device execution remains part of the sprint exit.
 - [ ] **v0.33.2** · Cat, split and stack.
 - [ ] **v0.33.3** · Gather and index-select.
 - [ ] **v0.33.4** · Scatter, index-put and embedding gradients.

@@ -12,5 +12,6 @@ use hephaestus_host::{HostDevice, HostRollOps};
 fn host_satisfies_the_roll_contract() {
     assert_roll_contract::<_, _, i32>(&HostDevice::new(), &HostRollOps);
     assert_roll_contract::<_, _, f32>(&HostDevice::new(), &HostRollOps);
+    assert_roll_contract::<_, _, f32>(&HostDevice::new(), &HostRollOps);
     assert_roll_contract::<_, _, f64>(&HostDevice::new(), &HostRollOps);
 }

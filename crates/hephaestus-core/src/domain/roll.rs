@@ -120,6 +120,34 @@ pub fn validate_roll_shape<const N: usize>(
     Ok(())
 }
 
+/// Validate roll geometry and fold repeated axes into one normalized shift per
+/// axis. Empty axes have shift zero. Every other result is less than its extent.
+///
+/// # Errors
+///
+/// Returns the geometry errors documented by [`validate_roll_shape`].
+pub fn plan_roll_shifts<const N: usize>(
+    input_shape: [usize; N],
+    shifts: &[isize],
+    dims: &[usize],
+    output_shape: [usize; N],
+) -> Result<[usize; N]> {
+    validate_roll_shape(input_shape, shifts, dims, output_shape)?;
+    let mut totals = [0_i128; N];
+    for (&shift, &dim) in shifts.iter().zip(dims) {
+        // Even a full addressable slice of isize values fits in an i128 sum.
+        totals[dim] += shift as i128;
+    }
+    Ok(core::array::from_fn(|axis| {
+        let extent = input_shape[axis];
+        if extent == 0 {
+            0
+        } else {
+            totals[axis].rem_euclid(extent as i128) as usize
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +166,18 @@ mod tests {
     fn accepts_duplicate_dims() {
         // Duplicate dims compose by summation; they are not an error.
         validate_roll_shape([2, 4], &[1, -1], &[1, 1], [2, 4]).expect("duplicate dims are valid");
+    }
+
+    #[test]
+    fn plans_extreme_repeated_shifts_and_empty_axes() {
+        let shape = [5, 0, 1];
+        let shifts = [isize::MAX, isize::MAX, isize::MIN, isize::MIN, 3];
+        let dims = [0, 0, 0, 1, 2];
+        let expected = ((isize::MAX % 5) * 2 + isize::MIN % 5).rem_euclid(5) as usize;
+        assert_eq!(
+            plan_roll_shifts(shape, &shifts, &dims, shape).expect("roll plan"),
+            [expected, 0, 0],
+        );
     }
 
     #[test]
