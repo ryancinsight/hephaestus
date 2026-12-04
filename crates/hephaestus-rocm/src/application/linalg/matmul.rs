@@ -8,6 +8,7 @@ use hephaestus_core::{
 };
 use leto::Layout;
 
+use super::empty_product::{empty_factors, try_fill_zero};
 use super::{GpuMatrixLayout, map_layout, map_layout_err, validate_signed_address_range};
 use crate::RocmDevice;
 use crate::application::pipeline::{LaunchConfig, PipelineKey, cached_kernel, launch_kernel};
@@ -89,12 +90,14 @@ extern "C" __global__ void matmul_kernel(
 /// The output may be strided but may not alias either input or contain
 /// zero-stride aliasing. The contracted extent is tiled in 16-element chunks;
 /// partial edge tiles are zero-filled before the shared-memory multiply.
+/// A zero contracted extent writes the empty sum to each output cell.
 ///
 /// # Errors
 ///
 /// Returns a typed dispatch error when shapes, layouts, storage bounds, or
-/// aliasing violate the matrix multiplication contract, or when HIP module
-/// compilation or launch fails.
+/// aliasing violate the matrix multiplication contract, when a zero contracted
+/// extent meets a strided output layout that overlaps itself, or when HIP
+/// module compilation or launch fails.
 pub fn matmul_into<T>(
     device: &RocmDevice,
     lhs: StridedOperand<'_, T, 2>,
@@ -138,15 +141,21 @@ where
             message: "matmul output layout must not contain zero-stride aliasing".to_string(),
         });
     }
-    if rows == 0 || cols == 0 || lhs_shared == 0 {
+    if rows == 0 || cols == 0 {
         return Ok(());
     }
 
-    validate_signed_address_range(lhs.layout, "lhs")?;
-    validate_signed_address_range(rhs.layout, "rhs")?;
+    let (a_meta, b_meta) = if lhs_shared == 0 {
+        if try_fill_zero(device, &out)? {
+            return Ok(());
+        }
+        empty_factors(rows, cols)?
+    } else {
+        validate_signed_address_range(lhs.layout, "lhs")?;
+        validate_signed_address_range(rhs.layout, "rhs")?;
+        (map_layout(lhs.layout)?, map_layout(rhs.layout)?)
+    };
     validate_signed_address_range(out.layout, "output")?;
-    let a_meta = map_layout(lhs.layout)?;
-    let b_meta = map_layout(rhs.layout)?;
     let c_meta = map_layout(out.layout)?;
     let key = PipelineKey::Matmul {
         marker: core::any::TypeId::of::<MatmulKernel<T>>(),
