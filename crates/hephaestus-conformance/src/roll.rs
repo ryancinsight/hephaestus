@@ -312,6 +312,36 @@ where
     );
 }
 
+fn assert_roll_of_reversed_view_with_extreme_shifts<D, R, T>(device: &D, ops: &R)
+where
+    D: ComputeDevice,
+    R: RollOps<D, T>,
+    T: leto_ops::Scalar + From<i8> + eunomia::Pod,
+{
+    let input = device
+        .upload(&[9, 0, 1, 2, 3, 9].map(T::from))
+        .expect("input");
+    let output = device.upload(&[T::from(9); 6]).expect("output");
+    let reversed = Layout::try_new([4], [-1], 4).expect("reversed view");
+    let dense = Layout::try_new([4], [1], 1).expect("offset output");
+    ops.roll_into(
+        device,
+        hephaestus_core::StridedView::new(&input, &reversed),
+        &[isize::MIN, isize::MAX],
+        &[0, 0],
+        hephaestus_core::StridedView::new(&output, &dense),
+    )
+    .expect("extreme shifts reduce to -1");
+    let mut actual = [T::from(0); 6];
+    device.download(&output, &mut actual).expect("download");
+    assert_eq!(
+        actual,
+        [9, 2, 1, 0, 3, 9].map(T::from),
+        "{}: reversed roll",
+        device.backend_name()
+    );
+}
+
 /// Run every clause in this module against one backend.
 ///
 /// # Panics
@@ -329,4 +359,5 @@ where
     assert_roll_rejects_invalid_geometry(device, ops);
     assert_roll_rejects_aliased_output(device, ops);
     assert_roll_strided_contract(device, ops);
+    assert_roll_of_reversed_view_with_extreme_shifts(device, ops);
 }

@@ -9,6 +9,7 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use eunomia::Pod;
+use hephaestus_core::domain::accelerator::roll::RollKey;
 use hephaestus_core::{AxisScanKey, CudaC, DeviceApi, LaunchGeometry, Result, WindowKey};
 use smallvec::SmallVec;
 
@@ -58,6 +59,15 @@ impl From<WindowKey> for CudaKernelCacheKey {
             operation: key.operation,
             scalar: key.scalar,
             spatial_rank: key.spatial_rank,
+        })
+    }
+}
+
+impl From<RollKey> for CudaKernelCacheKey {
+    fn from(key: RollKey) -> Self {
+        Self(PipelineKey::Roll {
+            scalar: key.scalar,
+            rank: key.rank,
         })
     }
 }

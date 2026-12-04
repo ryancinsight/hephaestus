@@ -49,16 +49,15 @@ where
     let state_zero = device
         .upload(&seeded.state_zero)
         .expect("state-zero upload");
-    let state_one = device.upload(&seeded.state_one).expect("state-one upload");
-    let one_state = [StridedView::new(&state_zero, &layout)];
-    let two_states = [
-        StridedView::new(&state_zero, &layout),
-        StridedView::new(&state_one, &layout),
-    ];
-    let states = if state_count == 1 {
-        &one_state[..]
-    } else {
+    let state_one =
+        (state_count == 2).then(|| device.upload(&seeded.state_one).expect("state-one upload"));
+    let first_state = StridedView::new(&state_zero, &layout);
+    let two_states;
+    let states = if let Some(buffer) = &state_one {
+        two_states = [first_state, StridedView::new(buffer, &layout)];
         &two_states[..]
+    } else {
+        core::slice::from_ref(&first_state)
     };
     for _ in 0..REPEATED_STEPS {
         T::dispatch::<D, O, Rule, 2>(
@@ -83,9 +82,11 @@ where
     device
         .download(&state_zero, &mut actual.state_zero)
         .expect("state-zero download");
-    device
-        .download(&state_one, &mut actual.state_one)
-        .expect("state-one download");
+    if let Some(buffer) = &state_one {
+        device
+            .download(buffer, &mut actual.state_one)
+            .expect("state-one download");
+    }
     actual
 }
 
@@ -122,6 +123,7 @@ pub(super) fn assert_rule<D, O, BackendRule, HostRule, T>(
     operations: &O,
     backend_parameters: <BackendRule as StatefulUpdateRule<O::Dialect>>::Parameters<T>,
     host_parameters: HostRule::Parameters,
+    zero_rate: bool,
 ) where
     D: ComputeDevice,
     O: StatefulUpdateOps<D>,
@@ -137,6 +139,17 @@ pub(super) fn assert_rule<D, O, BackendRule, HostRule, T>(
         HostRule::STATE_COUNT,
     );
     let expected = run_cpu::<HostRule, T>(host_parameters);
+    if zero_rate {
+        let seeded = HostOperands::<T>::seeded();
+        assert_eq!(
+            expected.parameter, seeded.parameter,
+            "Leto zero-rate parameter"
+        );
+        assert_eq!(
+            actual.parameter, seeded.parameter,
+            "{name} zero-rate parameter"
+        );
+    }
     assert_close(
         &format!("{name} parameter"),
         &actual.parameter,
