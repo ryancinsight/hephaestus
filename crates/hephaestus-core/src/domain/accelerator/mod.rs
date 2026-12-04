@@ -17,6 +17,9 @@
 //! performed for blocked LU, generalized to the launch layer and — unlike
 //! that trait — parameterized over the scalar rather than fixed to `f32`.
 
+/// Generic adaptive-pooling launches over C-family devices.
+#[doc(hidden)]
+pub mod adaptive_pooling;
 /// The device-API seam: compiled kernels, device pointers, and launches.
 pub mod device_api;
 /// Generic rank-2 axis prefix/suffix scan over the device-API seam.
