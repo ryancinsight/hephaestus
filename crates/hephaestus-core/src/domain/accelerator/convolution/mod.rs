@@ -1,0 +1,10 @@
+//! Shared C-family convolution building blocks.
+//!
+//! CUDA C and HIP C compile the same convolution source. The generator and
+//! kernel selection live here once; the vendor crates call them while the
+//! rest of the provider moves into this module.
+
+/// Kernel selection: direction, bias presence, gradient target and entry names.
+pub mod routing;
+/// C-family convolution kernel source.
+pub mod source;

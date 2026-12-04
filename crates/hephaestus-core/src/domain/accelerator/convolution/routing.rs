@@ -1,34 +1,37 @@
-use hephaestus_core::{HephaestusError, Result};
+//! Kernel selection: direction, bias presence, gradient target and entry names.
+
+use crate::domain::error::{HephaestusError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConvolutionDirection {
+pub enum ConvolutionDirection {
     Regular,
     Transposed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BiasMode {
+pub enum BiasMode {
     Absent,
     Present,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GradientTarget {
+pub enum GradientTarget {
     Input,
     Weight,
     Bias,
 }
 
-pub(super) fn validate_spatial_rank<const S: usize>() -> Result<()> {
+pub fn validate_spatial_rank<const S: usize>() -> Result<()> {
     if !(1..=3).contains(&S) {
         return Err(HephaestusError::InvalidConfiguration {
-            message: format!("ROCm convolution supports spatial ranks 1 through 3, got {S}"),
+            message: format!("C-family convolution supports spatial ranks 1 through 3, got {S}"),
         });
     }
     Ok(())
 }
 
-pub(super) const fn forward_label(direction: ConvolutionDirection) -> (&'static str, &'static str) {
+#[must_use]
+pub const fn forward_label(direction: ConvolutionDirection) -> (&'static str, &'static str) {
     match direction {
         ConvolutionDirection::Regular => (
             "hephaestus-convolution-forward",
@@ -41,7 +44,8 @@ pub(super) const fn forward_label(direction: ConvolutionDirection) -> (&'static 
     }
 }
 
-pub(super) const fn gradient_label(
+#[must_use]
+pub const fn gradient_label(
     direction: ConvolutionDirection,
     target: GradientTarget,
 ) -> (&'static str, &'static str) {

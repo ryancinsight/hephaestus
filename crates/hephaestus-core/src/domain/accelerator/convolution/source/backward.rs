@@ -1,7 +1,8 @@
+use super::super::routing::{ConvolutionDirection, GradientTarget};
 use super::prelude::prelude;
-use crate::application::convolution::routing::{ConvolutionDirection, GradientTarget};
 
-pub(in super::super) fn backward_source(
+#[must_use]
+pub fn backward_source(
     scalar: &str,
     entry: &str,
     direction: ConvolutionDirection,
@@ -39,10 +40,10 @@ fn input_gradient_source(
     format!(
         r#"{prelude}
 extern "C" __global__ void {entry}(
+    const ConvolutionMeta parameters,
     const {scalar}* grad_output,
     const {scalar}* weight,
-    {scalar}* grad_input,
-    ConvolutionMeta parameters
+    {scalar}* grad_input
 ) {{
     const int linear = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     const int target_elements =
@@ -121,10 +122,10 @@ fn weight_gradient_source(
     format!(
         r#"{prelude}
 extern "C" __global__ void {entry}(
+    const ConvolutionMeta parameters,
     const {scalar}* grad_output,
     const {scalar}* input,
-    {scalar}* grad_weight,
-    ConvolutionMeta parameters
+    {scalar}* grad_weight
 ) {{
     const int linear = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     const int target_elements =
@@ -193,9 +194,9 @@ fn bias_gradient_source(scalar: &str, entry: &str) -> String {
     format!(
         r#"{prelude}
 extern "C" __global__ void {entry}(
+    const ConvolutionMeta parameters,
     const {scalar}* grad_output,
-    {scalar}* grad_bias,
-    ConvolutionMeta parameters
+    {scalar}* grad_bias
 ) {{
     const int output_channel = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     if (output_channel >= parameters.output.shape[1]) {{
