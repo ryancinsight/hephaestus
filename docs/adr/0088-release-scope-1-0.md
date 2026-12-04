@@ -17,7 +17,7 @@ native device verification determine the supported consumer surface.
 
 Keep the three capability milestones in [the milestone ladder](../../backlog/milestones.md).
 Use the [versioned backlog](../../backlog.md#hephaestus-stable-qualification) for
-patch and minor sprints and the [release checklist](../../checklist.md) for
+patch and minor sprints and the [release checklist](../release/checklist.md) for
 promotion. Record the change class against each package's own published
 baseline. Plan individual patch sprints in numeric order for each minor line.
 Continue through `.10`, `.11`, and later as the work requires. Advance to the

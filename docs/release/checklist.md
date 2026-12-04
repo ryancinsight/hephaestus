@@ -1,14 +1,14 @@
 # Hephaestus release checklist
 
-[Versioned backlog](backlog.md#hephaestus-stable-qualification) · [Milestone exits](backlog/milestones.md) · [Release scope](docs/adr/0088-release-scope-1-0.md)
+[Versioned backlog](../../backlog.md#hephaestus-stable-qualification) · [Milestone exits](../../backlog/milestones.md) · [Release scope](../adr/0088-release-scope-1-0.md)
 
 ## Next sprint · v0.32.1
 
-Use the [recorded release baselines](gap_audit.md#incremental-release-baseline) and the repository's fetched default branch. Record pass, fail, blocked, or out of scope, with a reason, for each applicable row. A verification-only sprint can close at the current version.
+Use the [recorded release baselines](../../gap_audit.md#incremental-release-baseline) and the repository's fetched default branch. Record pass, fail, blocked, or out of scope, with a reason, for each applicable row. A verification-only sprint can close at the current version.
 
 Implementation evidence at `9806978220c2` includes the Host suite, index-packing regressions, allocation measurements, and a fresh external candidate graph with CUDA and ROCm vendor features disabled. Both native sparse cases passed on the required Metal runner, and the sparse PR merged in `26443d85825b`. The external vendor qualification box remains open. [Sparse implementation](https://github.com/ryancinsight/hephaestus/pull/568) · [Native Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46935781402).
 
-- [x] Run the [Metal sparse contract](crates/hephaestus-metal/tests/contract/sparse.rs) with `HEPHAESTUS_METAL_REQUIRE_DEVICE=1` and `HEPHAESTUS_WGPU_REQUIRE_DEVICE=1`. Compare valid sparse output with Host values and verify the invalid shape returns the expected typed error. Record the adapter and executed cases. See the [macOS evidence and checklist](docs/verification/macos/checklist.md).
+- [x] Run the [Metal sparse contract](../../crates/hephaestus-metal/tests/contract/sparse.rs) with `HEPHAESTUS_METAL_REQUIRE_DEVICE=1` and `HEPHAESTUS_WGPU_REQUIRE_DEVICE=1`. Compare valid sparse output with Host values and verify the invalid shape returns the expected typed error. Record the adapter and executed cases. See the [macOS evidence and checklist](../verification/macos/checklist.md).
 - [ ] Build a fresh external graph with Host plus WGPU, CUDA, ROCm, and Metal, enabling vendor features in their own supported environments. Confirm one Core device trait identity and one version of each exchanged Leto, Eunomia and Aequitas type. Validate feature-minimal and default modes.
 - [ ] Cross-check the open API workflow and board findings against current results. Validate candidate and baseline docs against their own Core graphs and preserve the distinction between incompatible API and a tool failure.
 - [ ] Record which packages need a version change and which sprint exits are verification-only. If Host joins the 0.32 cohort, test migration from published Host 0.30.0 before recording the package target.
@@ -24,16 +24,16 @@ Implementation evidence at `9806978220c2` includes the Host suite, index-packing
 
 ## Incremental sprint closeout
 
-Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualification) is supported by a result. Record the tested version(s), source SHA, artifact or run URL, and whether the sprint produced a release. A blocked required exit stays unchecked. Close the minor line when its required exits pass. Record further sprints in numeric order as scope or evidence requires.
+Check a version only when its [backlog exit](../../backlog.md#hephaestus-stable-qualification) is supported by a result. Record the tested version(s), source SHA, artifact or run URL, and whether the sprint produced a release. A blocked required exit stays unchecked. Close the minor line when its required exits pass. Record further sprints in numeric order as scope or evidence requires.
 
 ### v0.32
 
-[Scope and acceptance for this line](backlog.md#v032--correctness-and-release-baseline).
+[Scope and acceptance for this line](sprints.md#v032--correctness-and-release-baseline).
 
 - [x] **v0.32.1** · Metal sparse and Host/provider graph.
   Merged in [PR #568](https://github.com/ryancinsight/hephaestus/pull/568) after native Metal qualification.
 - [ ] **v0.32.2** · Adaptive-pool window arithmetic.
-  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at `97725c1e9afe`. Core, Host and WGSL checks passed. Hosted Metal passed. The ROCm run failed when API-comparison rustdoc could not resolve the new Core module, and the AMD hardware job was skipped. [Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260125) · [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260073). The [isolated-target SDK replay](https://github.com/ryancinsight/hephaestus/actions/runs/47127384602) passed. Native AMD execution remains open.
+  [Implementation PR #569](https://github.com/ryancinsight/hephaestus/pull/569) covers overflow, strided views, and shared launch planning at its head. Core, Host and WGSL checks passed. Hosted Metal passed. The ROCm run failed when API-comparison rustdoc could not resolve the new Core module, and the AMD hardware job was skipped. [Metal run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260125) · [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/46944260073). The [isolated-target SDK replay](https://github.com/ryancinsight/hephaestus/actions/runs/47127384602) passed. Native AMD execution remains open.
 - [ ] **v0.32.3** · Native HIP empty products.
   [Implementation PR #570](https://github.com/ryancinsight/hephaestus/pull/570) covers whole-buffer filling and strided zero-contraction dispatch. Hosted checks passed, including Linux ROCm SDK and adapterless coverage. The native AMD job skipped, so this row remains open. [ROCm run](https://github.com/ryancinsight/hephaestus/actions/runs/47022381281).
 - [ ] **v0.32.4** · f64 roll and zero-rate stateful updates.
@@ -47,16 +47,16 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 - [x] **v0.32.8** · Feature and package baseline.
   Rust 1.95 passed 18 isolated workspace feature checks, 16 consumer probes and six released archive API comparisons. ROCm ran adapterless on macOS. The [required software Vulkan example](https://github.com/ryancinsight/hephaestus/actions/runs/47148301798) passed for zero, 4 and 1,024 values. [PR #576](https://github.com/ryancinsight/hephaestus/pull/576) merged as `7dc6fa5d4e4d`. The [release job](https://github.com/ryancinsight/hephaestus/actions/runs/47203162215/job/144600938751) confirmed Host 0.31.0 on crates.io and pushed its tag.
 - [x] **v0.32.9** · Baseline evidence review.
-  The [baseline review](backlog.md#v0329-baseline-review) records previous sprint evidence, remaining native qualification and the first Coeus operation list. The ordered WGPU recovery fixture passed on [software Vulkan](https://github.com/ryancinsight/hephaestus/actions/runs/47155291285) and [native Metal](https://github.com/ryancinsight/hephaestus/actions/runs/47155291272). [PR #577](https://github.com/ryancinsight/hephaestus/pull/577) merged as `ae17f217d51c`.
+  The [baseline review](sprints.md#v0329-baseline-review) records previous sprint evidence, remaining native qualification and the first Coeus operation list. The ordered WGPU recovery fixture passed on [software Vulkan](https://github.com/ryancinsight/hephaestus/actions/runs/47155291285) and [native Metal](https://github.com/ryancinsight/hephaestus/actions/runs/47155291272). [PR #577](https://github.com/ryancinsight/hephaestus/pull/577) merged as `ae17f217d51c`.
 - [x] **v0.32.10** · Partial provider upgrade and lockfile repair.
   The [published-artifact run](https://github.com/ryancinsight/hephaestus/actions/runs/47204320791/job/144604187803) at `79a9da0560da` reproduced the mixed Core 0.30.0/0.32.0 `HostDevice: ComputeDevice` error in both WGPU feature modes. Updating to Host 0.31.0 restored one Core 0.32.0 next to WGPU 0.32.0, and the same locked transfer passed in both modes. The run recorded all three registry checksums. Host 0.31.0 resolved to SHA-256 `f91e49bd831ebcbe046ebe60892f9e6abe929f77e4b71576cbf1ca63da5da7ae`. Verification-only sprint.
 
 ### v0.33
 
-[Scope and acceptance for this line](backlog.md#v033--tensor-operation-and-coeus-integration).
+[Scope and acceptance for this line](sprints.md#v033--tensor-operation-and-coeus-integration).
 
 - [ ] **v0.33.0** · Coeus capability scope and prepared full reduction.
-  The [operation matrix](docs/verification/coeus-tensor-capabilities.md) records existing seams, Coeus binding gaps and first-pass cases. The prepared full reduction composes the shared pack and reduction in one WGPU submission, including Metal. All 94 local Host contracts passed at `d0ec694e5b14`, including the offset-input rewrite and output-padding clause. WGPU's minimal-feature build and warning-denied WGPU/Metal library Clippy passed. Close after the software Vulkan and native Metal lanes confirm the same clause.
+  The [operation matrix](../verification/coeus-tensor-capabilities.md) records existing seams, Coeus binding gaps and first-pass cases. The prepared full reduction composes the shared pack and reduction in one WGPU submission, including Metal. All 94 local Host contracts passed at `d0ec694e5b14`, including the offset-input rewrite and output-padding clause. WGPU's minimal-feature build and warning-denied WGPU/Metal library Clippy passed. Close after the software Vulkan and native Metal lanes confirm the same clause.
 - [ ] **v0.33.1** · Pad, roll and triangular masks.
 - [ ] **v0.33.2** · Cat, split and stack.
 - [ ] **v0.33.3** · Gather and index-select.
@@ -70,7 +70,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 ### v0.34
 
-[Scope and acceptance for this line](backlog.md#v034--fft-sparse-solvers-and-stencils).
+[Scope and acceptance for this line](sprints.md#v034--fft-sparse-solvers-and-stencils).
 
 - [ ] **v0.34.0** · FFT, sparse and stencil contract kickoff.
 - [ ] **v0.34.1** · FFT requirements and capacity boundaries.
@@ -86,7 +86,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 ### v0.35
 
-[Scope and acceptance for this line](backlog.md#v035--native-backend-and-numerical-qualification).
+[Scope and acceptance for this line](sprints.md#v035--native-backend-and-numerical-qualification).
 
 - [ ] **v0.35.0** · Native capability matrix kickoff.
 - [ ] **v0.35.1** · Interpolation and pooling values.
@@ -103,7 +103,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 ### v0.36
 
-[Scope and acceptance for this line](backlog.md#v036--distribution-and-freeze-rehearsal).
+[Scope and acceptance for this line](sprints.md#v036--distribution-and-freeze-rehearsal).
 
 - [ ] **v0.36.0** · Facade distribution and API review.
 - [ ] **v0.36.1** · Dependency floors and MSRV.
@@ -120,7 +120,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 ### Python v0.28
 
-[Scope and acceptance for this line](backlog.md#python-v028--bridge-and-wheel-correctness).
+[Scope and acceptance for this line](sprints.md#python-v028--bridge-and-wheel-correctness).
 
 - [ ] **v0.28.0** · Published-to-source wheel bridge.
 - [ ] **v0.28.1** · NumPy input contract.
@@ -136,7 +136,7 @@ Check a version only when its [backlog exit](backlog.md#hephaestus-stable-qualif
 
 ### Python v0.29
 
-[Scope and acceptance for this line](backlog.md#python-v029--provider-alignment-and-stable-wheel-rehearsal).
+[Scope and acceptance for this line](sprints.md#python-v029--provider-alignment-and-stable-wheel-rehearsal).
 
 - [ ] **v0.29.0** · Provider and Python API alignment.
 - [ ] **v0.29.1** · Installed API and provider identity.
