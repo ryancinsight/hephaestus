@@ -213,7 +213,7 @@ pub use scan::{assert_scan_contract, assert_scan_leto_contract};
 pub use scatter::{assert_scatter_contract, assert_scatter_order_contract};
 pub use sort::{assert_sort_contract, assert_sort_special_float_values};
 pub use sparse::{assert_batch_submit_contract, assert_sparse_operator_contract};
-pub use split::assert_split_contract;
+pub use split::{assert_split_cat_round_trip, assert_split_contract};
 pub use stack::assert_stack_contract;
 pub use staggered::assert_staggered_3d_contract;
 pub use stateful_update::{StatefulUpdateWidth, assert_stateful_update_contract};

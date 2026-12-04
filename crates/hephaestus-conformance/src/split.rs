@@ -6,8 +6,99 @@
 //! Fixtures use small signed integers so every copy is an exact equality,
 //! never a tolerance-bounded comparison.
 
-use hephaestus_core::{ComputeDevice, HephaestusError, SplitOps};
+use hephaestus_core::{CatOps, ComputeDevice, HephaestusError, SplitOps, StridedView};
 use leto::Layout;
+
+/// Split and concatenate a reversed view through padded output segments.
+///
+/// # Panics
+///
+/// Panics if a short destination changes any storage, an empty segment
+/// changes its backing, or the round trip changes a value or a padding cell.
+pub fn assert_split_cat_round_trip<D, S, C>(device: &D, split: &S, cat: &C)
+where
+    D: ComputeDevice,
+    S: SplitOps<D, i32>,
+    C: CatOps<D, i32>,
+{
+    let source = device
+        .upload(&[0, 4, 3, 2, 1, 0, 0, 0, 8, 7, 6, 5])
+        .expect("source upload");
+    let source_layout = Layout::try_new([2, 4], [7, -1], 4).expect("reversed source");
+    let first_layout = Layout::try_new([2, 1], [5, 2], 1).expect("padded first segment");
+    let empty_layout = Layout::c_contiguous([2, 0]).expect("empty segment");
+    let last_layout = Layout::try_new([2, 3], [6, -1], 3).expect("reversed last segment");
+    let first = device.upload(&[-9; 8]).expect("first upload");
+    let empty = device.upload(&[-9]).expect("empty upload");
+    let last = device.upload(&[-9; 10]).expect("last upload");
+    let short_last = device.upload(&[-9; 9]).expect("short last upload");
+    let source_view = StridedView::new(&source, &source_layout);
+    let error = split
+        .split_into(
+            device,
+            source_view,
+            1,
+            &[1, 0, 3],
+            &[
+                StridedView::new(&first, &first_layout),
+                StridedView::new(&empty, &empty_layout),
+                StridedView::new(&short_last, &last_layout),
+            ],
+        )
+        .expect_err("short last segment must be rejected");
+    assert!(matches!(error, HephaestusError::DispatchFailed { .. }));
+    assert_eq!(
+        device.download_owned(&first).expect("first download"),
+        [-9; 8]
+    );
+    assert_eq!(
+        device
+            .download_owned(&short_last)
+            .expect("short last download"),
+        [-9; 9]
+    );
+
+    let segments = [
+        StridedView::new(&first, &first_layout),
+        StridedView::new(&empty, &empty_layout),
+        StridedView::new(&last, &last_layout),
+    ];
+    split
+        .split_into(device, source_view, 1, &[1, 0, 3], &segments)
+        .expect("strided split");
+    assert_eq!(
+        device.download_owned(&first).expect("first download"),
+        [-9, 1, -9, -9, -9, -9, 5, -9]
+    );
+    assert_eq!(device.download_owned(&empty).expect("empty download"), [-9]);
+    assert_eq!(
+        device.download_owned(&last).expect("last download"),
+        [-9, 4, 3, 2, -9, -9, -9, 8, 7, 6]
+    );
+
+    let layout = Layout::try_new([2, 4], [10, 2], 1).expect("padded result");
+    let short = device.upload(&[-9; 17]).expect("short cat upload");
+    let error = cat
+        .cat_into(device, &segments, 1, StridedView::new(&short, &layout))
+        .expect_err("short cat output must be rejected");
+    assert!(matches!(error, HephaestusError::DispatchFailed { .. }));
+    assert_eq!(
+        device.download_owned(&short).expect("short cat download"),
+        [-9; 17]
+    );
+
+    let output = device.upload(&[-9; 19]).expect("result upload");
+    cat.cat_into(device, &segments, 1, StridedView::new(&output, &layout))
+        .expect("strided cat");
+    assert_eq!(
+        device.download_owned(&output).expect("result download"),
+        [
+            -9, 1, -9, 2, -9, 3, -9, 4, -9, -9, -9, 5, -9, 6, -9, 7, -9, 8, -9
+        ],
+        "{}: padded split and cat round trip",
+        device.backend_name()
+    );
+}
 
 /// Run one split backend against Leto's `split` reference: a 2x8 fixture
 /// along axis 1 with asymmetric segment lengths 3, 1, and 4.
