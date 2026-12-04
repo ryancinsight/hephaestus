@@ -178,7 +178,7 @@ pub use ctc::assert_ctc_contract;
 pub use decomposition::assert_decomposition_contract;
 pub use dense_composition::assert_dense_composition_contract;
 pub use dense_matrix_function::assert_dense_matrix_function_contract;
-pub use dense_product::assert_dense_product_contract;
+pub use dense_product::{assert_dense_product_contract, assert_empty_dense_product_contract};
 pub use dense_vector::assert_dense_vector_contract;
 pub use dot::{assert_dot_contract, assert_dot_special_float_values};
 pub use elementwise::{
