@@ -10,7 +10,7 @@ const SPATIAL_AXES: usize = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct LayoutMeta {
+pub(super) struct LayoutMeta {
     shape: [i32; TENSOR_AXES],
     strides: [i32; TENSOR_AXES],
     offset: i32,
@@ -84,7 +84,7 @@ impl LayoutMeta {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct ConvolutionMeta {
+pub(super) struct ConvolutionMeta {
     input: LayoutMeta,
     weight: LayoutMeta,
     output: LayoutMeta,
@@ -95,7 +95,7 @@ pub struct ConvolutionMeta {
 }
 
 impl ConvolutionMeta {
-    pub fn regular_forward<const R: usize, const S: usize>(
+    pub(super) fn regular_forward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         output: &Layout<R>,
@@ -113,7 +113,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub fn transposed_forward<const R: usize, const S: usize>(
+    pub(super) fn transposed_forward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         output: &Layout<R>,
@@ -131,7 +131,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub fn regular_backward<const R: usize, const S: usize>(
+    pub(super) fn regular_backward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         grad_output: &Layout<R>,
@@ -148,7 +148,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub fn transposed_backward<const R: usize, const S: usize>(
+    pub(super) fn transposed_backward<const R: usize, const S: usize>(
         input: &Layout<R>,
         weight: &Layout<R>,
         grad_output: &Layout<R>,
@@ -165,7 +165,7 @@ impl ConvolutionMeta {
         )
     }
 
-    pub fn with_target<const R: usize>(mut self, target: &Layout<R>) -> Result<Self> {
+    pub(super) fn with_target<const R: usize>(mut self, target: &Layout<R>) -> Result<Self> {
         self.destination = LayoutMeta::new(target)?;
         Ok(self)
     }

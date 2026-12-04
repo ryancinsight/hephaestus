@@ -1,16 +1,16 @@
 //! C-family convolution kernel source.
 //!
 //! One generator serves CUDA C through NVRTC and HIP C through hipRTC. Every
-//! entry takes the `ConvolutionMeta` block first and its operand addresses
-//! after it, the argument order the [`DeviceApi`](crate::DeviceApi) launch
-//! seam packs.
+//! entry takes the [`ConvolutionMeta`](super::metadata::ConvolutionMeta)
+//! block first and its operand addresses after it, the argument order the
+//! [`DeviceApi`](crate::DeviceApi) launch seam packs.
 
 mod backward;
 mod forward;
 mod prelude;
 
-pub use backward::backward_source;
-pub use forward::forward_source;
+pub(super) use backward::backward_source;
+pub(super) use forward::forward_source;
 
 #[cfg(test)]
 mod tests {

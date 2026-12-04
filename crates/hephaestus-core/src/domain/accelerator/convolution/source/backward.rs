@@ -1,8 +1,7 @@
 use super::super::routing::{ConvolutionDirection, GradientTarget};
 use super::prelude::prelude;
 
-#[must_use]
-pub fn backward_source(
+pub(in super::super) fn backward_source(
     scalar: &str,
     entry: &str,
     direction: ConvolutionDirection,

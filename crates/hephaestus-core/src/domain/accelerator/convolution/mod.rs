@@ -5,26 +5,14 @@
 //! [`DeviceApi`](crate::DeviceApi) mechanics and convert [`ConvolutionKey`](crate::ConvolutionKey)
 //! into their local pipeline key.
 
-/// Pipeline-cache identity for generated convolution kernels.
-#[doc(hidden)]
-pub mod key;
-/// Device-ABI convolution metadata.
-#[doc(hidden)]
-pub mod metadata;
-/// Prepared convolution launches with borrowed device operands.
-#[doc(hidden)]
-pub mod prepared;
-/// Operand device membership and aliasing checks.
-#[doc(hidden)]
-pub mod resources;
-/// Kernel selection: direction, bias presence, gradient target and entry names.
-#[doc(hidden)]
-pub mod routing;
-/// C-family convolution kernel source.
-#[doc(hidden)]
-pub mod source;
-
+mod key;
+mod metadata;
 mod ops;
+mod prepared;
+mod resources;
+mod routing;
+mod source;
 
 pub use key::ConvolutionKey;
 pub use ops::{CFamilyConvolutionOps, ConvolutionDialect};
+pub use prepared::{PreparedConvolutionBackward, PreparedConvolutionForward};

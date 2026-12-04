@@ -6,8 +6,7 @@ use crate::domain::accelerator::device_api::DeviceApi;
 use crate::domain::convolution::{ConvolutionBackwardOperands, ConvolutionForwardOperands};
 use crate::domain::error::{HephaestusError, Result};
 
-#[doc(hidden)]
-pub fn validate_forward_device<D: DeviceApi, T: Pod, const R: usize>(
+pub(super) fn validate_forward_device<D: DeviceApi, T: Pod, const R: usize>(
     device: &D,
     operands: &ConvolutionForwardOperands<'_, D::Buffer<T>, R>,
 ) -> Result<()> {
@@ -20,8 +19,7 @@ pub fn validate_forward_device<D: DeviceApi, T: Pod, const R: usize>(
     require_matching_device(device, all_match)
 }
 
-#[doc(hidden)]
-pub fn validate_backward_device<D: DeviceApi, T: Pod, const R: usize>(
+pub(super) fn validate_backward_device<D: DeviceApi, T: Pod, const R: usize>(
     device: &D,
     operands: &ConvolutionBackwardOperands<'_, D::Buffer<T>, R>,
 ) -> Result<()> {
@@ -43,9 +41,7 @@ pub fn validate_backward_device<D: DeviceApi, T: Pod, const R: usize>(
     require_matching_device(device, all_match)
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn forward_aliases<D: DeviceApi, T: Pod, const R: usize>(
+pub(super) fn forward_aliases<D: DeviceApi, T: Pod, const R: usize>(
     operands: &ConvolutionForwardOperands<'_, D::Buffer<T>, R>,
 ) -> bool {
     D::buffers_alias(operands.output.buffer, operands.input.buffer)
@@ -55,9 +51,7 @@ pub fn forward_aliases<D: DeviceApi, T: Pod, const R: usize>(
             .is_some_and(|bias| D::buffers_alias(operands.output.buffer, bias.buffer))
 }
 
-#[doc(hidden)]
-#[must_use]
-pub fn backward_aliases<D: DeviceApi, T: Pod, const R: usize>(
+pub(super) fn backward_aliases<D: DeviceApi, T: Pod, const R: usize>(
     operands: &ConvolutionBackwardOperands<'_, D::Buffer<T>, R>,
 ) -> bool {
     let reads = [
