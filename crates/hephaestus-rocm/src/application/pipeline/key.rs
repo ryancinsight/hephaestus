@@ -119,7 +119,6 @@ pub(crate) enum PipelineKey {
     ColPivQr(ColPivQrStage),
     MultiStorage(u64),
     Stream(u64),
-    #[cfg(all(feature = "rocm", target_os = "linux"))]
     Convolution {
         entry: &'static str,
         scalar: TypeId,
@@ -161,10 +160,6 @@ pub(crate) enum PipelineKey {
         width: u32,
     },
     EmbeddingScatter {
-        scalar: TypeId,
-        width: u32,
-    },
-    IndexSelect {
         scalar: TypeId,
         width: u32,
     },

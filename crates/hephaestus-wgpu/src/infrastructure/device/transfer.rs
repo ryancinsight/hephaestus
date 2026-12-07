@@ -1,11 +1,11 @@
 //! Host-device transfer operations.
 
-use super::{MappingLifecycle, ReadbackRegion, WgpuDevice, device_wait_deadline, poll_failure};
+use super::{ReadbackRegion, WgpuDevice, device_wait_deadline};
 use crate::infrastructure::buffer::WgpuBuffer;
 use eunomia::Pod;
 use hephaestus_core::{HephaestusError, Result, validate_slice_alignment};
 use std::borrow::Cow;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl WgpuDevice {
     pub(super) fn download_into<T: Pod>(
@@ -25,19 +25,10 @@ impl WgpuDevice {
             return Ok(());
         }
 
-        let byte_len = Self::byte_size::<T>(buffer.len)?;
-        let padded = Self::padded_size::<T>(buffer.len)?;
-        self.stage_and_read(
-            &buffer.buffer,
-            ReadbackRegion {
-                byte_offset: 0,
-                padded,
-                byte_len,
-            },
-            timeout,
-            "hephaestus-download",
-            |bytes| eunomia::layout::cast_slice_mut(out).copy_from_slice(bytes),
-        )
+        let region = ReadbackRegion::new(0, Self::byte_size::<T>(buffer.len)?)?;
+        self.stage_and_read(buffer, region, timeout, "hephaestus-download", |bytes| {
+            eunomia::layout::cast_slice_mut(out).copy_from_slice(bytes)
+        })
     }
 
     /// Copy a device buffer into a host slice with an explicit completion deadline.
@@ -64,7 +55,8 @@ impl WgpuDevice {
     ///
     /// The transfer starts at element `offset` in the device buffer and copies
     /// `out.len()` elements. The range `offset..offset + out.len()` must be within
-    /// `buffer.len`.
+    /// `buffer.len`. The element offset need not be aligned to a WGPU copy
+    /// boundary. Adjacent bytes used for alignment are excluded from the result.
     ///
     /// # Errors
     ///
@@ -93,18 +85,13 @@ impl WgpuDevice {
             return Ok(());
         }
 
-        // byte_size::<T>(offset) = offset * size_of::<T>() with checked overflow → u64.
-        let byte_offset = Self::byte_size::<T>(offset)?;
-        Self::validate_copy_offset(byte_offset)?;
-        let byte_len = Self::byte_size::<T>(out.len())?;
-        let padded = Self::padded_size::<T>(out.len())?;
+        let region = ReadbackRegion::new(
+            Self::byte_size::<T>(offset)?,
+            Self::byte_size::<T>(out.len())?,
+        )?;
         self.stage_and_read(
-            &buffer.buffer,
-            ReadbackRegion {
-                byte_offset,
-                padded,
-                byte_len,
-            },
+            buffer,
+            region,
             device_wait_deadline(),
             "hephaestus-download-sub",
             |bytes| eunomia::layout::cast_slice_mut(out).copy_from_slice(bytes),
@@ -183,7 +170,7 @@ impl WgpuDevice {
                 message: "WGPU transfer destination belongs to a different device".to_owned(),
             });
         }
-        self.buffer_operation("hephaestus-buffer-write", || {
+        self.scoped_operation("hephaestus-buffer-write", || {
             self.queue.write_buffer(buffer.raw(), offset, bytes);
             Ok(())
         })
@@ -191,79 +178,41 @@ impl WgpuDevice {
 }
 
 impl WgpuDevice {
-    /// Core GPU→host transfer: copy `padded` bytes from `src_buf[byte_offset..]`
-    /// into a staging buffer, map it, and pass exactly `byte_len` bytes to
-    /// `consume` before unmapping the staging allocation.
-    ///
-    /// `byte_len` ≤ `padded` must hold; `padded` must fit the alignment required by
-    /// `wgpu::COPY_BUFFER_ALIGNMENT`. This is the SSOT for all synchronous
-    /// device→host readback paths.
-    pub(super) fn stage_and_read<R>(
+    pub(crate) fn validate_readback_buffer<T>(&self, buffer: &WgpuBuffer<T>) -> Result<()> {
+        if !buffer.belongs_to(&self.pipeline_cache) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "WGPU readback buffer belongs to a different device".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_and_read<T, R>(
         &self,
-        src_buf: &wgpu::Buffer,
+        source: &WgpuBuffer<T>,
         region: ReadbackRegion,
         timeout: Duration,
         label: &str,
         consume: impl FnOnce(&[u8]) -> R,
     ) -> Result<R> {
-        let ReadbackRegion {
-            byte_offset,
-            padded,
-            byte_len,
-        } = region;
-        let staging = self.get_staging_buffer(padded)?;
-        let staging_size = staging.size();
-        // Capacity overflow is resolved before queue submission. The two
-        // owners keep retained state quarantined until both this reader and
-        // the WGPU callback have terminated, including error and unwind paths.
-        let (completion, callback_completion) = self.map_completion_pool.acquire();
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-        encoder.copy_buffer_to_buffer(src_buf, byte_offset, &staging, 0, padded);
-        let submission_index = self.queue.submit(Some(encoder.finish()));
-
-        let slice = staging.slice(..staging_size);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            callback_completion.complete(result);
-        });
-        // Constructed before the poll so an elapsed deadline unmaps the
-        // staging allocation on the way out, aborting the pending `map_async`
-        // rather than recycling a buffer with a live mapping request.
-        let mapping = MappingLifecycle(&staging);
-        let wait_started = Instant::now();
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission_index),
-                timeout: Some(timeout),
-            })
-            .map_err(|error| poll_failure(label, timeout, &error))?;
-        // A concurrent WGPU poller can own the extracted callback while this
-        // submission wait returns. Wait for its publication before accessing
-        // mapped bytes, consuming only the original wait budget's remainder.
-        completion.wait(wait_started, timeout, label)?;
-
-        // byte_len comes from byte_size::<T>(n) = n * size_of::<T>(), which fits usize.
-        let byte_len_usize = usize::try_from(byte_len)
-            .expect("invariant: byte_len fits usize (derived from element count * size_of::<T>())");
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|error| HephaestusError::TransferFailed {
-                message: format!("mapped-range acquisition failed: {error}"),
-            })?;
-        let Some(bytes) = mapped.get(..byte_len_usize) else {
-            drop(mapped);
-            return Err(HephaestusError::TransferFailed {
-                message: format!(
-                    "mapped staging range is shorter than requested readback: {staging_size} < {byte_len} bytes"
-                ),
-            });
-        };
-        let result = consume(bytes);
-        drop(mapped);
-        drop(mapping);
-
-        Ok(result)
+        self.validate_readback_buffer(source)?;
+        let staging = self.get_staging_buffer(region.copy_size)?;
+        self.read_staging(
+            &staging,
+            region.copy_size,
+            timeout,
+            label,
+            |encoder| {
+                encoder.copy_buffer_to_buffer(
+                    source.raw(),
+                    region.copy_offset,
+                    &staging,
+                    0,
+                    region.copy_size,
+                );
+                Ok(())
+            },
+            |bytes| consume(&bytes[region.prefix..region.prefix + region.len]),
+        )
     }
 }

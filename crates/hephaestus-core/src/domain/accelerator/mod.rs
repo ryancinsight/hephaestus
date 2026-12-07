@@ -20,6 +20,8 @@
 /// Generic adaptive-pooling launches over C-family devices.
 #[doc(hidden)]
 pub mod adaptive_pooling;
+/// Generic regular and transposed convolution over the device-API seam.
+pub mod convolution;
 /// The device-API seam: compiled kernels, device pointers, and launches.
 pub mod device_api;
 /// Generic rank-2 axis prefix/suffix scan over the device-API seam.

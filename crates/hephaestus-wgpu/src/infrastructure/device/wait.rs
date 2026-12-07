@@ -1,7 +1,9 @@
 //! Bounded device waits and typed poll-failure classification.
 
-use hephaestus_core::HephaestusError;
+use hephaestus_core::{HephaestusError, Result};
 use std::time::Duration;
+
+use super::WgpuDevice;
 
 // Deadline carried by every device wait this backend performs on a default
 // path: readback polls (`download`, `download_owned`, `download_sub_buffer`,
@@ -63,7 +65,7 @@ pub(crate) fn device_wait_deadline() -> Duration {
 /// An elapsed deadline is not a transfer fault, so it carries its own variant
 /// and the bound that expired; every other poll failure stays a transfer
 /// failure. Nothing here retries, degrades, or falls back — the caller decides.
-pub(crate) fn poll_failure(
+pub(super) fn poll_failure(
     context: &str,
     deadline: Duration,
     error: &wgpu::PollError,
@@ -76,5 +78,23 @@ pub(crate) fn poll_failure(
         other @ wgpu::PollError::WrongSubmissionIndex(..) => HephaestusError::TransferFailed {
             message: format!("{context}: device poll failed: {other:?}"),
         },
+    }
+}
+
+impl WgpuDevice {
+    /// Wait for one queued submission, or for the queue at the time of polling.
+    pub(crate) fn wait_for_queue(
+        &self,
+        submission_index: Option<wgpu::SubmissionIndex>,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index,
+                timeout: Some(timeout),
+            })
+            .map(|_| ())
+            .map_err(|error| poll_failure(label, timeout, &error))
     }
 }

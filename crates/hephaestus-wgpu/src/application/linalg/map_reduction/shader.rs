@@ -5,7 +5,7 @@ use hephaestus_core::{BlockWidth, CombineExpr, DialectScalar, IdentityToken, Wgs
 use super::MapReductionOp;
 use crate::application::strided::{WGSL_DECODE, WGSL_META};
 
-pub(super) fn source<Op, T>(width: BlockWidth) -> String
+pub(super) fn source<Op, T, const ROOT: bool>(width: BlockWidth) -> String
 where
     Op: MapReductionOp,
     T: DialectScalar<Wgsl> + IdentityToken<Op::ReduceOp, Wgsl>,
@@ -46,7 +46,7 @@ fn main(
     }}
 
     if (local_id.x == 0u) {{
-        out[workgroup_id.x] = shared_data[0];
+        out[workgroup_id.x] = {final_value};
     }}
 }}
 "#,
@@ -57,5 +57,36 @@ fn main(
         identity = <T as IdentityToken<Op::ReduceOp, Wgsl>>::TOKEN,
         map_expr = Op::WGSL_MAP_EXPR,
         reduce_expr = <Op::ReduceOp as CombineExpr<Wgsl>>::EXPR,
+        final_value = if ROOT {
+            "sqrt(shared_data[0])"
+        } else {
+            "shared_data[0]"
+        },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::linalg::map_reduction::DotOp;
+    use wgpu::naga::{
+        front::wgsl::parse_str,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    #[test]
+    fn fused_norm_and_plain_partial_shaders_validate() {
+        let width = BlockWidth::DEFAULT;
+        let plain = source::<DotOp, f32, false>(width);
+        let fused_f32 = source::<DotOp, f32, true>(width);
+        let fused_f64 = source::<DotOp, f64, true>(width);
+        assert!(!plain.contains("sqrt("));
+        assert!(fused_f32.contains("sqrt(shared_data[0])"));
+        for shader in [plain, fused_f32, fused_f64] {
+            let module = parse_str(&shader).expect("generated map-reduction WGSL parses");
+            Validator::new(ValidationFlags::all(), Capabilities::FLOAT64)
+                .validate(&module)
+                .expect("generated map-reduction WGSL validates");
+        }
+    }
 }

@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use eunomia::Pod;
 use hephaestus_core::domain::accelerator::adaptive_pooling::AdaptivePoolingKey;
-use hephaestus_core::{AxisScanKey, DeviceApi, HipC, LaunchGeometry, Result, WindowKey};
+use hephaestus_core::{
+    AxisScanKey, ConvolutionKey, DeviceApi, HipC, LaunchGeometry, Result, WindowKey,
+};
 use smallvec::SmallVec;
 
 use crate::RocmDevice;
@@ -43,6 +45,21 @@ impl From<AxisScanKey> for RocmKernelCacheKey {
             direction: key.direction,
             axis: key.axis,
             width: key.width,
+        })
+    }
+}
+
+/// Convolution kernels are identified by entry, host scalar, spatial rank
+/// and bias presence; the generic convolution family is bounded on
+/// `D::CacheKey: From<ConvolutionKey>`.
+impl From<ConvolutionKey> for RocmKernelCacheKey {
+    #[inline]
+    fn from(key: ConvolutionKey) -> Self {
+        Self(PipelineKey::Convolution {
+            entry: key.entry,
+            scalar: key.scalar,
+            spatial_rank: key.spatial_rank,
+            bias: key.bias,
         })
     }
 }
@@ -98,6 +115,24 @@ impl DeviceApi for RocmDevice {
     #[inline]
     fn buffers_alias<T: Pod>(lhs: &RocmBuffer<T>, rhs: &RocmBuffer<T>) -> bool {
         lhs.aliases(rhs)
+    }
+
+    #[inline]
+    fn same_device(&self, other: &Self) -> bool {
+        self.same_context(other)
+    }
+
+    #[cfg(all(feature = "rocm", target_os = "linux"))]
+    #[inline]
+    fn owns_buffer<T: Pod>(&self, buffer: &RocmBuffer<T>) -> bool {
+        Arc::ptr_eq(&buffer.context, &self.context)
+    }
+
+    /// Without the device feature no buffer can exist, so ownership is vacuous.
+    #[cfg(not(all(feature = "rocm", target_os = "linux")))]
+    #[inline]
+    fn owns_buffer<T: Pod>(&self, _buffer: &RocmBuffer<T>) -> bool {
+        true
     }
 
     fn launch<P: Pod>(

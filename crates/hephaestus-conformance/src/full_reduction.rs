@@ -211,6 +211,36 @@ where
         .write_buffer(&source, &fixture())
         .expect("input restore");
 
+    // Packing a prepared subview must observe each rewrite while keeping the
+    // scalar store within the caller's output view.
+    let input = device
+        .upload(&[90.0_f32, 1.0, 2.0, 90.0, 3.0, 4.0, 90.0])
+        .expect("padded input");
+    let subview = Layout::try_new([2, 2], [3, 1], 1).expect("padded input layout");
+    let output = device
+        .upload(&[91.0_f32, -1.0, 93.0])
+        .expect("padded output");
+    let offset = Layout::try_new([1], [1], 1).expect("offset scalar layout");
+    let prepared = ops
+        .prepare_reduce_full::<SumOp, 2>(
+            device,
+            StridedView::new(&input, &subview),
+            StridedView::new(&output, &offset),
+        )
+        .expect("prepare padded sum");
+    ops.dispatch_full::<2>(device, &prepared)
+        .expect("padded sum");
+    let mut got = [0.0; 3];
+    device.download(&output, &mut got).expect("padded download");
+    assert_eq!(got, [91.0, 10.0, 93.0], "{name}: padded sum");
+    device
+        .write_buffer(&input, &[90.0_f32, 5.0, 6.0, 90.0, 7.0, 8.0, 90.0])
+        .expect("rewrite padded input");
+    ops.dispatch_full::<2>(device, &prepared)
+        .expect("repeat padded sum");
+    device.download(&output, &mut got).expect("padded download");
+    assert_eq!(got, [91.0, 26.0, 93.0], "{name}: updated padded sum");
+
     // An output that is not exactly one element is rejected and untouched.
     let out = device.upload(&[9.0f32, 9.0]).expect("output upload");
     let out_layout = Layout::c_contiguous([2]).expect("output layout");

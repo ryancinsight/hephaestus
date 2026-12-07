@@ -1,32 +1,33 @@
 use hephaestus_core::Result;
 
+use crate::application::pipeline::encode_compute_pass;
 use crate::application::prepared::{checked_submit, validate_device_owner};
 use crate::infrastructure::device::WgpuDevice;
 
 use super::types::PreparedElementwise;
 
-pub(crate) fn dispatch_prepared<const N: usize>(
+impl PreparedElementwise {
+    /// Encode work after the caller has validated the prepared device owner.
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, label: &'static str) {
+        if let (Some(pipeline), Some(bind_group)) = (&self.pipeline, &self.bind_group) {
+            encode_compute_pass(encoder, pipeline, bind_group, self.groups, label);
+        }
+    }
+}
+
+pub(crate) fn dispatch_prepared(
     device: &WgpuDevice,
     prepared: &PreparedElementwise,
     label: &'static str,
 ) -> Result<()> {
     validate_device_owner(&prepared.owner, device, "elementwise operation")?;
-    let Some(pipeline) = &prepared.pipeline else {
+    if prepared.pipeline.is_none() {
         return Ok(());
-    };
-    let Some(bind_group) = &prepared.bind_group else {
-        return Ok(());
-    };
+    }
 
     let mut encoder = device
         .inner()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    crate::application::pipeline::encode_compute_pass(
-        &mut encoder,
-        pipeline,
-        bind_group,
-        prepared.groups,
-        label,
-    );
+    prepared.encode(&mut encoder, label);
     checked_submit(device, label, encoder)
 }

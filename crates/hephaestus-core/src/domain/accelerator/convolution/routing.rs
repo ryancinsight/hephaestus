@@ -1,4 +1,6 @@
-use hephaestus_core::{HephaestusError, Result};
+//! Kernel selection: direction, bias presence, gradient target and entry names.
+
+use crate::domain::error::{HephaestusError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ConvolutionDirection {
@@ -22,7 +24,7 @@ pub(super) enum GradientTarget {
 pub(super) fn validate_spatial_rank<const S: usize>() -> Result<()> {
     if !(1..=3).contains(&S) {
         return Err(HephaestusError::InvalidConfiguration {
-            message: format!("ROCm convolution supports spatial ranks 1 through 3, got {S}"),
+            message: format!("C-family convolution supports spatial ranks 1 through 3, got {S}"),
         });
     }
     Ok(())

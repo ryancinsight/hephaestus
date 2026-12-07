@@ -5,7 +5,7 @@ use std::any::TypeId;
 
 use crate::application::pipeline::cached_pipeline;
 use crate::infrastructure::buffer::WgpuBuffer;
-use crate::infrastructure::device::WgpuDevice;
+use crate::infrastructure::device::{WgpuDevice, device_wait_deadline};
 use crate::infrastructure::pool::PooledBuffer;
 
 pub(crate) fn matrix_region_len(rows: usize, cols: usize) -> Result<usize> {
@@ -131,8 +131,7 @@ pub(crate) struct MatrixRegionDownloadWorkspace<'buffer> {
     temp: &'buffer WgpuBuffer<f32>,
     pipeline: wgpu::ComputePipeline,
     staging: PooledBuffer,
-    staging_size: u64,
-    _meta: PooledBuffer,
+    meta: PooledBuffer,
     bind_group: wgpu::BindGroup,
     capacity: usize,
 }
@@ -141,17 +140,6 @@ struct GatherTransfer<'workspace, 'buffer> {
     workspace: &'workspace MatrixRegionDownloadWorkspace<'buffer>,
     compact_len: usize,
     compact_bytes: u64,
-}
-
-type MappingResult = core::result::Result<(), wgpu::BufferAsyncError>;
-
-fn send_mapping_result(sender: std::sync::mpsc::Sender<MappingResult>, result: MappingResult) {
-    let Err(orphaned_result) = sender.send(result) else {
-        return;
-    };
-    // The synchronous caller owns the only receiver. If it has already
-    // unwound after a device-poll failure, no observer remains for this value.
-    drop(orphaned_result.0);
 }
 
 impl<'buffer> MatrixRegionDownloadWorkspace<'buffer> {
@@ -169,9 +157,10 @@ impl<'buffer> MatrixRegionDownloadWorkspace<'buffer> {
                 ),
             });
         }
+        device.validate_readback_buffer(source)?;
+        device.validate_readback_buffer(temp)?;
         let staging_bytes = WgpuDevice::byte_size::<f32>(capacity)?;
         let staging = device.get_staging_buffer(staging_bytes)?;
-        let staging_size = staging.size();
 
         let meta = device.get_uniform_buffer(WgpuDevice::byte_size::<RegionCopyMeta>(1)?)?;
 
@@ -207,8 +196,7 @@ impl<'buffer> MatrixRegionDownloadWorkspace<'buffer> {
             temp,
             pipeline,
             staging,
-            staging_size,
-            _meta: meta,
+            meta,
             bind_group,
             capacity,
         })
@@ -228,7 +216,7 @@ impl<'buffer> MatrixRegionDownloadWorkspace<'buffer> {
             });
         }
         self.device.queue().write_buffer(
-            &self._meta,
+            &self.meta,
             0,
             eunomia::layout::bytes_of(&region_meta(region)?),
         );
@@ -239,31 +227,25 @@ impl<'buffer> MatrixRegionDownloadWorkspace<'buffer> {
         })
     }
 
-    pub(crate) fn download_into(&self, region: MatrixRegion, out: &mut Vec<f32>) -> Result<()> {
+    pub(crate) fn download_into(&mut self, region: MatrixRegion, out: &mut Vec<f32>) -> Result<()> {
         if region.rows == 0 || region.cols == 0 {
             out.clear();
             return Ok(());
         }
         let transfer = self.prepare(region)?;
-        let mut encoder =
-            self.device
-                .inner()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("hephaestus-matrix-region-download-compact"),
-                });
-        encode_gather(&mut encoder, &transfer)?;
-        self.device.queue().submit(Some(encoder.finish()));
-        let (sender, receiver) = std::sync::mpsc::channel();
-        self.staging
-            .slice(..self.staging_size)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                send_mapping_result(sender, result);
-            });
-        if let Err(error) = wait_for_mappings(&self.device, [receiver]) {
-            self.staging.unmap();
-            return Err(error);
-        }
-        copy_mapped_gather(&transfer, out)
+        self.device.read_staging(
+            &self.staging,
+            transfer.compact_bytes,
+            device_wait_deadline(),
+            "hephaestus-matrix-region-download-compact",
+            |encoder| encode_gather(encoder, &transfer),
+            |bytes| {
+                // Reuse the caller's allocation without zero-filling elements
+                // that are immediately overwritten by the mapped payload.
+                out.clear();
+                out.extend_from_slice(eunomia::layout::cast_slice(bytes));
+            },
+        )
     }
 }
 
@@ -290,69 +272,10 @@ fn encode_gather(
     Ok(())
 }
 
-fn copy_mapped_gather(transfer: &GatherTransfer<'_, '_>, out: &mut Vec<f32>) -> Result<()> {
-    let mapped = match transfer
-        .workspace
-        .staging
-        .slice(..transfer.workspace.staging_size)
-        .get_mapped_range()
-    {
-        Ok(mapped) => mapped,
-        Err(error) => {
-            transfer.workspace.staging.unmap();
-            return Err(HephaestusError::TransferFailed {
-                message: format!("mapped-range acquisition failed: {error}"),
-            });
-        }
-    };
-    out.resize(transfer.compact_len, 0.0);
-    let compact_bytes = transfer
-        .compact_len
-        .checked_mul(core::mem::size_of::<f32>())
-        .expect("invariant: compact byte size was validated by WgpuDevice::byte_size");
-    out.copy_from_slice(eunomia::layout::cast_slice(&mapped[..compact_bytes]));
-    drop(mapped);
-    transfer.workspace.staging.unmap();
-    Ok(())
-}
-
-fn wait_for_mappings(
-    device: &WgpuDevice,
-    receivers: impl IntoIterator<
-        Item = std::sync::mpsc::Receiver<core::result::Result<(), wgpu::BufferAsyncError>>,
-    >,
-) -> Result<()> {
-    let deadline = crate::infrastructure::device::device_wait_deadline();
-    device
-        .inner()
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(deadline),
-        })
-        .map_err(|error| {
-            crate::infrastructure::device::poll_failure(
-                "decomposition region mapping wait",
-                deadline,
-                &error,
-            )
-        })?;
-    for receiver in receivers {
-        receiver
-            .recv()
-            .map_err(|_| HephaestusError::TransferFailed {
-                message: "map_async callback dropped".to_string(),
-            })?
-            .map_err(|error| HephaestusError::TransferFailed {
-                message: format!("buffer mapping failed: {error:?}"),
-            })?;
-    }
-    Ok(())
-}
-
 /// Gather a matrix region from `buffer` into caller-supplied `temp_compact_buf`
 /// and write the result into `out`, resized to `region.rows * region.cols`.
 ///
-/// `out`'s existing allocation is reused (`resize` keeps capacity), so a caller
+/// `out`'s existing allocation is reused, so a caller
 /// looping over panels allocates the host buffer once and refills it each
 /// iteration rather than allocating a fresh `Vec` per call. This is the SSOT for
 /// region downloads.

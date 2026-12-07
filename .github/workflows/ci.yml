@@ -48,12 +48,12 @@ jobs:
   # Atlas ATLAS-SEMVER-GATE-FLEETWIDE-2026-08-28.
   semver:
     name: SemVer gate
-    uses: ryancinsight/atlas/.github/workflows/semver-gate.yml@6808fcd7390ffecea09a50d5e295a2730a9c3c4a
+    uses: ryancinsight/atlas/.github/workflows/semver-gate.yml@597d18ada0ae528a04b19b42bd2b34a23d92a7f4
     with:
-      # ROCm's all-feature comparison runs in rocm.yml with its Linux SDK.
+      # ROCm and Compute need the Linux ROCm SDK for their all-feature API.
       package: hephaestus-core,hephaestus-cuda,hephaestus-host,hephaestus-metal,hephaestus-wgpu
       rust-toolchain: 1.97.0
-      atlas-ref: 6808fcd7390ffecea09a50d5e295a2730a9c3c4a
+      atlas-ref: 597d18ada0ae528a04b19b42bd2b34a23d92a7f4
     permissions:
       contents: read
 
@@ -65,6 +65,23 @@ jobs:
       contents: read
     with:
       strict: true
+
+  provider-recovery:
+    name: Published provider upgrade
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Honor the 1.95 rehearsal toolchain over the root rust-toolchain.toml pin.
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable action
+        with:
+          toolchain: 1.95.0
+      - name: Rehearse partial WGPU upgrade and lockfile repair
+        run: python3 scripts/verify-package-baseline.py --scope recovery
 
   host:
     name: Host-side verification

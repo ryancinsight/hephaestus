@@ -8,6 +8,67 @@
 use hephaestus_core::{ComputeDevice, StridedView, TriangularMode, TriangularOps};
 use leto::Layout;
 
+/// Check masks on a rectangular view with reversed columns and a padded
+/// output at `T`, across moderate and `i64`-extreme diagonals.
+///
+/// # Panics
+///
+/// Panics if a mask differs from the coordinate reference or changes padding.
+pub fn assert_triangular_strided_contract<D, M, T>(device: &D, ops: &M)
+where
+    D: ComputeDevice,
+    M: TriangularOps<D, T>,
+    T: leto_ops::Scalar + From<i8> + eunomia::Pod,
+{
+    let zero = T::from(0_i8);
+    let sentinel = T::from(-9_i8);
+    let backing: [T; 8] = [9, 1, 2, 3, 9, 4, 5, 6].map(T::from);
+    let logical: [[T; 3]; 2] = [[3, 2, 1], [6, 5, 4]].map(|row| row.map(T::from));
+    let input = device.upload(&backing).expect("mask input");
+    let in_layout = Layout::try_new([2, 3], [4, -1], 3).expect("reversed input");
+    let out_layout = Layout::try_new([2, 3], [7, 2], 1).expect("padded output");
+    let output = device.upload(&[sentinel; 14]).expect("mask output");
+    for (mode, diagonal) in [
+        (TriangularMode::Lower, -1_i64),
+        (TriangularMode::Upper, 1),
+        (TriangularMode::Lower, i64::MIN),
+        (TriangularMode::Upper, i64::MIN),
+        (TriangularMode::Lower, i64::MAX),
+        (TriangularMode::Upper, i64::MAX),
+    ] {
+        ops.triangular_into(
+            device,
+            StridedView::new(&input, &in_layout),
+            mode,
+            diagonal,
+            StridedView::new(&output, &out_layout),
+        )
+        .expect("triangular dispatch");
+        let mut expected = [sentinel; 14];
+        for (row, values) in (0_u8..).zip(logical) {
+            for (column, value) in (0_u8..).zip(values) {
+                let difference = i64::from(column) - i64::from(row);
+                let keep = match mode {
+                    TriangularMode::Lower => difference <= diagonal,
+                    TriangularMode::Upper => difference >= diagonal,
+                };
+                let offset = out_layout
+                    .offset_of([usize::from(row), usize::from(column)])
+                    .expect("mask offset");
+                expected[offset] = if keep { value } else { zero };
+            }
+        }
+        let mut got = [zero; 14];
+        device.download(&output, &mut got).expect("mask download");
+        assert_eq!(
+            got,
+            expected,
+            "{}: {mode:?} at {diagonal}",
+            device.backend_name()
+        );
+    }
+}
+
 /// `tril`/`triu` at `diagonal` 0, +1, and -1, checked against hand-derived
 /// values.
 ///

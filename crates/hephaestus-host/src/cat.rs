@@ -1,17 +1,12 @@
 //! Leto as a [`hephaestus_core::CatOps`] implementor: the CPU reference pair
 //! (ADR 0046) for the device-neutral concatenation seam.
 //!
-//! Delegates straight to [`leto::concat`] rather than re-deriving the
-//! concatenation geometry: the host substrate is the correctness/conformance
-//! reference (crate docs), so its own contract clause and every
-//! accelerator's differential test compare against the exact function that
-//! defines the semantics, not a second implementation of them.
+//! Reuses Leto for both direct writes and the snapshot fallback.
 
+use crate::shape_join::write_join;
+use crate::{HostBuffer, HostDevice};
 use eunomia::Pod;
 use hephaestus_core::{CatOps, Result, StridedView};
-use leto::ArrayView;
-
-use crate::{HostBuffer, HostDevice, map_leto_error};
 
 /// Leto-backed concatenation for the host reference device.
 #[derive(Clone, Copy, Debug, Default)]
@@ -30,29 +25,17 @@ where
     ) -> Result<()> {
         let shapes: Vec<[usize; N]> = inputs.iter().map(|view| view.layout.shape()).collect();
         hephaestus_core::validate_cat_shape(&shapes, axis, output.layout.shape())?;
-        if inputs.iter().any(|view| output.buffer.aliases(view.buffer)) {
-            return Err(hephaestus_core::HephaestusError::DispatchFailed {
-                message: "cat output buffer must not alias any input buffer".to_string(),
-            });
-        }
-
-        // Hold every input's read guard alive together: the views borrow the
-        // guards, so the two collections stay separate bindings and the
-        // guards are never mutated while borrowed.
-        let guards: Vec<_> = inputs.iter().map(|view| view.buffer.read()).collect();
-        let mut views = Vec::with_capacity(inputs.len());
-        for (view, cells) in inputs.iter().zip(guards.iter()) {
-            views.push(ArrayView::<T, N>::try_new(*view.layout, cells).map_err(map_leto_error)?);
-        }
-        let concatenated = leto::concat(&views, axis).map_err(map_leto_error)?;
-        drop(guards);
-
-        let out_layout = output.layout;
-        let mut out_cells = output.buffer.write();
-        for (index, value) in concatenated.indexed_iter() {
-            let offset = out_layout.offset_of(index).map_err(map_leto_error)?;
-            out_cells[offset] = *value;
-        }
-        Ok(())
+        // The Leto strided direct path scans the input list per element.
+        // Retain its linear snapshot route when any operand is strided.
+        let direct = output.layout.is_c_contiguous()
+            && inputs.iter().all(|view| view.layout.is_c_contiguous());
+        write_join(
+            inputs,
+            output,
+            "cat",
+            direct,
+            |views, destination| leto::concat_into(views, axis, destination),
+            |views| leto::concat(views, axis),
+        )
     }
 }

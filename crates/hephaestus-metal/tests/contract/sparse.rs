@@ -50,6 +50,7 @@ fn prepared_sparse_dispatch_matches_reference() {
         .expect("batched output upload");
     let prepared_many = prepare_spmv_many(&device, &gpu_csr, &b_operand, &mut many)
         .expect("prepare Metal batched SpMV");
+    submit_prepared_sparse_batch::<f32>(&[]).expect("empty Metal sparse batch");
     submit_prepared_sparse_batch(&[
         PreparedSparseDispatch::Spmv(&prepared_spmv),
         PreparedSparseDispatch::Spmm(&prepared_spmm),
@@ -99,4 +100,52 @@ fn prepared_sparse_dispatch_matches_reference() {
         Err(error) => panic!("expected invalid layout rejection, got {error:?}"),
         Ok(_) => panic!("expected invalid layout rejection, got success"),
     }
+}
+
+#[test]
+fn mixed_device_sparse_batch_leaves_outputs_unchanged() {
+    use hephaestus_metal::{
+        GpuCsrMatrix, PreparedSparseDispatch, prepare_spmv, submit_prepared_sparse_batch,
+    };
+
+    let Some(first_device) = device("mixed_device_sparse_batch_leaves_outputs_unchanged") else {
+        return;
+    };
+    let second_device = MetalDevice::try_default().expect("second Metal context");
+    let cpu_csr = leto_ops::CsrMatrix::from_parts(vec![2.0_f32], vec![0], vec![0, 1], 1, 1)
+        .expect("valid 1×1 CSR");
+    let first_matrix = GpuCsrMatrix::from_cpu(&first_device, &cpu_csr).expect("first matrix");
+    let second_matrix = GpuCsrMatrix::from_cpu(&second_device, &cpu_csr).expect("second matrix");
+    let first_input = first_device.upload(&[3.0_f32]).expect("first input");
+    let second_input = second_device.upload(&[5.0_f32]).expect("second input");
+    let first_output = first_device.upload(&[77.0_f32]).expect("first output");
+    let second_output = second_device.upload(&[88.0_f32]).expect("second output");
+    let first = prepare_spmv(&first_device, &first_matrix, &first_input, &first_output)
+        .expect("prepare first SpMV");
+    let second = prepare_spmv(
+        &second_device,
+        &second_matrix,
+        &second_input,
+        &second_output,
+    )
+    .expect("prepare second SpMV");
+
+    let result = submit_prepared_sparse_batch(&[
+        PreparedSparseDispatch::Spmv(&first),
+        PreparedSparseDispatch::Spmv(&second),
+    ]);
+    assert!(
+        matches!(result, Err(HephaestusError::DispatchFailed { message })
+        if message.contains("different WGPU devices"))
+    );
+
+    let mut observed = [0.0_f32];
+    first_device
+        .download(&first_output, &mut observed)
+        .expect("first download");
+    assert_eq!(observed, [77.0]);
+    second_device
+        .download(&second_output, &mut observed)
+        .expect("second download");
+    assert_eq!(observed, [88.0]);
 }

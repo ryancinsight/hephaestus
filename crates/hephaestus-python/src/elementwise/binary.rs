@@ -279,8 +279,11 @@ impl PyArray {
         &self,
         py: Python<'_>,
         other: &Bound<'_, PyAny>,
-        _modulo: Option<&Bound<'_, PyAny>>,
+        modulo: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        if modulo.is_some() {
+            return Err(PyTypeError::new_err("pow() with a modulo is not supported"));
+        }
         if let Ok(other_arr) = other.extract::<PyRef<'_, PyArray>>() {
             if self.shape != other_arr.shape {
                 return Err(PyValueError::new_err(format!(
@@ -335,8 +338,11 @@ impl PyArray {
         &self,
         py: Python<'_>,
         other: &Bound<'_, PyAny>,
-        _modulo: Option<&Bound<'_, PyAny>>,
+        modulo: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        if modulo.is_some() {
+            return Err(PyTypeError::new_err("pow() with a modulo is not supported"));
+        }
         if let Ok(val) = other.extract::<f32>() {
             if val <= 0.0 {
                 return Err(PyValueError::new_err("power base must be positive"));

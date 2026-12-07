@@ -100,18 +100,20 @@ fn concurrent_readbacks_deliver_callbacks_and_preserve_values() {
                                     actual
                                 }
                             };
-                            // Offset two preserves the four-byte copy alignment;
-                            // 257 halves require padding in the staging allocation.
-                            let mut packed_actual = vec![u16::MAX; 257];
+                            // Alternate aligned and unaligned offsets while
+                            // reaching the odd-sized end of the allocation.
+                            let packed_offset = 1 + round % 2;
+                            let mut packed_actual =
+                                vec![u16::MAX; packed_expected.len() - packed_offset];
                             device
-                                .download_sub_buffer(packed, 2, &mut packed_actual)
+                                .download_sub_buffer(packed, packed_offset, &mut packed_actual)
                                 .expect("odd packed readback");
                             (actual, packed_actual)
                         };
                         let _assert = tracing::info_span!("assert").entered();
                         let offset = if round % 3 == 2 { *len / 2 } else { 0 };
                         assert_eq!(actual, expected[offset..]);
-                        assert_eq!(packed_actual, packed_expected[2..]);
+                        assert_eq!(packed_actual, packed_expected[1 + round % 2..]);
                     }
                 })
             })
