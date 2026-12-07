@@ -263,7 +263,7 @@ impl WgpuDevice {
         desc.backends = wgpu::Instance::enabled_backend_features();
         let instance = wgpu::Instance::new(desc);
         let mut devices = Vec::new();
-        let mut adapters = futures::executor::block_on(
+        let mut adapters = moirai_executor::block_on(
             instance.enumerate_adapters(wgpu::Instance::enabled_backend_features()),
         );
         adapters.retain(|adapter| accept_adapter(&adapter.get_info()));
@@ -384,7 +384,7 @@ impl WgpuDevice {
         required_limits: wgpu::Limits,
     ) -> Result<Self> {
         let (device, queue) =
-            futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            moirai_executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some(label),
                 required_features,
                 required_limits,

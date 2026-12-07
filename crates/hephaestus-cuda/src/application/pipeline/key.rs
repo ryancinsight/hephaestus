@@ -162,10 +162,6 @@ pub(crate) enum PipelineKey {
         scalar: TypeId,
         width: u32,
     },
-    IndexSelect {
-        scalar: TypeId,
-        width: u32,
-    },
     IndexPut {
         scalar: TypeId,
         width: u32,
@@ -177,7 +173,7 @@ pub(crate) enum PipelineKey {
     },
     Roll {
         scalar: TypeId,
-        rank: usize,
+        width: u32,
     },
     Tile {
         scalar: TypeId,

@@ -15,6 +15,6 @@ fn rocm_satisfies_the_convolution_contract() {
         }
         Err(error) => panic!("ROCm convolution conformance requires a physical device: {error}"),
     };
-    assert_convolution_contract::<_, _, f32>(&device, &RocmConvolutionOps);
-    assert_convolution_contract::<_, _, f64>(&device, &RocmConvolutionOps);
+    assert_convolution_contract::<_, _, f32>(&device, &RocmConvolutionOps::new());
+    assert_convolution_contract::<_, _, f64>(&device, &RocmConvolutionOps::new());
 }

@@ -10,7 +10,7 @@ pub mod attention;
 pub mod axis_reduction_seam;
 /// Device-neutral n-D concatenation seam implementation.
 pub mod cat_seam;
-/// Native regular and transposed convolution operations.
+/// Generic regular and transposed convolution.
 pub mod convolution;
 /// Device-neutral batched cross-product seam implementation.
 pub mod cross_product_seam;

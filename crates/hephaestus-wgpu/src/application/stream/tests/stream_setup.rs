@@ -24,6 +24,10 @@ fn module_cases_share_process_state() {
             command_stream_copy_prefix_preserves_the_destination_suffix as fn(),
         ),
         (
+            "timed_stream_distinguishes_rejection_and_preserves_queue_order",
+            timed_stream_distinguishes_rejection_and_preserves_queue_order as fn(),
+        ),
+        (
             "grouped_command_stream_dispatches_multi_group_wgsl_kernel",
             grouped_command_stream_dispatches_multi_group_wgsl_kernel as fn(),
         ),

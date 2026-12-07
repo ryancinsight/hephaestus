@@ -4,19 +4,13 @@
 
 <a id="hephaestus-stable-qualification"></a>
 ## HEPHAESTUS-STABLE-QUALIFICATION — hephaestus stable-release qualification [patch] — todo
-- priority: verification; milestone: M-backend-parity; basis: `7c69a77ce628`.
-- Outcome: Qualify the device seams that downstream solvers and tensors call. Follow the [release scope](docs/adr/0088-release-scope-1-0.md) and [milestone exits](backlog/milestones.md). Planning targets for `hephaestus-core` are 0.32.1, then 0.33.0 proposed for reviewed backend additions, then 1.0.0. Verification alone can advance the current version.
-- Representative manifest `hephaestus-core 0.32.0`. Target 1.0.0.
-- [ ] [patch] Run the existing Metal conformance suite alongside the host reference. Record adapter identity, actual kernel execution, values and explicit rejection cases for each tested operation.
-- [ ] [arch] Reconcile the shape/indexing, pooling and unfold/fold requirements with Coeus before extending the device seam. Require the provider design review, then test native vendor implementations against one value contract. Verify the Core crate identity across WGPU, CUDA, Metal and ROCm before marking Coeus qualified.
-- [ ] [major] Close compute-contract and backend-parity milestones. Attach CUDA, ROCm, Metal and WGPU results where required, including the disposition of unavailable hardware and the fresh downstream build.
-- [ ] [patch] **0.32.1.** Replay one sparse operation on Metal with CPU reference values and an invalid shape. [Source and baseline](gap_audit.md#incremental-release-baseline).
-- [ ] [minor] **0.33.0 proposed for reviewed backend additions.** Select the required Coeus or Athena operation after provider review. Run the same shape, expected values and rejection case on each claimed vendor backend, recording actual adapter and execution.
-- [ ] [major] Block 1.0 until every critical feature is fully implemented through the supported product path. Map each critical requirement, including buffer, dispatch and numerical contracts on each supported backend, to implementation and passing acceptance evidence on the release candidate. Any missing implementation or required result keeps this item open.
-- [ ] [major] **1.0.0-beta.1 → 1.0.0-rc.1 → 1.0.0.** Freeze the supported surface at beta. An independent downstream solver executes a real kernel from the candidate package and reproduces the host result within the operation’s bound. Repeat the applicable exits on the exact RC before stable promotion. Attach exact-revision evidence for the local exits and this member’s [Atlas qualification criteria](https://github.com/ryancinsight/atlas/blob/17b0124a7548ad81e817284afc5cb115c1d1bc78/docs/parity/repositories.json).
+- priority: verification; milestone: M-backend-parity; basis: `92cc0ad2b62d`.
+- Outcome: deliver the device contracts that Atlas consumers exercise and qualify each advertised backend, release artifact, and downstream integration through 1.0.0. Follow the [release scope](docs/adr/0088-release-scope-1-0.md), [milestone exits](backlog/milestones.md), and [release checklist](docs/release/checklist.md).
+- [x] Verify the published Core, WGPU, CUDA, Metal, and ROCm 0.32.0 archives and record the shared Core identity in external consumers. [Publication and integration evidence](gap_audit.md#incremental-release-baseline).
+- [ ] Begin with the v0.32.1 Metal sparse acceptance case and the fresh Host/provider graph.
+- [ ] Qualify and freeze the critical surface and hardware claims before beta. Attach exact-source release evidence in the checklist.
 
-- [x] [major] Verify the [Metal and ROCm 0.32.0 archives](gap_audit.md#metal-and-rocm-0320-publication), then rebuild Coeus on one published Core identity. Retain actual AMD device execution as an open V1 backend-parity exit.
-- [x] [patch] Verify the published hephaestus-core, hephaestus-wgpu, hephaestus-cuda 0.32.0 source and run a downstream value test. [Archive and consumer evidence](gap_audit.md#incremental-release-baseline).
+- Sprint plan: [versioned sprints](docs/release/sprints.md) for every Rust and Python package line through 1.0.0.
 
 <a id="heph-eunomia-010-cohort"></a>
 ## HEPH-EUNOMIA-010-COHORT — restore provider compatibility [minor] — blocked
@@ -96,6 +90,7 @@
 <a id="heph-shape-ops-provider-1"></a>
 
 ## HEPH-SHAPE-OPS-PROVIDER-1 — Device-neutral shape/indexing seam [minor] [arch] — todo
+- Current review: Reinventory the operations at `92cc0ad2b62d` before adding a seam. The v0.33 sprint rows cover the current implementations and the Coeus acceptance needed for each family.
 - Priority: feature.
 - milestone: M-backend-parity. Exit check: its host and WGPU legs run in the M-compute-contracts host
   and WGPU exits, its Metal leg in `HEPH-MACOS-METAL-CONFORMANCE-1`; none exercises CUDA/ROCm (next ladder revision).
@@ -146,6 +141,7 @@
 <a id="heph-embedding-gather-provider-1"></a>
 
 ## HEPH-EMBEDDING-GATHER-PROVIDER-1 — Embedding-gather gradient (scatter-add) [minor] — todo
+- Current review: CUDA and ROCm have gather/scatter-add conformance entry points. v0.33.4 owns exact-source native and Coeus results. The aggregate coverage work runs in v0.35.7.
 - Priority: feature.
 - milestone: M-backend-parity. Exit check: its Metal leg is `HEPH-MACOS-METAL-CONFORMANCE-1`; none
   exercises its CUDA/ROCm outcome, which the next ladder revision decides.
@@ -243,6 +239,7 @@
 <a id="heph-fused-expr-rocm-metal-1"></a>
 
 ## HEPH-FUSED-EXPR-ROCM-METAL-1 — Fused-expression dispatch on ROCm [minor] [arch] — todo
+- Current review: ROCm already instantiates f32 and f64 fusion contracts. Verify the claimed widths on native AMD and qualify the Coeus path in v0.35.2.
 - Priority: feature.
 - milestone: M-backend-parity. Exit check: `HEPH-MACOS-METAL-CONFORMANCE-1` (Metal fusion contracts run in that lane).
 - Status: `RocmFusionOps` landed; the C-dialect generator, scalar
@@ -297,7 +294,7 @@
 - Outcome: the lockfile guard receives a hosted runner within its five-minute runtime target.
 - Scope: shared guard scheduling and duplicate trigger load; preserve the guard and current required verification.
 - Acceptance: record runner-assignment delay below five minutes on the next comparable PR/default-branch deliveries; exact locked guard still passes.
-- Dependency: Atlas shared `.github/workflows/lockfile-guard.yml`, pinned here at `886d85b0`; diagnose account hosted capacity before changing routing.
+- Dependency: Atlas shared `.github/workflows/lockfile-guard.yml`, pinned in this repo's caller workflow; diagnose account hosted capacity before changing routing.
 - Evidence: PR #285 job `101619278287` queues 24m09s, then passes in 19s; earlier identical jobs queue 9m30s and 23m51s, then pass in 18s and 15s.
 - Limits: `ubuntu-latest` works for other jobs; no configuration fault, billing failure, or platform-wide outage is established.
 - Verification: `python scripts/lockfile.py --check` passes at `7a3a9ec` with 49 first-party Git sources; local execution preserves the guard while hosted delivery is delayed.
@@ -305,6 +302,7 @@
 
 ## HEPH-STAGGERED-3D-ROCM — ROCm kernels for the staggered pair [minor] — todo <a id="heph-staggered-3d-rocm"></a>
 
+- Current review: `RocmStaggered3DOps` is exercised by the ROCm contract source. v0.34.6 owns required-device evidence and checks CUDA/HIP source ownership.
 - milestone: M-backend-parity. No exit check fails without this item (the ladder has no ROCm exit); the next ladder revision decides.
 - **Outcome:** `RocmStaggered3DOps` implementing `Staggered3DOps<RocmDevice>`,
   judged by the same conformance clauses the WGPU and CUDA backends pass.
@@ -561,7 +559,7 @@
   passed: the included HostDevice and capabilities examples lacked explicit
   extern crate declarations for their staged provider crates.
 - The bounded fix adds the declarations to both included examples and repins
-  the shared Atlas workflow to hash-preserving staging revision 20c9398.
+  the shared Atlas workflow to a hash-preserving staging revision.
 - Local formatting, mdBook build, strict links, and diff checks pass. Hosted
   exact-head rerun remains required; local locked Cargo verification remains
   subject to the shared Atlas overlay lock-form mismatch.
@@ -602,6 +600,7 @@
 
 ## HEPH-STATEFUL-ZERO-LR-1 [patch] — in-progress
 
+- Current review: Core constructor tests cover zero learning rate for the five rules at f32 and f64. Verify the relevant runtime consequences at v0.32.4.
 - milestone: M-compute-contracts.
 - Owner: Codex on `codex/hephaestus-zero-learning-rate`; scope: stateful-update
   parameter validation, focused contracts, and release records.
@@ -712,6 +711,7 @@ Source decision: [Atlas ADR 0001](../../docs/adr/0001-gpu-accelerator-substrate.
 
 ## HEPH-PYTHON-RELEASE-1 [patch] — blocked
 
+- Current review: PyPI carries v0.20.1. The v0.28–v0.29 wheel sprints own qualification and publication of later candidates. Recheck current publisher configuration in v0.28.0.
 - milestone: M-compute-contracts.
 - Owner: Codex `/root`; scope: the `hephaestus-python` release workflow,
   protected GitHub environment, distribution documentation, and PyPI trusted
@@ -732,21 +732,6 @@ Source decision: [Atlas ADR 0001](../../docs/adr/0001-gpu-accelerator-substrate.
   pending-publisher registration remain open. Re-open trigger: explicit release
   authority plus PyPI trusted-publisher registration; neither is implied by the
   active provider-development scope.
-
-## [HEPH-SCAN-LIMIT-AUDIT] [patch] — done
-
-- Owner: Codex; scope: scan theorem/ADR and synchronized provider PM records.
-- Acceptance: determine whether the current one-workgroup tiled scan actually
-  hits a line-length workgroup/shared-memory limit before adding a multi-pass
-  kernel; record the algebraic bound and a concrete re-open trigger.
-- Evidence: both WGPU and CUDA contracts already exercise `L = 513` with
-  `BlockWidth::DEFAULT` (`W = 256`), so `L > W` is covered. Each lane loops
-  over `ceil(L/W)` values while shared storage remains exactly `W` partials;
-  shared-memory use is therefore `O(W)`, independent of `L`. No correctness
-  gap justifies a multi-pass implementation in this increment.
-- Closure: KS-5b remains a performance follow-up only; reopen when a measured
-  device-specific line-length or latency budget is exceeded, with a derived
-  floating-point bound for any reordered multi-pass path.
 
 ## Open
 
@@ -932,6 +917,7 @@ status ledger that stood here is program history; recover any entry with
 <a id="heph-fft-plan-requirements"></a>
 
 ## HEPH-FFT-PLAN-REQUIREMENTS — Report what an FFT plan needs before anything is allocated [major] — todo
+- Current review: The WGPU/Core sizing query is in the 0.32.0 package history. v0.34.1 and v0.34.4 own current equivalence and consumer evidence.
 - Priority: feature.
 - milestone: M-compute-contracts. No exit check of the ladder fails without this item; whether it joins the ladder is for the next ladder revision.
 - basis: 0a4e22f133e2c392554d640fb2a5606f052388fc.
@@ -952,25 +938,6 @@ status ledger that stood here is program history; recover any entry with
 - Acceptance: exact-head SemVer and backend checks, six normalized packages, then a fresh registry consumer exercising the Host stencil through Leto Ops.
 - Next step: compare the candidate with published 0.28.0 and verify the ordered releases.
 
-<a id="heph-semver-pr-pin"></a>
-## HEPH-SEMVER-PR-PIN — Pull-request SemVer job misreports a resolution failure [verification] — todo
-- basis: 53ffe514f3ab68afec037195ca2ac625f88cdc11; priority: verification; milestone: M-compute-contracts; needs: none; scope: `.github/workflows/ci.yml`.
-- Outcome: the SemVer job on a pull request reports a class or a per-crate tool failure for every package, never a green job without analysis and never a version-bump verdict for a resolution failure. Evidence: `ci.yml:51` and `:56` pin atlas `semver-gate.yml@6808fcd7390ffecea09a50d5e295a2730a9c3c4a` (2026-11-10), which does not contain atlas d8dad1bb1 (Run the locked comparison on PRs, 2026-11-14). Run 43772097507, job 132990050073 (PR #545): cargo-semver-checks stops with `failed to select a version for the requirement leto = ">=0.46.1, <0.49.0"` (log lines 413 and 707, exit code 101) while the job concludes success through the step-level continue-on-error. The Report step (`semver-gate.yml:235-253` at that pin) takes its else branch for any outcome but success and writes `### SemVer: a version bump is required`, a wrong verdict for what was a resolution failure; the message of atlas d8dad1bb1 names this misreport. [ATLAS-PUB-013](../../backlog.md#atlas-pub-013) owns advancing member pins, but its clause (1) names the guard commit 0ca2bb0d3, an ancestor of the `ci.yml` pin, so that item can close with this job unfixed. Acceptance: both pins name atlas d8dad1bb1 or a descendant, and a pull-request run's SemVer summary lists a class or a recorded tool failure for each of the five `ci.yml` packages, and no summary states a version bump for a run whose tool failed. Links: [ATLAS-PUB-013](../../backlog.md#atlas-pub-013), [HEPH-SEMVER-BASELINE-028](#heph-semver-baseline-028). Next step: advance both pins in the pull request that applies ATLAS-PUB-013 here.
-
-<a id="heph-leto-floor"></a>
-## HEPH-LETO-FLOOR — Verify or raise the leto 0.46.1 requirement floor [verification] — todo
-- basis: 53ffe514f3ab68afec037195ca2ac625f88cdc11; priority: verification; milestone: M-compute-contracts; needs: none; scope: `Cargo.toml`.
-- Outcome: the lower bound of the `leto` and `leto-ops` requirements names the oldest leto the workspace builds against, and the manifest comment matches the dependency set. Evidence: `Cargo.toml:72` and `:79` admit `>=0.46.1`; `Cargo.lock` resolves both at 0.50.0 (leto 527b37ba) and no job in `.github` or `scripts` (searched for minimal-versions) builds another leto, so 0.46.1 and 0.47.0 are unbuilt. The comment at `:71` says leto-ops is not pulled while `:79` declares it and seven member crates depend on it: conformance, cuda, host, metal (`Cargo.toml:27`, dev `:32`), python, rocm (`:25`) and wgpu (optional `:31` behind `decomposition` and `sparse`, dev `:47`). `:72` and `:79` read `>=0.46.1, <0.51.0`; the advance to 0.50.0 left the floor. Acceptance: `cargo check --workspace --all-targets` passes with leto and leto-ops taken from the leto revisions tagged `crate-leto-v0.46.1` and `crate-leto-v0.47.0` (a git dependency has one version per source, so `-Zdirect-minimal-versions` cannot select them; patch the source with `--config`), or the floor rises to the lowest release that passes; the `:71` comment names leto-ops. Next step: run the two builds in a scratch export and record each result. Links: [HEPH-SEMVER-PR-PIN](#heph-semver-pr-pin).
-
-<a id="heph-rocm-api-compare-pin"></a>
-## HEPH-ROCM-API-COMPARE-PIN — ROCm API comparison reads the baseline core [verification] — todo
-- basis: c18d8e936be6; priority: verification; milestone: M-compute-contracts; needs: none; scope: `.github/workflows/rocm.yml`.
-- Outcome: the ROCm pull-request API comparison documents each side's `hephaestus-rocm` against that side's own `hephaestus-core`, so a pull request that adds a core item the rocm crate imports passes the step.
-- Evidence: PR #546 added `ceiling_quotient_source` to core and imports it in rocm `linalg/matmul.rs:7` and `linalg/batched_matmul.rs:7`. ROCm Backend runs 43780475105 (head 7afc35ad), 43788271913 (8e6e5da2) and 43791698981 (d036f824) fail the step with E0432 `unresolved import hephaestus_core::ceiling_quotient_source`; the script runs under `set -e`, so the run's rocm check, clippy, nextest, doctest and doc commands passed before it. Log of 43791698981, read: `Checking hephaestus-core` names `.../baseline`, `Documenting hephaestus-rocm` names `.../baseline` and then `.../current`, and no `Checking hephaestus-core` line names `current` before the E0432. The judge verdict records that the check is not a required context.
-- Cause (hypothesis from that log and the message of atlas `7b4c8123d`; not rerun): `rocm.yml:51` pins atlas `7a5a1036973b81dee0e20321942ce0c7e2bf9f9b`, whose `scripts/atlas_semver_locked.py` exports both sides, then builds both into one `CARGO_TARGET_DIR` (line 145 at the pin). `7b4c8123d` records that a same-named path package then shares a unit across the sides and restamps each side before its build; `git merge-base --is-ancestor 7b4c8123d 7a5a1036973b81dee0e20321942ce0c7e2bf9f9b` fails. Atlas main's script has no `cargo rustdoc` call and requires `--change-class`, `--feature-policy` and `--target`, which `rocm.yml:113-116` does not pass, so whether main's comparison avoids the shared unit is not established.
-- Acceptance: the ROCm Backend run of a pull request that adds a core item the rocm crate imports passes the API comparison step, and its log shows the current side's core compiled from the `current` export. At the basis runs 43788271913 and 43791698981 fail it.
-- Next step: try first advancing the atlas ref at `rocm.yml:51` with the `ci.yml` pins of [HEPH-SEMVER-PR-PIN](#heph-semver-pr-pin) and passing the arguments its CLI requires; exercise it on a pull request that adds a core item used by rocm; if the current side still reuses the baseline core, fix the comparison in atlas so each side builds into its own target. Links: [ATLAS-PUB-013](../../backlog.md#atlas-pub-013). Source: round-3 judge verdict on PR #546, finding F2.
-
 <a id="heph-adaptive-pool-window-wrap"></a>
 
 ## HEPH-ADAPTIVE-POOL-WINDOW-WRAP — Exact adaptive-pooling windows past 2^32 [patch] — todo
@@ -982,3 +949,18 @@ status ledger that stood here is program history; recover any entry with
 - Outcome: windows equal `adaptive_window` for every u32 `in_len`, `out_len`, by an exact multiply-divide in the kernel or a typed refusal of `in_len * out_len + out_len - 1 > u32::MAX` at dispatch validation (a bound of `in_len * out_len` alone admits the 65535 x 65537 case).
 - Acceptance: a test that fails at the basis evaluates both bounds at `in_len = out_len = 65536`, at `in_len = 65535`, `out_len = 65537`, `out_idx = 65536`, and at the u32 edges against `adaptive_window`; device tests on the 65536 case where an adapter exists.
 - Needs: none. Next step: choose exact arithmetic or refusal against the seam contract, then pin the window expressions as the tile counts are pinned in `index_arithmetic.rs`.
+
+<a id="heph-wgpu-test-abort-1"></a>
+## HEPH-WGPU-TEST-ABORT-1 — WGPU test process aborts with 0xc0000005 under load [patch] — todo
+- priority: correctness
+- milestone: M-compute-contracts
+- needs: none
+- basis: 18476c90391897813c8d42b454067a34ed8aa08a
+- Scope: `crates/hephaestus-wgpu/src/test_support.rs`; the `module_cases_share_process_state` tests in 14 files under `crates/hephaestus-wgpu/src/`; `crates/hephaestus-wgpu/src/infrastructure/device/acquisition.rs`. `.config/nextest.toml` is read, not changed.
+- Observed: in a pre-push tests stage log, `hephaestus-wgpu application::convolution::tests::module_cases_share_process_state` ended `ABORT` after 5.516 s with `code 0xc0000005: Invalid access to memory location. (os error 998)`; 882 of 883 started tests passed and 110 of 993 never ran after nextest cancelled. The log names no adapter, backend or case. In source at the basis: `.config/nextest.toml` already places `hephaestus-wgpu` in test-group `gpu-serial` (max-threads 1), citing this exit code, so one invocation never overlaps GPU tests; a second process on the adapter is outside the group. `run_cases` runs the cases of a test under `catch_unwind` in one process (an access violation is not a panic: the process ends and no case is named), and every device acquisition these tests make builds a new `wgpu::Instance` in `try_default_with_adapter_config` (`acquisition.rs` line 16), reached from `WgpuDevice::try_default`, `try_with_power_preference_and_adapter_config` and `try_with_device_preference_and_required_device_features`. The convolution cases (`convolution/tests.rs` lines 18 to 27), the loss cases (`loss/tests.rs` lines 250 to 258), 15 of the 16 stream cases (`stream/tests/fixtures.rs` lines 85 to 92) and 7 of the 18 `infrastructure/device/tests.rs` cases (two in that file, five in `readback_tests.rs`) each acquire a new device. The FFT cases reuse one device per helper per process from a `static OnceLock` (`fft/tests_seam.rs` lines 15 to 30; `fft/tests_scalar.rs` lines 25 to 66, also used by `fft/scalar_tests/roundtrip.rs`), the one extra acquisition being `tests_seam.rs` line 429. The cases of the other 7 files acquire no device. ADR 0072 (lines 11 to 12) records an f64 `pow` dispatch access violation on an NVIDIA RTX 5080 Vulkan adapter; inference, not observed: that cause differs, since `convolution/tests.rs` contains no f64 text.
+- Reported, unverified: the aborting test passes alone in 3 of 3 runs; a full `-p hephaestus-wgpu` run aborted `stream_setup::module_cases_share_process_state`; a full run on unmodified origin/master aborted two tests (`loss`, `stream`) once, then passed 133 of 133.
+- Prior reports (PR text, not re-run): PR #546 records a 0xc0000005 abort of `stream_setup::module_cases_share_process_state`, its cause not established, and a second full run passing; a comment on PR #548 cites that same abort ("a stream test") and records that it did not recur in its run R4; PR #44 records a CUDA `concurrent_device_acquisition_is_safe` abort with the same code. No board or gap_audit entry for any of them exists at the basis.
+- Hypothesis (unverified): a driver or wgpu fault in repeated per-case Instance and device creation and teardown, made likely by GPU contention from other host processes (builds, peer test runs). The evidence does not exclude a defect in the code under test.
+- Outcome: full `-p hephaestus-wgpu` runs complete without a process abort under host load; the faulting shared state is identified and fixed where it is touched, never by retry, extra serialization, a raised timeout or a smaller workload.
+- Acceptance: at the basis, one stated reproduction (the full `cargo nextest run -p hephaestus-wgpu` invocation, a stated concurrent load, the profile and configuration) aborts with 0xc0000005 in k >= 1 of R runs. With p_L the one-sided 95 percent Clopper-Pearson lower bound on the abort rate (k = 1: p_L = 1 - 0.95^(1/R); R = 3 gives p_L = 0.0170), N = ceil(ln 0.05 / ln(1 - p_L)) >= 1 (176 for k = 1, R = 3). At the fix, N consecutive runs of that same invocation under that same load, profile, test groups, timeouts, retries (0) and test list show zero aborts, and a named regression test that exercises the identified shared state fails at the basis and passes at the fix. The fix adds no retry, extra serialization, harness restructuring that only lowers the rate, raised timeout or smaller workload. A cause outside this repository closes only with the reproduction filed upstream and the mitigation owned by its own item.
+- Next step: reproduce with no profile or retry change: loop `cargo nextest run -p hephaestus-wgpu -E 'test(module_cases_share_process_state)' --no-capture` alone, then beside a second concurrent invocation on the same adapter plus a CPU-saturating build, recording each exit code; measure k and R with the full `cargo nextest run -p hephaestus-wgpu` under that same load, the reproduction used for both p_L and N; have `run_cases` emit each case name through tracing before it runs so the aborting case is named, and record whether aborts fall on the fresh-device cases (convolution, loss, stream) or the cached-device FFT cases, a control for the per-case Instance hypothesis; read the Windows Application Error event (faulting module and offset) or take a minidump; record the adapter and backend; classify the shared state touched.

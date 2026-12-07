@@ -131,7 +131,7 @@ fn compile_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-    if let Some(error) = futures::executor::block_on(error_scope.pop()) {
+    if let Some(error) = moirai_executor::block_on(error_scope.pop()) {
         return Err(HephaestusError::DispatchFailed {
             message: format!("{label} compilation failed: {error}"),
         });

@@ -299,8 +299,8 @@ where
     ops.roll_into::<2>(
         device,
         hephaestus_core::StridedView::new(&input, &layout),
-        &[1],
-        &[1],
+        &[isize::MAX, isize::MIN, 2],
+        &[1, 1, 1],
         hephaestus_core::StridedView::new(&output, &layout),
     )
     .expect("strided roll dispatch");

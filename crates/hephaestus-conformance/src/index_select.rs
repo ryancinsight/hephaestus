@@ -13,6 +13,119 @@
 use hephaestus_core::{ComputeDevice, HephaestusError, IndexSelectOps};
 use leto::Layout;
 
+/// Compare index-select and gather on signed-stride views and exact u32
+/// indices. Also check that validation leaves aliased or short outputs alone.
+///
+/// # Panics
+///
+/// Panics if either operation differs from the coordinate oracle or returns
+/// the wrong error class for an invalid call.
+pub fn assert_indexed_copy_contract<D, G, I>(device: &D, gather: &G, select: &I)
+where
+    D: ComputeDevice,
+    G: hephaestus_core::GatherOps<D, u32>,
+    I: IndexSelectOps<D, u32>,
+{
+    use hephaestus_core::StridedView;
+
+    const SENTINEL: u32 = u32::MAX;
+    const EXACT_VALUE: u32 = 16_777_217;
+    let input_layout = Layout::try_new([3, 2], [4, -1], 2).expect("reversed input layout");
+    let select_layout = Layout::try_new([4], [-2], 7).expect("reversed index layout");
+    let gather_layout = Layout::try_new([4, 2], [-2, 0], 7).expect("broadcast index layout");
+    let output_layout = Layout::try_new([4, 2], [5, 2], 1).expect("padded output layout");
+    let input = device
+        .upload(&[0, 12, EXACT_VALUE, 0, 0, 22, 21, 0, 0, 32, 31])
+        .expect("input upload");
+    let index_values = [SENTINEL, 1, SENTINEL, 2, SENTINEL, 0, SENTINEL, 2];
+    let indices = device.upload(&index_values).expect("index upload");
+    let result = device.upload(&[SENTINEL; 20]).expect("output upload");
+    let short = device.upload(&[SENTINEL; 18]).expect("short upload");
+    let mut alias_values = [SENTINEL; 20];
+    alias_values[..index_values.len()].copy_from_slice(&index_values);
+    let aliased = device.upload(&alias_values).expect("aliased upload");
+    let mut bad_values = index_values;
+    bad_values[1] = SENTINEL;
+    let bad = device.upload(&bad_values).expect("invalid index upload");
+    let mut expected = [SENTINEL; 20];
+    for (row, values) in [[31, 32], [EXACT_VALUE, 12], [31, 32], [21, 22]]
+        .into_iter()
+        .enumerate()
+    {
+        for (column, value) in values.into_iter().enumerate() {
+            expected[output_layout
+                .offset_of([row, column])
+                .expect("padded offset")] = value;
+        }
+    }
+
+    let source = StridedView::new(&input, &input_layout);
+    for use_select in [false, true] {
+        let dispatch = |index, output| {
+            let output = StridedView::new(output, &output_layout);
+            if use_select {
+                select.index_select_into(
+                    device,
+                    source,
+                    0,
+                    StridedView::new(index, &select_layout),
+                    output,
+                )
+            } else {
+                gather.gather_into(
+                    device,
+                    source,
+                    0,
+                    StridedView::new(index, &gather_layout),
+                    output,
+                )
+            }
+        };
+        device
+            .write_buffer(&result, &[SENTINEL; 20])
+            .expect("reset output");
+        dispatch(&indices, &result).expect("strided indexed copy");
+        assert_eq!(device.download_owned(&result).expect("download"), expected);
+        let error = dispatch(&indices, &short).expect_err("short output must be rejected");
+        assert!(matches!(error, HephaestusError::DispatchFailed { .. }));
+        assert_eq!(
+            device.download_owned(&short).expect("short download"),
+            [SENTINEL; 18]
+        );
+        let error = dispatch(&aliased, &aliased).expect_err("index alias must be rejected");
+        assert!(matches!(error, HephaestusError::DispatchFailed { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("must not alias the index buffer")
+        );
+        assert_eq!(
+            device.download_owned(&aliased).expect("aliased download"),
+            alias_values
+        );
+        let error = dispatch(&bad, &result).expect_err("u32::MAX is out of range");
+        assert!(matches!(
+            error,
+            HephaestusError::InvalidConfiguration { .. }
+        ));
+    }
+
+    let layout = Layout::c_contiguous([3]).expect("shared read layout");
+    let shared = device.upload(&[2_u32, 0, 1]).expect("shared read upload");
+    let output = device.alloc_zeroed::<u32>(3).expect("shared read output");
+    let read = StridedView::new(&shared, &layout);
+    let write = StridedView::new(&output, &layout);
+    gather
+        .gather_into(device, read, 0, read, write)
+        .expect("gather shares read storage");
+    assert_eq!(device.download_owned(&output).expect("download"), [1, 2, 0]);
+    device.write_buffer(&output, &[0; 3]).expect("reset output");
+    select
+        .index_select_into(device, read, 0, read, write)
+        .expect("index-select shares read storage");
+    assert_eq!(device.download_owned(&output).expect("download"), [1, 2, 0]);
+}
+
 /// Select along both a middle and a leading dimension against
 /// hand-computed fixtures: a 2x4 input with a length-3 index along dim 1,
 /// and a 4x2 input with a length-2 index along dim 0.

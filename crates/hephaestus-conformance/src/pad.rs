@@ -22,16 +22,16 @@ where
     T: leto_ops::Scalar + From<i8> + eunomia::Pod,
 {
     let name = device.backend_name();
-    let host: Vec<T> = (0..12i8).map(T::from).collect();
-    let in_layout = Layout::c_contiguous([3, 4]).expect("input layout");
+    let host: Vec<T> = (0..28i8).map(T::from).collect();
+    let in_layout = Layout::try_new([3, 4], [9, -2], 7).expect("reversed input layout");
     let width = [(1usize, 2usize), (0usize, 1usize)];
     let fill = T::from(-1i8);
 
     let input = device.upload(&host).expect("input upload");
-    let out_shape = [3 + 1 + 2, 4 + 1];
-    let out_layout = Layout::c_contiguous(out_shape).expect("output layout");
-    let out_len = out_shape[0] * out_shape[1];
-    let output = device.alloc_zeroed::<T>(out_len).expect("output alloc");
+    let out_layout = Layout::try_new([6, 5], [11, 2], 1).expect("strided output layout");
+    let sentinel = T::from(-9i8);
+    let mut expected = [sentinel; 70];
+    let output = device.upload(&expected).expect("prefilled output");
 
     ops.pad_into::<2>(
         device,
@@ -42,17 +42,39 @@ where
     )
     .expect("pad dispatch");
 
-    let leto_input = leto::Array::from_shape_vec([3, 4], host).expect("leto input");
-    let expected = leto::pad(&leto_input.view(), width, fill)
-        .expect("leto pad")
-        .into_vec();
+    let leto_input = leto::ArrayView::try_new(in_layout, &host).expect("leto input");
+    let padded = leto::pad(&leto_input, width, fill).expect("leto pad");
+    for (index, value) in padded.indexed_iter() {
+        expected[out_layout.offset_of(index).expect("padded offset")] = *value;
+    }
 
-    let mut got = vec![T::from(0i8); out_len];
+    let mut got = [sentinel; 70];
     device.download(&output, &mut got).expect("download");
     assert_eq!(
         got, expected,
         "{name}: padded output must match Leto's reference exactly"
     );
+
+    let short_output = device.upload(&[sentinel; 64]).expect("short output");
+    let error = ops
+        .pad_into(
+            device,
+            hephaestus_core::StridedView::new(&input, &in_layout),
+            width,
+            fill,
+            hephaestus_core::StridedView::new(&short_output, &out_layout),
+        )
+        .expect_err("short output must be rejected");
+    assert!(
+        matches!(
+            error,
+            hephaestus_core::HephaestusError::DispatchFailed { .. }
+        ),
+        "{name}: unexpected short-output error: {error}"
+    );
+    let mut got = [T::from(0i8); 64];
+    device.download(&short_output, &mut got).expect("download");
+    assert_eq!(got, [sentinel; 64], "{name}: rejection changed output");
 }
 
 /// Zero padding on every axis must be an exact copy.

@@ -1,8 +1,8 @@
 //! CUDA instantiation of the shared splitting conformance clauses.
 
 #![cfg(feature = "cuda")]
-use hephaestus_conformance::assert_split_contract;
-use hephaestus_cuda::{CudaDevice, CudaSplitOps};
+use hephaestus_conformance::{assert_split_cat_round_trip, assert_split_contract};
+use hephaestus_cuda::{CudaCatOps, CudaDevice, CudaSplitOps};
 
 #[test]
 fn cuda_satisfies_the_split_contract() {
@@ -16,4 +16,5 @@ fn cuda_satisfies_the_split_contract() {
     };
     assert_split_contract::<_, _, i32>(&device, &CudaSplitOps);
     assert_split_contract::<_, _, f32>(&device, &CudaSplitOps);
+    assert_split_cat_round_trip(&device, &CudaSplitOps, &CudaCatOps);
 }

@@ -10,8 +10,7 @@ pub mod attention;
 pub mod axis_reduction_seam;
 /// Device-neutral n-D concatenation seam implementation.
 pub mod cat_seam;
-/// Native HIP regular and transposed convolution.
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+/// Generic regular and transposed convolution.
 pub mod convolution;
 /// Device-neutral batched cross-product seam implementation.
 pub mod cross_product_seam;

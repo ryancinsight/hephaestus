@@ -9,8 +9,9 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use eunomia::Pod;
-use hephaestus_core::domain::accelerator::roll::RollKey;
-use hephaestus_core::{AxisScanKey, DeviceApi, HipC, LaunchGeometry, Result, WindowKey};
+use hephaestus_core::{
+    AxisScanKey, ConvolutionKey, DeviceApi, HipC, LaunchGeometry, Result, WindowKey,
+};
 use smallvec::SmallVec;
 
 use crate::RocmDevice;
@@ -47,6 +48,21 @@ impl From<AxisScanKey> for RocmKernelCacheKey {
     }
 }
 
+/// Convolution kernels are identified by entry, host scalar, spatial rank
+/// and bias presence; the generic convolution family is bounded on
+/// `D::CacheKey: From<ConvolutionKey>`.
+impl From<ConvolutionKey> for RocmKernelCacheKey {
+    #[inline]
+    fn from(key: ConvolutionKey) -> Self {
+        Self(PipelineKey::Convolution {
+            entry: key.entry,
+            scalar: key.scalar,
+            spatial_rank: key.spatial_rank,
+            bias: key.bias,
+        })
+    }
+}
+
 /// The accelerator layer's spatial-window families — pooling forward and
 /// backward, unfold and fold — identify a kernel by operation, host scalar
 /// and spatial rank. Without this conversion those families are
@@ -59,15 +75,6 @@ impl From<WindowKey> for RocmKernelCacheKey {
             operation: key.operation,
             scalar: key.scalar,
             spatial_rank: key.spatial_rank,
-        })
-    }
-}
-
-impl From<RollKey> for RocmKernelCacheKey {
-    fn from(key: RollKey) -> Self {
-        Self(PipelineKey::Roll {
-            scalar: key.scalar,
-            rank: key.rank,
         })
     }
 }
@@ -96,6 +103,24 @@ impl DeviceApi for RocmDevice {
     #[inline]
     fn buffers_alias<T: Pod>(lhs: &RocmBuffer<T>, rhs: &RocmBuffer<T>) -> bool {
         lhs.aliases(rhs)
+    }
+
+    #[inline]
+    fn same_device(&self, other: &Self) -> bool {
+        self.same_context(other)
+    }
+
+    #[cfg(all(feature = "rocm", target_os = "linux"))]
+    #[inline]
+    fn owns_buffer<T: Pod>(&self, buffer: &RocmBuffer<T>) -> bool {
+        Arc::ptr_eq(&buffer.context, &self.context)
+    }
+
+    /// Without the device feature no buffer can exist, so ownership is vacuous.
+    #[cfg(not(all(feature = "rocm", target_os = "linux")))]
+    #[inline]
+    fn owns_buffer<T: Pod>(&self, _buffer: &RocmBuffer<T>) -> bool {
+        true
     }
 
     fn launch<P: Pod>(

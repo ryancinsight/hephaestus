@@ -1,5 +1,5 @@
+use super::super::routing::{BiasMode, ConvolutionDirection};
 use super::prelude::prelude;
-use crate::application::convolution::routing::{BiasMode, ConvolutionDirection};
 
 pub(in super::super) fn forward_source(
     scalar: &str,
@@ -34,10 +34,10 @@ pub(in super::super) fn forward_source(
     format!(
         r#"{prelude}
 extern "C" __global__ void {entry}(
+    const ConvolutionMeta parameters,
     const {scalar}* input,
     const {scalar}* weight,
-    {bias_parameter}{scalar}* output,
-    ConvolutionMeta parameters
+    {bias_parameter}{scalar}* output
 ) {{
     const int linear = (int)(blockIdx.x * blockDim.x + threadIdx.x);
     const int output_elements =

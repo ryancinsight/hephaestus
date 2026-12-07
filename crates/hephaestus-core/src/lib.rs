@@ -24,6 +24,9 @@ pub mod domain;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 
+pub use domain::accelerator::convolution::{
+    CFamilyConvolutionOps, ConvolutionDialect, ConvolutionKey,
+};
 pub use domain::accelerator::device_api::{DeviceApi, LaunchGeometry};
 pub use domain::accelerator::scan::{
     AXIS_SCAN_ENTRY, AxisScanDialect, AxisScanKey, AxisScanLaunch, AxisScanOps, PreparedAxisScan,
@@ -92,7 +95,7 @@ pub use domain::fusion::{
 };
 pub use domain::gather::{GatherOps, validate_gather_shape};
 pub use domain::index_put::{IndexPutOps, validate_index_put_shape};
-pub use domain::index_select::{IndexSelectOps, validate_index_select_shape};
+pub use domain::index_select::{IndexSelectOps, plan_index_select, validate_index_select_shape};
 pub use domain::interface::{
     Access, BindingDecl, GroupedBindingDecl, GroupedKernelInterface, GroupedKernelSource,
     KernelInterface, KernelSource,
@@ -141,7 +144,7 @@ pub use domain::reduction::{
     StridedComputeBackend, checked_shared_bytes, plan_axis_reduction, reduction_pass_count,
     validate_reduction_width,
 };
-pub use domain::roll::{RollOps, validate_roll_shape};
+pub use domain::roll::{RollOps, plan_roll_shifts, validate_roll_shape};
 pub use domain::scan::{AxisScanDispatch, AxisScanMeta, ScanDirection, ScanOps, plan_axis_scan};
 pub use domain::scatter::{ScatterOps, validate_scatter_shape};
 pub use domain::sliding_window::{

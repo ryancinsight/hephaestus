@@ -17,11 +17,10 @@
 //! performed for blocked LU, generalized to the launch layer and — unlike
 //! that trait — parameterized over the scalar rather than fixed to `f32`.
 
+/// Generic regular and transposed convolution over the device-API seam.
+pub mod convolution;
 /// The device-API seam: compiled kernels, device pointers, and launches.
 pub mod device_api;
-/// Generic circular shifts over C-family devices.
-#[doc(hidden)]
-pub mod roll;
 /// Generic rank-2 axis prefix/suffix scan over the device-API seam.
 pub mod scan;
 /// Generic pooling and sliding-window operations over C-family devices.

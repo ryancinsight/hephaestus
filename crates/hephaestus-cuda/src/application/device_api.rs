@@ -9,8 +9,9 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use eunomia::Pod;
-use hephaestus_core::domain::accelerator::roll::RollKey;
-use hephaestus_core::{AxisScanKey, CudaC, DeviceApi, LaunchGeometry, Result, WindowKey};
+use hephaestus_core::{
+    AxisScanKey, ConvolutionKey, CudaC, DeviceApi, LaunchGeometry, Result, WindowKey,
+};
 use smallvec::SmallVec;
 
 use crate::CudaDevice;
@@ -47,6 +48,21 @@ impl From<AxisScanKey> for CudaKernelCacheKey {
     }
 }
 
+/// Convolution kernels are identified by entry, host scalar, spatial rank
+/// and bias presence; the generic convolution family is bounded on
+/// `D::CacheKey: From<ConvolutionKey>`.
+impl From<ConvolutionKey> for CudaKernelCacheKey {
+    #[inline]
+    fn from(key: ConvolutionKey) -> Self {
+        Self(PipelineKey::Convolution {
+            entry: key.entry,
+            scalar: key.scalar,
+            spatial_rank: key.spatial_rank,
+            bias: key.bias,
+        })
+    }
+}
+
 /// The accelerator layer's spatial-window families — pooling forward and
 /// backward, unfold and fold — identify a kernel by operation, host scalar
 /// and spatial rank. Without this conversion those families are
@@ -59,15 +75,6 @@ impl From<WindowKey> for CudaKernelCacheKey {
             operation: key.operation,
             scalar: key.scalar,
             spatial_rank: key.spatial_rank,
-        })
-    }
-}
-
-impl From<RollKey> for CudaKernelCacheKey {
-    fn from(key: RollKey) -> Self {
-        Self(PipelineKey::Roll {
-            scalar: key.scalar,
-            rank: key.rank,
         })
     }
 }
@@ -97,6 +104,27 @@ impl DeviceApi for CudaDevice {
     #[inline]
     fn buffers_alias<T: Pod>(lhs: &CudaBuffer<T>, rhs: &CudaBuffer<T>) -> bool {
         lhs.aliases(rhs)
+    }
+
+    #[inline]
+    fn same_device(&self, other: &Self) -> bool {
+        self.same_context(other)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[inline]
+    fn owns_buffer<T: Pod>(&self, buffer: &CudaBuffer<T>) -> bool {
+        buffer
+            .context
+            .as_ref()
+            .is_some_and(|context| Arc::ptr_eq(context, self.cuda_context()))
+    }
+
+    /// Without the device feature no buffer can exist, so ownership is vacuous.
+    #[cfg(not(feature = "cuda"))]
+    #[inline]
+    fn owns_buffer<T: Pod>(&self, _buffer: &CudaBuffer<T>) -> bool {
+        true
     }
 
     fn launch<P: Pod>(

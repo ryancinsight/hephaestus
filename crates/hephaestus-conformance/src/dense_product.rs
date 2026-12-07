@@ -6,6 +6,10 @@
 use hephaestus_core::{ComputeDevice, DenseProductOps, StridedView};
 use leto::Layout;
 
+mod empty;
+
+pub use empty::assert_empty_dense_product_contract;
+
 /// Run every dense-product clause against one backend.
 ///
 /// # Panics
