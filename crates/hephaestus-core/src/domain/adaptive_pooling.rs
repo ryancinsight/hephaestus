@@ -79,9 +79,10 @@ pub fn adaptive_window(out_idx: usize, out_len: usize, in_len: usize) -> (usize,
     {
         return ((upper - in_len) / out_len, upper.div_ceil(out_len));
     }
-    let upper = (out_idx as u128 + 1) * in_len as u128;
-    let divisor = out_len as u128;
-    let start = (upper - in_len as u128) / divisor;
+    let in_len_wide = u128::try_from(in_len).expect("invariant: usize fits u128");
+    let upper = (u128::try_from(out_idx).expect("invariant: usize fits u128") + 1) * in_len_wide;
+    let divisor = u128::try_from(out_len).expect("invariant: usize fits u128");
+    let start = (upper - in_len_wide) / divisor;
     let end = upper.div_ceil(divisor);
     (
         usize::try_from(start).expect("adaptive window start fits for a valid output index"),

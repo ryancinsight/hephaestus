@@ -10,6 +10,7 @@
 //! whole axis) and `out_len == in_len` (every window has exactly one
 //! element, an identity pass for both average and maximum).
 
+use eunomia::FloatElement;
 use hephaestus_core::{AdaptivePoolingMode, AdaptivePoolingOps, ComputeDevice, StridedView};
 use leto::Layout;
 
@@ -159,7 +160,7 @@ where
     A: AdaptivePoolingOps<D, f32>,
 {
     for (in_len, out_len) in [(65_536, 65_536), (65_535, 65_537), (65_535, 65_539)] {
-        let values: Vec<f32> = (0..in_len).map(|i| i as f32).collect();
+        let values: Vec<f32> = (0..in_len).map(f32::from_count).collect();
         let input = device.upload(&values).expect("large-window input");
         let output = device
             .alloc_zeroed::<f32>(out_len)
@@ -169,6 +170,8 @@ where
         let mut actual = vec![0.0; out_len];
         // Cross the product boundary with both identity and fractional
         // windows. The middle fixture only overflowed the old ceiling add.
+        let in_len_wide = u64::try_from(in_len).expect("invariant: usize fits u64");
+        let out_len_wide = u64::try_from(out_len).expect("invariant: usize fits u64");
         for mode in [AdaptivePoolingMode::Average, AdaptivePoolingMode::Maximum] {
             ops.adaptive_pool_axis_into(
                 device,
@@ -180,11 +183,20 @@ where
             .expect("large-window dispatch");
             device.download(&output, &mut actual).expect("download");
             for (i, &value) in actual.iter().enumerate() {
-                let start = (i as u64 * in_len as u64) / out_len as u64;
-                let end = ((i as u64 + 1) * in_len as u64).div_ceil(out_len as u64);
+                let position = u64::try_from(i).expect("invariant: usize fits u64");
+                let start = (position * in_len_wide) / out_len_wide;
+                let end = ((position + 1) * in_len_wide).div_ceil(out_len_wide);
                 let expected = match mode {
-                    AdaptivePoolingMode::Average => (start + end - 1) as f32 / 2.0,
-                    AdaptivePoolingMode::Maximum => (end - 1) as f32,
+                    AdaptivePoolingMode::Average => {
+                        f32::from_count(
+                            usize::try_from(start + end - 1)
+                                .expect("invariant: adaptive window bound is a valid index"),
+                        ) / 2.0
+                    }
+                    AdaptivePoolingMode::Maximum => f32::from_count(
+                        usize::try_from(end - 1)
+                            .expect("invariant: adaptive window bound is a valid index"),
+                    ),
                 };
                 assert_eq!(
                     value,
