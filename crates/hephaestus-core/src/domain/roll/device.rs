@@ -169,4 +169,14 @@ mod tests {
                 if message == format!("roll {operand} maximum offset 4294967296 exceeds u32 range")));
         }
     }
+
+    #[test]
+    fn roll_rejects_dispatch_length_beyond_u32_even_when_addresses_fit() {
+        let input = Layout::try_new([65_536, 65_536], [0, 0], 0).expect("broadcast input");
+        let output = Layout::try_new([65_536, 65_536], [65_536, 1], 0)
+            .expect("dense output ending at u32::MAX");
+        let err = RollDeviceMeta::plan(&input, &output, &[], &[])
+            .expect_err("dispatch length is u32::MAX + 1");
+        assert!(matches!(err, HephaestusError::DispatchFailed { .. }));
+    }
 }

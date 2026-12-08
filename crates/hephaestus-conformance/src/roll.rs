@@ -33,21 +33,32 @@ pub fn roll_address_probe_source(source: &str) -> String {
 /// Check the physical indices returned by a provider's roll address probe.
 ///
 /// # Panics
-/// Panics if the provider does not return the exact indices for the fixture.
+/// Panics if the provider does not return the exact indices for any fixture.
 #[cfg(target_pointer_width = "64")]
-pub fn assert_roll_address_contract(probe: impl FnOnce(&RollDeviceMeta) -> [u32; 8]) {
-    let input = Layout::try_new([2, 2], [3, -0x8000_0010_isize], 0x8000_0021)
-        .expect("input reversed along the inner axis");
-    let output = Layout::try_new([2, 2], [-0x8000_0000_isize, 7], 0xffff_fff8)
-        .expect("output reversed along the outer axis");
-    let meta = RollDeviceMeta::plan(&input, &output, &[1, 1], &[0, 1])
-        .expect("unsigned roll layout")
-        .expect("nonempty roll");
-    // Reading (1,1), (1,0), (0,1), (0,0) in that order, and writing
-    // output in row-major logical order. Both views have padded strides.
-    assert_eq!(
-        probe(&meta),
-        [
+pub fn assert_roll_address_contract(mut probe: impl FnMut(&RollDeviceMeta) -> [u32; 8]) {
+    fn check<const N: usize>(
+        probe: &mut impl FnMut(&RollDeviceMeta) -> [u32; 8],
+        input: Layout<N>,
+        output: Layout<N>,
+        shifts: &[isize],
+        dims: &[usize],
+        expected: &[u32],
+    ) {
+        let meta = RollDeviceMeta::plan(&input, &output, shifts, dims)
+            .expect("unsigned roll layout")
+            .expect("nonempty roll");
+        assert_eq!(expected.len(), 2 * meta.dispatch_len() as usize);
+        assert_eq!(&probe(&meta)[..expected.len()], expected);
+    }
+
+    // Fixed arbitrary-precision reference results; no packed-meta oracle.
+    check(
+        &mut probe,
+        Layout::try_new([2, 2], [3, -0x8000_0010], 0x8000_0021).expect("input"),
+        Layout::try_new([2, 2], [-0x8000_0000, 7], 0xffff_fff8).expect("output"),
+        &[1, 1],
+        &[0, 1],
+        &[
             0x14,
             0xffff_fff8,
             0x8000_0024,
@@ -55,8 +66,89 @@ pub fn assert_roll_address_contract(probe: impl FnOnce(&RollDeviceMeta) -> [u32;
             0x11,
             0x7fff_fff8,
             0x8000_0021,
-            0x7fff_ffff
+            0x7fff_ffff,
         ],
+    );
+    // Rank zero and high base offsets.
+    check(
+        &mut probe,
+        Layout::try_new([], [], 0x8000_0000).expect("scalar input"),
+        Layout::try_new([], [], 0xffff_ffff).expect("scalar output"),
+        &[],
+        &[],
+        &[0x8000_0000, 0xffff_ffff],
+    );
+    // Individually i32-representable stride; product exceeds i32::MAX.
+    check(
+        &mut probe,
+        Layout::try_new([3], [0x6000_0000], 0).expect("input"),
+        Layout::try_new([3], [1], 0x7fff_ffff).expect("output"),
+        &[1],
+        &[0],
+        &[0xc000_0000, 0x7fff_ffff, 0, 0x8000_0000, 0x6000_0000, 0x8000_0001],
+    );
+    // Full unsigned stride magnitude and both reversal directions.
+    check(
+        &mut probe,
+        Layout::try_new([2], [-0xffff_ffff], 0xffff_ffff).expect("input"),
+        Layout::try_new([2], [0xffff_ffff], 0).expect("output"),
+        &[-1],
+        &[0],
+        &[0, 0, 0xffff_ffff, 0xffff_ffff],
+    );
+    // Broadcast input, unused extreme singleton strides, duplicate shifts.
+    check(
+        &mut probe,
+        Layout::try_new([1, 4], [isize::MIN, 0], 0x8000_0000).expect("input"),
+        Layout::try_new([1, 4], [isize::MAX, -1], 0xffff_ffff).expect("output"),
+        &[isize::MIN, isize::MAX],
+        &[1, 1],
+        &[
+            0x8000_0000,
+            0xffff_ffff,
+            0x8000_0000,
+            0xffff_fffe,
+            0x8000_0000,
+            0xffff_fffd,
+            0x8000_0000,
+            0xffff_fffc,
+        ],
+    );
+    // Rank eight exercises the first and last mask bits independently.
+    check(
+        &mut probe,
+        Layout::try_new(
+            [2, 1, 1, 1, 1, 1, 1, 2],
+            [-0x8000_0000, 0, 0, 0, 0, 0, 0, 1],
+            0x8000_0000,
+        )
+        .expect("input"),
+        Layout::try_new(
+            [2, 1, 1, 1, 1, 1, 1, 2],
+            [1, 0, 0, 0, 0, 0, 0, -0x8000_0000],
+            0xffff_fffe,
+        )
+        .expect("output"),
+        &[1, -1, 2],
+        &[0, 7, 0],
+        &[
+            1,
+            0xffff_fffe,
+            0,
+            0x7fff_fffe,
+            0x8000_0001,
+            0xffff_ffff,
+            0x8000_0000,
+            0x7fff_ffff,
+        ],
+    );
+    check(
+        &mut probe,
+        Layout::try_new([3], [-0x6000_0000], 0xc000_0000).expect("input"),
+        Layout::try_new([3], [1], 0).expect("output"),
+        &[],
+        &[],
+        &[0xc000_0000, 0, 0x6000_0000, 1, 0, 2],
     );
 }
 

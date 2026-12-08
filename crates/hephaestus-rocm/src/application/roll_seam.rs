@@ -142,8 +142,8 @@ mod tests {
         })
         .expect("compile roll address probe");
         let input = device.upload(&[0_u32]).expect("dummy input");
-        let output = device.alloc_zeroed::<u32>(8).expect("probe output");
         assert_roll_address_contract(|meta| {
+            let output = device.upload(&[0xdead_beefu32; 8]).expect("poison probe output");
             launch_roll(&device, &kernel, *meta, &input, &output, width).expect("launch probe");
             let mut actual = [0; 8];
             device
