@@ -85,7 +85,14 @@ pub fn assert_roll_address_contract(mut probe: impl FnMut(&RollDeviceMeta) -> [u
         Layout::try_new([3], [1], 0x7fff_ffff).expect("output"),
         &[1],
         &[0],
-        &[0xc000_0000, 0x7fff_ffff, 0, 0x8000_0000, 0x6000_0000, 0x8000_0001],
+        &[
+            0xc000_0000,
+            0x7fff_ffff,
+            0,
+            0x8000_0000,
+            0x6000_0000,
+            0x8000_0001,
+        ],
     );
     // Full unsigned stride magnitude and both reversal directions.
     check(

@@ -254,7 +254,9 @@ mod tests {
         );
         let input = device.upload(&[0_u32]).expect("dummy input");
         assert_roll_address_contract(|meta| {
-            let output = device.upload(&[0xdead_beefu32; 8]).expect("poison probe output");
+            let output = device
+                .upload(&[0xdead_beefu32; 8])
+                .expect("poison probe output");
             dispatch_roll(&device, &pipeline, meta, &input, &output, width)
                 .expect("dispatch probe");
             let mut actual = [0; 8];
