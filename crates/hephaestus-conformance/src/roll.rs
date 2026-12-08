@@ -10,8 +10,55 @@
 //! rolls along one dim add, so duplicate dims compose by summation and
 //! the pair order is unobservable.
 
+#[cfg(target_pointer_width = "64")]
+use hephaestus_core::domain::roll::RollDeviceMeta;
 use hephaestus_core::{ComputeDevice, HephaestusError, RollOps};
 use leto::Layout;
+
+/// Build a probe from a provider's roll kernel. Record the same indices the
+/// production store uses in a small buffer, so the test needs no multi-GiB
+/// allocation. Reading the dummy input keeps the shader's bind layout intact.
+///
+/// # Panics
+/// Panics if the source does not contain the roll copy.
+#[must_use]
+#[cfg(target_pointer_width = "64")]
+pub fn roll_address_probe_source(source: &str) -> String {
+    let (before, after) = source
+        .split_once("out[out_off] = input[in_off];")
+        .expect("roll kernel must copy using the computed offsets");
+    format!("{before}out[2u * i] = in_off + input[0];\n    out[2u * i + 1u] = out_off;{after}")
+}
+
+/// Check the physical indices returned by a provider's roll address probe.
+///
+/// # Panics
+/// Panics if the provider does not return the exact indices for the fixture.
+#[cfg(target_pointer_width = "64")]
+pub fn assert_roll_address_contract(probe: impl FnOnce(&RollDeviceMeta) -> [u32; 8]) {
+    let input = Layout::try_new([2, 2], [3, -0x8000_0010_isize], 0x8000_0021)
+        .expect("input reversed along the inner axis");
+    let output = Layout::try_new([2, 2], [-0x8000_0000_isize, 7], 0xffff_fff8)
+        .expect("output reversed along the outer axis");
+    let meta = RollDeviceMeta::plan(&input, &output, &[1, 1], &[0, 1])
+        .expect("unsigned roll layout")
+        .expect("nonempty roll");
+    // Reading (1,1), (1,0), (0,1), (0,0) in that order, and writing
+    // output in row-major logical order. Both views have padded strides.
+    assert_eq!(
+        probe(&meta),
+        [
+            0x14,
+            0xffff_fff8,
+            0x8000_0024,
+            0xffff_ffff,
+            0x11,
+            0x7fff_fff8,
+            0x8000_0021,
+            0x7fff_ffff
+        ],
+    );
+}
 
 /// Shift against hand-computed fixtures: a 1-D roll by `+1`, `-1`, and a
 /// larger-than-extent `+5`, plus a 2-D roll along both axes at once.
