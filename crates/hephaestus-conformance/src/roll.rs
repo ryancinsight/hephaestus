@@ -152,6 +152,57 @@ pub fn assert_roll_address_contract(mut probe: impl FnMut(&RollDeviceMeta) -> [u
     );
 }
 
+/// Construct identical dense or reversed-input fixtures for rank benchmarks.
+///
+/// The expected permutation is calculated directly from the final logical axis,
+/// independently of the production roll planner.
+///
+/// # Panics
+///
+/// Panics for an invalid benchmark rank or unrepresentable fixture geometry.
+#[cfg(target_pointer_width = "64")]
+#[must_use]
+pub fn roll_rank_benchmark_fixture<const N: usize>(
+    log2_len: usize,
+    reversed: bool,
+) -> (RollDeviceMeta, Vec<u32>, Vec<u32>) {
+    assert!(matches!(N, 1 | 2 | 4 | 8));
+    assert!(matches!(log2_len, 8 | 16 | 20));
+    let shape: [usize; N] = core::array::from_fn(|axis| {
+        1usize << (log2_len / N + usize::from(axis < log2_len % N))
+    });
+    let len = shape.iter().product::<usize>();
+    let last = shape[N - 1];
+    let mut strides = [0_isize; N];
+    let mut stride = 1_isize;
+    for axis in (0..N).rev() {
+        strides[axis] = stride;
+        stride *= isize::try_from(shape[axis]).expect("benchmark extent");
+    }
+    let output = Layout::try_new(shape, strides, 0).expect("dense output");
+    let offset = if reversed {
+        strides[N - 1] = -1;
+        last - 1
+    } else {
+        0
+    };
+    let input = Layout::try_new(shape, strides, offset).expect("input layout");
+    let meta = RollDeviceMeta::plan(&input, &output, &[1], &[N - 1])
+        .expect("plan")
+        .expect("nonempty benchmark");
+    let host: Vec<u32> = (0..len)
+        .map(|i| u32::try_from(i).expect("index"))
+        .collect();
+    let expected = (0..len)
+        .map(|i| {
+            let c = (i % last + last - 1) % last;
+            let src = if reversed { last - 1 - c } else { c };
+            host[i / last * last + src]
+        })
+        .collect();
+    (meta, host, expected)
+}
+
 /// Shift against hand-computed fixtures: a 1-D roll by `+1`, `-1`, and a
 /// larger-than-extent `+5`, plus a 2-D roll along both axes at once.
 ///

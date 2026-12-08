@@ -593,6 +593,7 @@ name = "hephaestus-cuda"
 version = "0.33.0"
 dependencies = [
  "aequitas",
+ "criterion",
  "eunomia",
  "hephaestus-conformance",
  "hephaestus-core",
@@ -652,6 +653,7 @@ name = "hephaestus-rocm"
 version = "0.33.0"
 dependencies = [
  "aequitas",
+ "criterion",
  "cubecl-hip-sys",
  "eunomia",
  "hephaestus-conformance",
