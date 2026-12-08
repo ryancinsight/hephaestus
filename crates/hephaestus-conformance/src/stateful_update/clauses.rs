@@ -182,7 +182,7 @@ fn assert_rejections_are_atomic<D, O, T>(
 ///
 /// # Panics
 ///
-/// Panics with the backend and violated differential, repeated-dispatch,
+/// Panics with the backend and violated differential, zero-rate, repeated-dispatch,
 /// striding, guard-storage, rank-boundary, alias, or failure-atomicity clause
 /// when the provider diverges from the Leto CPU contract.
 pub fn assert_stateful_update_contract<D, O, T>(device: &D, operations: &O)
@@ -196,71 +196,86 @@ where
     RmsProp: StatefulUpdateRule<O::Dialect, Parameters<T> = RmsPropParameters<T>>,
     AdaGrad: StatefulUpdateRule<O::Dialect, Parameters<T> = AdaGradParameters<T>>,
 {
-    assert_rule::<D, O, Sgd, CpuSgd, T>(
-        device,
-        operations,
-        SgdParameters::<T>::new(T::from_f32(0.05), T::from_f32(0.9)).expect("SGD parameters"),
-        CpuSgdParameters::<T>::new(T::from_f32(0.05), T::from_f32(0.9))
-            .expect("Leto SGD parameters"),
-    );
-    assert_rule::<D, O, Adam, CpuAdam, T>(
-        device,
-        operations,
-        AdamParameters::<T>::new(
-            T::from_f32(0.01),
-            T::from_f32(0.9),
-            T::from_f32(0.99),
-            T::from_f32(1.0e-6),
-            3,
-        )
-        .expect("Adam parameters"),
-        CpuAdamParameters::<T>::new(
-            T::from_f32(0.01),
-            T::from_f32(0.9),
-            T::from_f32(0.99),
-            T::from_f32(1.0e-6),
-            3,
-        )
-        .expect("Leto Adam parameters"),
-    );
-    assert_rule::<D, O, AdamW, CpuAdamW, T>(
-        device,
-        operations,
-        AdamWParameters::<T>::new(
-            T::from_f32(0.01),
-            T::from_f32(0.9),
-            T::from_f32(0.99),
-            T::from_f32(1.0e-6),
-            T::from_f32(0.1),
-            3,
-        )
-        .expect("AdamW parameters"),
-        CpuAdamWParameters::<T>::new(
-            T::from_f32(0.01),
-            T::from_f32(0.9),
-            T::from_f32(0.99),
-            T::from_f32(1.0e-6),
-            T::from_f32(0.1),
-            3,
-        )
-        .expect("Leto AdamW parameters"),
-    );
-    assert_rule::<D, O, RmsProp, CpuRmsProp, T>(
-        device,
-        operations,
-        RmsPropParameters::<T>::new(T::from_f32(0.05), T::from_f32(0.9), T::from_f32(1.0e-6))
-            .expect("RMSProp parameters"),
-        CpuRmsPropParameters::<T>::new(T::from_f32(0.05), T::from_f32(0.9), T::from_f32(1.0e-6))
-            .expect("Leto RMSProp parameters"),
-    );
-    assert_rule::<D, O, AdaGrad, CpuAdaGrad, T>(
-        device,
-        operations,
-        AdaGradParameters::<T>::new(T::from_f32(0.05), T::from_f32(1.0e-6))
-            .expect("AdaGrad parameters"),
-        CpuAdaGradParameters::<T>::new(T::from_f32(0.05), T::from_f32(1.0e-6))
-            .expect("Leto AdaGrad parameters"),
-    );
+    for zero_rate in [false, true] {
+        let sgd_rate = if zero_rate {
+            T::ZERO
+        } else {
+            T::from_f32(0.05)
+        };
+        let adam_rate = if zero_rate {
+            T::ZERO
+        } else {
+            T::from_f32(0.01)
+        };
+        assert_rule::<D, O, Sgd, CpuSgd, T>(
+            device,
+            operations,
+            SgdParameters::<T>::new(sgd_rate, T::from_f32(0.9)).expect("SGD parameters"),
+            CpuSgdParameters::<T>::new(sgd_rate, T::from_f32(0.9)).expect("Leto SGD parameters"),
+            zero_rate,
+        );
+        assert_rule::<D, O, Adam, CpuAdam, T>(
+            device,
+            operations,
+            AdamParameters::<T>::new(
+                adam_rate,
+                T::from_f32(0.9),
+                T::from_f32(0.99),
+                T::from_f32(1.0e-6),
+                3,
+            )
+            .expect("Adam parameters"),
+            CpuAdamParameters::<T>::new(
+                adam_rate,
+                T::from_f32(0.9),
+                T::from_f32(0.99),
+                T::from_f32(1.0e-6),
+                3,
+            )
+            .expect("Leto Adam parameters"),
+            zero_rate,
+        );
+        assert_rule::<D, O, AdamW, CpuAdamW, T>(
+            device,
+            operations,
+            AdamWParameters::<T>::new(
+                adam_rate,
+                T::from_f32(0.9),
+                T::from_f32(0.99),
+                T::from_f32(1.0e-6),
+                T::from_f32(0.1),
+                3,
+            )
+            .expect("AdamW parameters"),
+            CpuAdamWParameters::<T>::new(
+                adam_rate,
+                T::from_f32(0.9),
+                T::from_f32(0.99),
+                T::from_f32(1.0e-6),
+                T::from_f32(0.1),
+                3,
+            )
+            .expect("Leto AdamW parameters"),
+            zero_rate,
+        );
+        assert_rule::<D, O, RmsProp, CpuRmsProp, T>(
+            device,
+            operations,
+            RmsPropParameters::<T>::new(sgd_rate, T::from_f32(0.9), T::from_f32(1.0e-6))
+                .expect("RMSProp parameters"),
+            CpuRmsPropParameters::<T>::new(sgd_rate, T::from_f32(0.9), T::from_f32(1.0e-6))
+                .expect("Leto RMSProp parameters"),
+            zero_rate,
+        );
+        assert_rule::<D, O, AdaGrad, CpuAdaGrad, T>(
+            device,
+            operations,
+            AdaGradParameters::<T>::new(sgd_rate, T::from_f32(1.0e-6)).expect("AdaGrad parameters"),
+            CpuAdaGradParameters::<T>::new(sgd_rate, T::from_f32(1.0e-6))
+                .expect("Leto AdaGrad parameters"),
+            zero_rate,
+        );
+    }
 
     assert_sgd_layout::<D, O, T, 0>(
         device,
