@@ -26,6 +26,7 @@ leto-ops = { workspace = true }
 cubecl-hip-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 hephaestus-conformance = { workspace = true }
 aequitas = { workspace = true }
 

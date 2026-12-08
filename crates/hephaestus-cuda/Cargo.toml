@@ -35,6 +35,7 @@ tracing = { workspace = true }
 libloading = { version = "0.8", optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 hephaestus-conformance = { workspace = true }
 hephaestus-core = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

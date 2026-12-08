@@ -154,4 +154,86 @@ mod tests {
             actual
         });
     }
+
+    // Distinct benchmark-only cache identities; no production selection.
+    struct RollRankEightBench;
+    struct RollRankBench<const N: usize>;
+
+    #[test]
+    #[ignore = "requires a selected GPU adapter; Criterion experiment"]
+    fn criterion_roll_rank_specialization() {
+        let device = RocmDevice::try_default().expect("benchmark requires a device");
+        let mut criterion = criterion::Criterion::default().sample_size(30);
+        for reversed in [false, true] {
+            for log2_len in [8, 16, 20] {
+                bench_roll_rank::<1>(&mut criterion, &device, log2_len, reversed);
+                bench_roll_rank::<2>(&mut criterion, &device, log2_len, reversed);
+                bench_roll_rank::<4>(&mut criterion, &device, log2_len, reversed);
+                bench_roll_rank::<8>(&mut criterion, &device, log2_len, reversed);
+            }
+        }
+        criterion.final_summary();
+    }
+
+    fn bench_roll_rank<const N: usize>(
+        criterion: &mut criterion::Criterion,
+        device: &RocmDevice,
+        log2_len: usize,
+        reversed: bool,
+    ) {
+        let (meta, host, expected) =
+            hephaestus_conformance::roll::roll_rank_benchmark_fixture::<N>(log2_len, reversed);
+        let len = host.len();
+        let input = device.upload(&host).expect("upload");
+        let width = BlockWidth::DEFAULT;
+        let source = || {
+            roll_c_source(
+                <u32 as DialectScalar<HipC>>::PRELUDE,
+                <u32 as DialectScalar<HipC>>::TYPE_TOKEN,
+            )
+        };
+        let generic = cached_kernel(
+            device,
+            PipelineKey::Roll {
+                scalar: TypeId::of::<RollRankEightBench>(),
+                width: width.get(),
+            },
+            "roll_kernel",
+            source,
+        )
+        .expect("compile generic benchmark kernel");
+        let specialized = cached_kernel(
+            device,
+            PipelineKey::Roll {
+                scalar: TypeId::of::<RollRankBench<N>>(),
+                width: width.get(),
+            },
+            "roll_kernel",
+            || {
+                let source = source();
+                let marker = "p >= 0";
+                assert_eq!(source.matches(marker).count(), 1);
+                source.replace(marker, &format!("p >= {}", 8 - N))
+            },
+        )
+        .expect("compile specialized benchmark kernel");
+        let mut group =
+            criterion.benchmark_group(format!("rocm/roll/rank{N}/len{len}/rev{reversed}"));
+        group.throughput(criterion::Throughput::Elements(len as u64));
+        for (name, kernel) in [("rank8", &generic), ("specialized", &specialized)] {
+            let output = device.upload(&vec![u32::MAX; len]).expect("output");
+            launch_roll(device, kernel, meta, &input, &output, width).expect("warm launch");
+            let mut actual = vec![0; len];
+            device.download(&output, &mut actual).expect("readback");
+            assert_eq!(actual, expected, "{name}: independent roll values");
+            group.bench_function(name, |b| {
+                b.iter(|| {
+                    launch_roll(device, kernel, meta, &input, &output, width)
+                        .expect("bench launch");
+                    device.synchronize().expect("bench completion");
+                });
+            });
+        }
+        group.finish();
+    }
 }
