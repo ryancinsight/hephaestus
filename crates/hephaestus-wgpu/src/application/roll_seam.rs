@@ -254,7 +254,9 @@ mod tests {
         );
         let input = device.upload(&[0_u32]).expect("dummy input");
         assert_roll_address_contract(|meta| {
-            let output = device.upload(&[0xdead_beefu32; 8]).expect("poison probe output");
+            let output = device
+                .upload(&[0xdead_beefu32; 8])
+                .expect("poison probe output");
             dispatch_roll(&device, &pipeline, meta, &input, &output, width)
                 .expect("dispatch probe");
             let mut actual = [0; 8];
@@ -331,8 +333,7 @@ mod tests {
         group.throughput(criterion::Throughput::Elements(len as u64));
         for (name, kernel) in [("rank8", &generic), ("specialized", &specialized)] {
             let output = device.upload(&vec![u32::MAX; len]).expect("output");
-            dispatch_roll(device, kernel, &meta, &input, &output, width)
-                .expect("warm launch");
+            dispatch_roll(device, kernel, &meta, &input, &output, width).expect("warm launch");
             let mut actual = vec![0; len];
             device.download(&output, &mut actual).expect("readback");
             assert_eq!(actual, expected, "{name}: independent roll values");

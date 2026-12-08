@@ -143,7 +143,9 @@ mod tests {
         .expect("compile roll address probe");
         let input = device.upload(&[0_u32]).expect("dummy input");
         assert_roll_address_contract(|meta| {
-            let output = device.upload(&[0xdead_beefu32; 8]).expect("poison probe output");
+            let output = device
+                .upload(&[0xdead_beefu32; 8])
+                .expect("poison probe output");
             launch_roll(&device, &kernel, *meta, &input, &output, width).expect("launch probe");
             let mut actual = [0; 8];
             device
@@ -160,8 +162,7 @@ mod tests {
     #[test]
     #[ignore = "requires a selected GPU adapter; Criterion experiment"]
     fn criterion_roll_rank_specialization() {
-        let device = RocmDevice::try_default()
-        .expect("benchmark requires a device");
+        let device = RocmDevice::try_default().expect("benchmark requires a device");
         let mut criterion = criterion::Criterion::default().sample_size(30);
         for reversed in [false, true] {
             for log2_len in [8, 16, 20] {
@@ -221,8 +222,7 @@ mod tests {
         group.throughput(criterion::Throughput::Elements(len as u64));
         for (name, kernel) in [("rank8", &generic), ("specialized", &specialized)] {
             let output = device.upload(&vec![u32::MAX; len]).expect("output");
-            launch_roll(device, kernel, meta, &input, &output, width)
-                .expect("warm launch");
+            launch_roll(device, kernel, meta, &input, &output, width).expect("warm launch");
             let mut actual = vec![0; len];
             device.download(&output, &mut actual).expect("readback");
             assert_eq!(actual, expected, "{name}: independent roll values");
