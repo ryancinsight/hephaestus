@@ -104,9 +104,6 @@ mod embedding_contracts;
 #[path = "full_reduction_contracts.rs"]
 mod full_reduction_contracts;
 
-#[path = "fft_contracts.rs"]
-mod fft_contracts;
-
 #[path = "fusion_contracts.rs"]
 mod fusion_contracts;
 

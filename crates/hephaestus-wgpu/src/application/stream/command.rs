@@ -55,23 +55,6 @@ impl WgpuCommandStream<'_> {
         self.device
     }
 
-    pub(crate) fn encode_bound_sequence(
-        &mut self,
-        label: &str,
-        prepared: &[WgpuBoundDispatch],
-    ) -> Result<()> {
-        let mut pass = self
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
-        for command in prepared {
-            command.encode_in_pass(&mut pass);
-        }
-        Ok(())
-    }
-
     /// Submit this stream and wait at most `timeout` for device completion.
     ///
     /// A timed-out stream has already been submitted and may complete later.

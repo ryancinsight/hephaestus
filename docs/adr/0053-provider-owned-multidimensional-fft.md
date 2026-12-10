@@ -1,5 +1,9 @@
 # ADR 0053: Own multidimensional accelerator FFTs in Hephaestus
 
+> The ownership decision is superseded by Atlas ADR 0076. Use Apollo's
+> `apollo-fft` for dense FFT planning and execution.
+
+
 - Status: Accepted
 - Date: 2026-08-26
 - Revision 2026-08-28: Consumer-domain grouped kernels with fixed buffers and

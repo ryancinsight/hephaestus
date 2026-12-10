@@ -29,23 +29,6 @@ facade as `hephaestus::wgpu`.
 - `WgpuDevice::bind_dispatch` retains fixed bindings and immutable parameters for
   foreign kernels. The resulting command can join a caller-owned grouped pass
   alongside other retained dispatches.
-- The legacy dense FFT API is on a migration path to `apollo-fft` under
-  [Apollo #780](https://github.com/ryancinsight/apollo/issues/780). The existing
-  entry points remain available while downstream consumers migrate.
-- Prepared dense split-complex 1D, 2D, and 3D FFTs over `f32` or native
-  `eunomia::F16`, with radix-four/radix-two power-of-two passes and Bluestein
-  non-power-of-two axes. Binary16 requires `ShaderF16` and never falls back to
-  host or wider-precision execution. FFT plans own scratch and prebind
-  pipelines, parameter buffers, bind groups, and dispatch grids. Bluestein
-  phases are range-reduced in `f64` before one scalar narrowing and upload;
-  staged and fused roots plus reciprocal scales are likewise prepared once in
-  the selected storage scalar. Staged radix-four reflects a compact
-  half-circle root table instead of retaining a second half.
-  `FftOps::encode_fft` composes a prepared plan into an existing command
-  stream without provider-owned transient resources. Fixed operand handles are
-  owned by the plan and bound directly, eliminating duplicate volume storage
-  and per-transform device copies; WGPU consumers can also encode the plan into
-  a provenance-carrying grouped sequence while interleaving raw WGPU commands.
 - Deadline-aware stream submission and device readback for bounded hosts and
   measurement harnesses.
 - The shared backend-neutral volume ray-integral and 2D Laplacian contracts.

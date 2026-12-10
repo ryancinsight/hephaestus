@@ -39,8 +39,6 @@ pub mod error;
 /// Backend-neutral volume ray-integral geometry and validation.
 /// Provider-neutral three-dimensional acoustic FDTD contracts.
 pub mod fdtd;
-/// Device-neutral dense complex Fourier-transform contracts.
-pub mod fft;
 /// Fixed-scheme three-dimensional first-derivative contracts.
 pub mod fixed_fd;
 /// Runtime-rank expression-fusion contracts.
