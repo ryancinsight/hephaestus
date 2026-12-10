@@ -28,6 +28,15 @@ impl WgpuDevice {
         &self.queue
     }
 
+    /// Return whether the typed buffer belongs to this Hephaestus device.
+    ///
+    /// Clones of a device share the same provenance.
+    #[must_use]
+    #[inline]
+    pub fn owns_buffer<T>(&self, buffer: &crate::WgpuBuffer<T>) -> bool {
+        buffer.belongs_to(&self.pipeline_cache)
+    }
+
     /// Return the enabled WGPU feature set for this provider.
     #[must_use]
     #[inline]

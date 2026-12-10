@@ -122,8 +122,8 @@ pub use application::storage_kernel::{
     WgslUnaryStorageKernel,
 };
 pub use application::stream::{
-    WgpuBoundGroupedDispatch, WgpuCommandStream, WgpuGroupedPrepared, WgpuGroupedSequence,
-    WgpuPrepared,
+    WgpuBoundDispatch, WgpuBoundGroupedDispatch, WgpuCommandStream, WgpuGroupedPrepared,
+    WgpuGroupedSequence, WgpuPrepared,
 };
 pub use application::strided::{
     MAX_STRIDED_RANK, StridedOperand, binary_elementwise_strided, binary_elementwise_strided_into,

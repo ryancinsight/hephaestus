@@ -17,7 +17,8 @@ pub struct WgpuGroupedSequence<'s> {
 }
 
 impl<'s> WgpuGroupedSequence<'s> {
-    pub(crate) const fn device(&self) -> &WgpuDevice {
+    /// Return the device that owns the active compute pass.
+    pub const fn device(&self) -> &WgpuDevice {
         self.device
     }
 

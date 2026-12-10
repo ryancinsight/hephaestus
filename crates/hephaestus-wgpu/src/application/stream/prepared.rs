@@ -9,6 +9,7 @@ pub struct WgpuPrepared<K> {
     pub(crate) bind_group_layout: wgpu::BindGroupLayout,
     pub(crate) parameter_binding: u32,
     pub(crate) label: &'static str,
+    pub(crate) owner: PipelineCache,
     pub(crate) marker: PhantomData<K>,
 }
 
@@ -56,5 +57,6 @@ impl_prepared_traits!(WgpuPrepared {
     pipeline,
     bind_group_layout,
     parameter_binding,
-    label
+    label,
+    owner
 });
