@@ -53,6 +53,9 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+# The published Core 0.30/0.32 and Leto 0.52 cohort was qualified with
+# Eunomia 0.12.1. Eunomia 0.12.2 changed its derive and scalar contracts.
+eunomia = {{ version = "=0.12.1", default-features = false }}
 hephaestus-host = {host}
 hephaestus-core = "={version}"
 hephaestus-{backend} = {{ version = "={version}", default-features = {features} }}
