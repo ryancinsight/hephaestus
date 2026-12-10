@@ -51,6 +51,7 @@ impl WgpuBoundDispatch {
 
 impl WgpuCommandStream<'_> {
     /// Return the device that opened the command stream.
+    #[must_use]
     pub const fn device(&self) -> &WgpuDevice {
         self.device
     }

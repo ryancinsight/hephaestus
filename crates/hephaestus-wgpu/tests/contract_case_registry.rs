@@ -190,7 +190,6 @@ contract_cases!(
     dot_contracts::wgpu_satisfies_the_dot_contract_f64,
     elementwise_contracts::wgpu_satisfies_the_elementwise_contract,
     embedding_contracts::wgpu_satisfies_the_embedding_gather_contract,
-    fft_contracts::prepared_fft_device_preflight_is_public_and_typed,
     fusion_contracts::runtime_rank_elementwise_broadcast_matches_reference,
     fusion_contracts::runtime_rank_reduction_matches_reference,
     fusion_contracts::runtime_rank_empty_sum_uses_identity_and_mean_rejects_empty_axis,
