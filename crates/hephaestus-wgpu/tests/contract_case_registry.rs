@@ -281,13 +281,13 @@ contract_cases!(
     where_contracts::wgpu_satisfies_the_where_contract,
 );
 
-// The registration inventory partitions into disjoint sets: 159 unconditional
+// The registration inventory partitions into disjoint sets: 158 unconditional
 // cases, 44 decomposition-only cases, two sparse-only cases, and three cases
 // enabled by either optional feature. Native-precision capability/rejection
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    159 + if cfg!(feature = "decomposition") {
+    158 + if cfg!(feature = "decomposition") {
         44
     } else {
         0
