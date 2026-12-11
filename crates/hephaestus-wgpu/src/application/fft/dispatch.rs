@@ -59,7 +59,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
             Binding::read_write(components.real),
             Binding::read_write(components.imaginary),
         ];
-        device.bind(
+        device.bind_dispatch(
             &pipelines.pack,
             &bindings,
             &params,
@@ -82,7 +82,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
             Binding::read_write(components.real),
             Binding::read_write(components.imaginary),
         ];
-        device.bind(
+        device.bind_dispatch(
             &pipelines.unpack,
             &bindings,
             &params,
@@ -113,7 +113,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
         ];
         let element_grid = product_grid(stages.batch_count, stages.fft_len)?;
         if stages.radix_four {
-            commands.push(device.bind(
+            commands.push(device.bind_dispatch(
                 &pipelines.radix_four_bit_reverse,
                 &bindings,
                 &stages.bit_reverse,
@@ -121,7 +121,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
             )?);
             let butterfly_grid = product_grid(stages.batch_count, stages.fft_len / 4)?;
             for params in &stages.butterflies {
-                commands.push(device.bind(
+                commands.push(device.bind_dispatch(
                     &pipelines.radix_four_butterfly,
                     &bindings,
                     params,
@@ -129,7 +129,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
                 )?);
             }
         } else {
-            commands.push(device.bind(
+            commands.push(device.bind_dispatch(
                 &pipelines.bit_reverse,
                 &bindings,
                 &stages.bit_reverse,
@@ -137,7 +137,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
             )?);
             let butterfly_grid = product_grid(stages.batch_count, stages.fft_len / 2)?;
             for params in &stages.butterflies {
-                commands.push(device.bind(
+                commands.push(device.bind_dispatch(
                     &pipelines.butterfly,
                     &bindings,
                     params,
@@ -146,7 +146,12 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
             }
         }
         if let Some(params) = stages.inverse_scale {
-            commands.push(device.bind(&pipelines.scale, &bindings, &params, element_grid)?);
+            commands.push(device.bind_dispatch(
+                &pipelines.scale,
+                &bindings,
+                &params,
+                element_grid,
+            )?);
         }
         Ok(())
     }
@@ -175,41 +180,41 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
         let padded_grid = product_grid(chirp.params.m, chirp.params.batch_count)?;
         let output_grid = product_grid(chirp.params.n, chirp.params.batch_count)?;
         if inverse {
-            commands.push(device.bind(
+            commands.push(device.bind_dispatch(
                 &pipelines.chirp_negate_imaginary,
                 &direct_bindings,
                 &chirp.params,
                 output_grid,
             )?);
         }
-        commands.push(device.bind(
+        commands.push(device.bind_dispatch(
             &pipelines.chirp_premultiply,
             &direct_bindings,
             &chirp.params,
             padded_grid,
         )?);
         self.bind_radix(device, pipelines, &chirp.forward_radix, commands)?;
-        commands.push(device.bind(
+        commands.push(device.bind_dispatch(
             &pipelines.chirp_point_multiply,
             &kernel_bindings,
             &chirp.params,
             padded_grid,
         )?);
         self.bind_radix(device, pipelines, &chirp.inverse_radix, commands)?;
-        commands.push(device.bind(
+        commands.push(device.bind_dispatch(
             &pipelines.chirp_postmultiply,
             &direct_bindings,
             &chirp.params,
             output_grid,
         )?);
         if inverse {
-            commands.push(device.bind(
+            commands.push(device.bind_dispatch(
                 &pipelines.chirp_negate_imaginary,
                 &direct_bindings,
                 &chirp.params,
                 output_grid,
             )?);
-            commands.push(device.bind(
+            commands.push(device.bind_dispatch(
                 &pipelines.chirp_scale,
                 &direct_bindings,
                 &chirp.params,
@@ -257,7 +262,7 @@ impl<T: WgpuFftScalar> WgpuFftPlan<T> {
             Binding::read_write(components.imaginary),
             Binding::read(twiddle),
         ];
-        device.bind(
+        device.bind_dispatch(
             pipeline,
             &bindings,
             &params,

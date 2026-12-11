@@ -22,7 +22,6 @@ mod storage_bindings;
 mod tests;
 
 pub use bound::WgpuBoundGroupedDispatch;
-pub(crate) use command::WgpuBoundDispatch;
-pub use command::WgpuCommandStream;
+pub use command::{WgpuBoundDispatch, WgpuCommandStream};
 pub use grouped::WgpuGroupedSequence;
 pub use prepared::{WgpuGroupedPrepared, WgpuPrepared};

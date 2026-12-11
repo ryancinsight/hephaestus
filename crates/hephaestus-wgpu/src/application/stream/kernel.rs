@@ -66,6 +66,7 @@ impl KernelDevice for WgpuDevice {
             bind_group_layout,
             parameter_binding,
             label: K::LABEL,
+            owner: device_owner(self),
             marker: PhantomData,
         })
     }

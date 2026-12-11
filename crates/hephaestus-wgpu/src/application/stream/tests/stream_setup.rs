@@ -4,6 +4,10 @@ use super::*;
 fn module_cases_share_process_state() {
     crate::test_support::run_cases(&[
         (
+            "retained_dispatch_checks_limits_and_pads_uniforms",
+            retained_dispatch_checks_limits_and_pads_uniforms as fn(),
+        ),
+        (
             "command_stream_dispatches_prepared_wgsl_kernel",
             command_stream_dispatches_prepared_wgsl_kernel as fn(),
         ),

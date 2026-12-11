@@ -26,6 +26,12 @@ facade as `hephaestus::wgpu`.
 - Prepared plans (`prepare_dot`, `prepare_norm_l2`, `PreparedReduction`,
   `PreparedAxisReduction`) that bind fixed buffers once and re-dispatch without
   reallocating or rebuilding bind groups.
+- `WgpuDevice::bind_dispatch` retains fixed bindings and immutable parameters for
+  foreign kernels. The resulting command can join a caller-owned grouped pass
+  alongside other retained dispatches.
+- The legacy dense FFT API is on a migration path to `apollo-fft` under
+  [Apollo #780](https://github.com/ryancinsight/apollo/issues/780). The existing
+  entry points remain available while downstream consumers migrate.
 - Prepared dense split-complex 1D, 2D, and 3D FFTs over `f32` or native
   `eunomia::F16`, with radix-four/radix-two power-of-two passes and Bluestein
   non-power-of-two axes. Binary16 requires `ShaderF16` and never falls back to

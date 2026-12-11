@@ -1,7 +1,9 @@
 use super::*;
 use hephaestus_core::{
-    Binding, CommandStream, DispatchGrid, HephaestusError, KernelDevice, KernelSource,
+    Binding, CommandStream, DispatchGrid, GroupedCommandStream, GroupedKernelDevice,
+    HephaestusError, KernelDevice, KernelSource,
 };
+use std::marker::PhantomData;
 use std::time::Duration;
 
 struct CounterStep;
@@ -29,6 +31,71 @@ fn main() {
 ",
         )
     }
+}
+
+struct CounterWithParams<P>(PhantomData<P>);
+
+impl<P: eunomia::Pod> KernelInterface for CounterWithParams<P> {
+    type Params = P;
+    const LABEL: &'static str = CounterStep::LABEL;
+    const BINDINGS: &'static [BindingDecl] = CounterStep::BINDINGS;
+    const WORKGROUP: [u32; 3] = CounterStep::WORKGROUP;
+}
+
+impl<P: eunomia::Pod> KernelSource<Wgsl> for CounterWithParams<P> {
+    const ENTRY: &'static str = CounterStep::ENTRY;
+
+    fn source(&self) -> Cow<'static, str> {
+        CounterStep.source()
+    }
+}
+
+pub(crate) fn retained_dispatch_checks_limits_and_pads_uniforms() {
+    let Some(device) = try_device() else {
+        return;
+    };
+    let counter = device.upload(&[1_u32]).unwrap();
+    let bindings = [Binding::read_write(&counter)];
+    let oversized = device
+        .prepare(&CounterWithParams::<[u32; OVERSIZED_PARAMETER_WORDS]>(
+            PhantomData,
+        ))
+        .unwrap();
+    assert!(matches!(
+        device.bind_dispatch(
+            &oversized,
+            &bindings,
+            &OVERSIZED_PARAMETERS,
+            DispatchGrid::new(1, 1, 1)
+        ),
+        Err(HephaestusError::AllocationFailed { .. })
+    ));
+
+    let short = device
+        .prepare(&CounterWithParams::<[u8; 2]>(PhantomData))
+        .unwrap();
+    let over_limit = device.limits().max_compute_workgroups_per_dimension + 1;
+    assert!(matches!(
+        device.bind_dispatch(
+            &short,
+            &bindings,
+            &[3, 0],
+            DispatchGrid::new(over_limit, 1, 1)
+        ),
+        Err(HephaestusError::DispatchFailed { .. })
+    ));
+
+    let command = device
+        .bind_dispatch(&short, &bindings, &[3, 0], DispatchGrid::new(1, 1, 1))
+        .unwrap();
+    let mut stream = device.grouped_stream().unwrap();
+    stream
+        .encode_grouped_sequence("retained-counter", |pass| command.encode_in_sequence(pass))
+        .unwrap();
+    stream.submit_grouped().unwrap();
+    let mut result = [0_u32; 1];
+    device.download(&counter, &mut result).unwrap();
+    assert_eq!(result, [5]);
 }
 
 pub(crate) fn command_stream_dispatches_prepared_wgsl_kernel() {

@@ -28,6 +28,15 @@ impl WgpuDevice {
         &self.queue
     }
 
+    /// Return whether the typed buffer belongs to this Hephaestus device.
+    ///
+    /// Clones of a device share the same provenance.
+    #[must_use]
+    #[inline]
+    pub fn owns_buffer<T>(&self, buffer: &crate::WgpuBuffer<T>) -> bool {
+        buffer.belongs_to(&self.pipeline_cache)
+    }
+
     /// Return the enabled WGPU feature set for this provider.
     #[must_use]
     #[inline]
@@ -69,14 +78,14 @@ impl WgpuDevice {
     }
 
     /// Size in bytes of `len` elements of `T`, padded to wgpu copy alignment.
-    pub(super) fn padded_size<T>(len: usize) -> Result<u64> {
+    pub(crate) fn padded_size<T>(len: usize) -> Result<u64> {
         let bytes = Self::byte_size::<T>(len)?;
         Self::aligned_size(bytes, wgpu::COPY_BUFFER_ALIGNMENT)
     }
 
     /// Borrow host bytes when they already meet WGPU's copy alignment; otherwise
     /// append zeroed physical padding outside the logical typed range.
-    pub(super) fn padded_host_bytes<T: Pod>(host: &[T]) -> Result<Cow<'_, [u8]>> {
+    pub(crate) fn padded_host_bytes<T: Pod>(host: &[T]) -> Result<Cow<'_, [u8]>> {
         let bytes: &[u8] = eunomia::layout::cast_slice(host);
         let padded_len = usize::try_from(Self::padded_size::<T>(host.len())?).map_err(|_| {
             HephaestusError::AllocationFailed {

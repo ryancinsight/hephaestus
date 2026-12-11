@@ -1,7 +1,10 @@
 //! Command-stream recording and bound dispatch.
 
 use crate::application::bindings::UniformBuffers;
-use crate::application::prepared::checked_submit_indexed;
+use crate::application::prepared::{checked_submit_indexed, validate_device_owner};
+use crate::infrastructure::device::PipelineCache;
+
+use super::grouped::WgpuGroupedSequence;
 use crate::infrastructure::device::WgpuDevice;
 use hephaestus_core::{DispatchGrid, Result};
 
@@ -14,9 +17,10 @@ pub struct WgpuCommandStream<'d> {
 
 /// A fully bound WGPU dispatch whose immutable resources are prepared once.
 ///
-/// Device provenance is held and checked once by the enclosing prepared
-/// operation before this crate-private command is encoded.
-pub(crate) struct WgpuBoundDispatch {
+/// The dispatch retains device provenance and can be recorded repeatedly.
+#[must_use]
+pub struct WgpuBoundDispatch {
+    pub(crate) owner: PipelineCache,
     pub(crate) pipeline: wgpu::ComputePipeline,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) _parameters: wgpu::Buffer,
@@ -24,6 +28,17 @@ pub(crate) struct WgpuBoundDispatch {
 }
 
 impl WgpuBoundDispatch {
+    /// Record the retained command into an already open WGPU compute pass.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a sequence from a different device before recording commands.
+    pub fn encode_in_sequence(&self, sequence: &mut WgpuGroupedSequence<'_>) -> Result<()> {
+        validate_device_owner(&self.owner, sequence.device(), "bound dispatch")?;
+        self.encode_in_pass(sequence.raw_pass_mut());
+        Ok(())
+    }
+
     pub(crate) fn encode_in_pass(&self, pass: &mut wgpu::ComputePass<'_>) {
         if self.grid.x == 0 || self.grid.y == 0 || self.grid.z == 0 {
             return;
@@ -35,7 +50,9 @@ impl WgpuBoundDispatch {
 }
 
 impl WgpuCommandStream<'_> {
-    pub(crate) const fn device(&self) -> &WgpuDevice {
+    /// Return the device that opened the command stream.
+    #[must_use]
+    pub const fn device(&self) -> &WgpuDevice {
         self.device
     }
 
