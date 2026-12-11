@@ -1,18 +1,14 @@
 //! Reusable rank-2 axis reduction plans for CUDA.
 
-use std::sync::Arc;
-
 use eunomia::Pod;
 use hephaestus_core::{
-    AxisReductionDispatch, BlockWidth, CombineExpr, CudaC, DialectScalar, IdentityToken, MaxOp,
-    MinOp, OpIdentity, Result, SumOp,
+    BlockWidth, CombineExpr, CudaC, DialectScalar, IdentityToken, MaxOp, MinOp, OpIdentity, Result,
+    SumOp,
 };
 
 use crate::CudaDevice;
-use crate::application::pipeline::{PipelineKey, SafeCachedKernel, cached_kernel};
 use crate::application::reduction::{
-    axis_len, axis_reduction_shader_source, launch_axis_dispatch, mean_axis_shader_source,
-    plan_axis_reduction_dispatch, reject_empty_axis,
+    AxisProgram, axis_len, prepare_axis_program, reject_empty_axis,
 };
 use crate::application::strided::StridedOperand;
 
@@ -20,9 +16,7 @@ use crate::application::strided::StridedOperand;
 pub struct PreparedAxisReduction<'a, T> {
     input: StridedOperand<'a, T, 2>,
     output: StridedOperand<'a, T, 2>,
-    width: BlockWidth,
-    dispatch: Option<AxisReductionDispatch>,
-    kernel: Option<Arc<SafeCachedKernel>>,
+    program: Option<AxisProgram<T>>,
 }
 
 impl<T> PreparedAxisReduction<'_, T> {
@@ -32,47 +26,10 @@ impl<T> PreparedAxisReduction<'_, T> {
     ///
     /// Returns a typed dispatch error when the native CUDA launch fails.
     pub fn dispatch(&self, device: &CudaDevice) -> Result<()> {
-        let (Some(dispatch), Some(kernel)) = (self.dispatch, self.kernel.as_ref()) else {
-            return Ok(());
-        };
-        launch_axis_dispatch(
-            device,
-            kernel,
-            dispatch,
-            &self.input,
-            &self.output,
-            self.width,
-        )
-    }
-}
-
-fn empty_prepared_axis_reduction<'a, T>(
-    input: StridedOperand<'a, T, 2>,
-    output: StridedOperand<'a, T, 2>,
-    width: BlockWidth,
-) -> PreparedAxisReduction<'a, T> {
-    PreparedAxisReduction {
-        input,
-        output,
-        width,
-        dispatch: None,
-        kernel: None,
-    }
-}
-
-fn prepared_axis_reduction<'a, T>(
-    input: StridedOperand<'a, T, 2>,
-    output: StridedOperand<'a, T, 2>,
-    width: BlockWidth,
-    dispatch: AxisReductionDispatch,
-    kernel: Arc<SafeCachedKernel>,
-) -> PreparedAxisReduction<'a, T> {
-    PreparedAxisReduction {
-        input,
-        output,
-        width,
-        dispatch: Some(dispatch),
-        kernel: Some(kernel),
+        if let Some(program) = &self.program {
+            program.dispatch(device, self.input.buffer, self.output.buffer)?;
+        }
+        Ok(())
     }
 }
 
@@ -109,23 +66,12 @@ where
     Op: CombineExpr<CudaC>,
     T: DialectScalar<CudaC> + Pod + OpIdentity<Op> + IdentityToken<Op, CudaC>,
 {
-    let Some(dispatch) = plan_axis_reduction_dispatch(input, axis, output, width)? else {
-        return Ok(empty_prepared_axis_reduction(input, output, width));
-    };
-    let kernel = cached_kernel(
-        device,
-        PipelineKey::AxisReduction {
-            op: core::any::TypeId::of::<Op>(),
-            scalar: core::any::TypeId::of::<T>(),
-            axis,
-            width: width.get(),
-        },
-        "axis_reduction_kernel",
-        axis_reduction_shader_source::<Op, T>,
-    )?;
-    Ok(prepared_axis_reduction(
-        input, output, width, dispatch, kernel,
-    ))
+    let program = prepare_axis_program::<Op, T>(device, input, axis, output, width, false)?;
+    Ok(PreparedAxisReduction {
+        input,
+        output,
+        program,
+    })
 }
 
 /// Prepare a CUDA rank-2 sum reduction along `axis` into fixed output storage.
@@ -202,21 +148,10 @@ pub fn prepare_mean_axis_into<'a, T>(
 where
     T: DialectScalar<CudaC> + Pod + OpIdentity<SumOp> + IdentityToken<SumOp, CudaC>,
 {
-    reject_empty_axis(axis_len(input, axis)?, "mean_axis", axis)?;
-    let Some(dispatch) = plan_axis_reduction_dispatch(input, axis, output, width)? else {
-        return Ok(empty_prepared_axis_reduction(input, output, width));
-    };
-    let kernel = cached_kernel(
-        device,
-        PipelineKey::MeanAxis {
-            scalar: core::any::TypeId::of::<T>(),
-            axis,
-            width: width.get(),
-        },
-        "mean_axis_kernel",
-        mean_axis_shader_source::<T>,
-    )?;
-    Ok(prepared_axis_reduction(
-        input, output, width, dispatch, kernel,
-    ))
+    let program = prepare_axis_program::<SumOp, T>(device, input, axis, output, width, true)?;
+    Ok(PreparedAxisReduction {
+        input,
+        output,
+        program,
+    })
 }
