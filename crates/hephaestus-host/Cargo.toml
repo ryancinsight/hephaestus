@@ -4,8 +4,8 @@ description = "Host reference device for the Hephaestus seams: conformance-grade
 readme = "README.md"
 keywords = ["gpu", "cpu", "reference", "conformance", "compute"]
 categories.workspace = true
-# Host's public device types now implement the Core 0.32 traits.
-version = "0.31.0"
+# Host's public device types implement the Core 0.33 traits.
+version = "0.32.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
