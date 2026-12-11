@@ -26,11 +26,11 @@ categories = ["science", "hardware-support"]
 [workspace.dependencies]
 # â”€â”€ Local Workspace Crates â”€â”€
 hephaestus-conformance = { path = "crates/hephaestus-conformance" }
-hephaestus-core = { version = "0.32.0", path = "crates/hephaestus-core" }
-hephaestus-wgpu = { version = "0.32.0", path = "crates/hephaestus-wgpu" }
-hephaestus-cuda = { version = "0.33.0", path = "crates/hephaestus-cuda", default-features = false }
-hephaestus-rocm = { version = "0.33.0", path = "crates/hephaestus-rocm", default-features = false }
-hephaestus-metal = { version = "0.32.0", path = "crates/hephaestus-metal" }
+hephaestus-core = { version = "0.34.0", path = "crates/hephaestus-core" }
+hephaestus-wgpu = { version = "0.34.0", path = "crates/hephaestus-wgpu" }
+hephaestus-cuda = { version = "0.34.0", path = "crates/hephaestus-cuda", default-features = false }
+hephaestus-rocm = { version = "0.34.0", path = "crates/hephaestus-rocm", default-features = false }
+hephaestus-metal = { version = "0.34.0", path = "crates/hephaestus-metal" }
 
 # â”€â”€ GPU â”€â”€
 # Hephaestus owns the Atlas WGPU ABI; consumers pin this exact major.
@@ -63,7 +63,8 @@ syn = { version = "2.0.119", features = ["full", "visit"] }
 # Numeric/comparison provider requirements advance together (ADR 0086).
 # Use the published Aequitas and Eunomia registry identities.
 aequitas = { version = "0.5.0", default-features = false }
-eunomia = { version = "0.12.1", default-features = false }
+# Leto 0.52 depends on the 0.12.1 scalar and derive contracts.
+eunomia = { version = "=0.12.1", default-features = false }
 # leto host-side layout metadata (shape/strides/offset + broadcast) reused as
 # the backend-agnostic indexing vocabulary per atlas ADR 0001. Layout/array
 # types are shared with the operation layer below.

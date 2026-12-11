@@ -60,16 +60,49 @@ jobs:
       dispatch-package: ${{ inputs.package }}
       dispatch-version: ${{ inputs.version }}
 
-  # Version-change publishing (ADR 0068): publishes the packages whose manifest
-  # version crates.io lacks and tags a release per version it publishes. This
-  # job alone holds the write scopes; the release and dispatch jobs above keep
-  # their read-only token.
-  publish-pending:
-    name: Publish pending versions
+  # Cargo verification cannot extract an unpublished Core from its temporary
+  # packaging registry under --locked. Publish each dependency level before
+  # verifying packages that rely on it.
+  publish-core:
+    name: Publish Core
     if: github.event_name == 'push' || github.event_name == 'schedule'
-    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@50802ef4c975bdb1e668b94a700d8310f0348e9c
+    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@f90b48f6785c3235b805977da878eba5f9140c92
     permissions:
       contents: write # creates the release tags
       id-token: write # OIDC trusted publishing; no stored registry token.
     with:
       rust-toolchain: "1.97.0"
+      semver-baseline-source: locked-registry
+      cohort-json: '{"hephaestus-core":"0.34.0"}'
+
+  publish-backends:
+    name: Publish Host, WGPU, CUDA, and ROCm
+    needs: publish-core
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@f90b48f6785c3235b805977da878eba5f9140c92
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      rust-toolchain: "1.97.0"
+      semver-baseline-source: locked-registry
+      cohort-json: >-
+        {
+          "hephaestus-host":"0.33.0",
+          "hephaestus-wgpu":"0.34.0",
+          "hephaestus-cuda":"0.34.0",
+          "hephaestus-rocm":"0.34.0"
+        }
+
+  publish-metal:
+    name: Publish Metal
+    needs: publish-backends
+    if: github.event_name == 'push' || github.event_name == 'schedule'
+    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@f90b48f6785c3235b805977da878eba5f9140c92
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      rust-toolchain: "1.97.0"
+      semver-baseline-source: locked-registry
+      cohort-json: '{"hephaestus-metal":"0.34.0"}'
