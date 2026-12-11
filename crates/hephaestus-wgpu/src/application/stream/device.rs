@@ -72,7 +72,9 @@ impl WgpuDevice {
                 binding: prepared.parameter_binding,
                 resource: parameters.as_entire_binding(),
             });
-            checked_bind_group(self, &prepared.pipeline, prepared.label, &entries)?
+            self.scoped_operation(K::LABEL, || {
+                checked_bind_group(self, &prepared.pipeline, prepared.label, &entries)
+            })?
         };
 
         Ok(WgpuBoundDispatch {
