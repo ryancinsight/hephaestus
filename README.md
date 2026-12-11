@@ -348,7 +348,7 @@ The macOS lane also runs the complete `hephaestus-wgpu` suite with
 `WGPU_BACKEND=metal` and both required-device flags set. The integration
 harness acquires `WgpuDevice::try_metal` and asserts Metal adapter identity;
 minimal and default WGPU surfaces retain the same value oracles. This covers
-FFT, runtime-rank fusion, shape/indexing, interpolation, adaptive pooling,
+runtime-rank fusion, shape/indexing, interpolation, adaptive pooling,
 and the remaining WGPU families without extending the retired forwarding
 crate. Changes to WGPU, shared conformance, or the facade trigger this lane.
 Optional native FP64 support is a device capability. Fusion, stateful-update,

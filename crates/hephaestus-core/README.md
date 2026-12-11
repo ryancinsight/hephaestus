@@ -27,10 +27,6 @@ this crate flat.
   compile error.
 - Shared backend-neutral parameter vocabulary: volume ray geometry and
   validation, 2D Laplacian parameters and boundary conditions.
-- Scalar-generic `FftOps` with validated dense split-complex operands, fixed
-  forward/inverse normalization, one const-rank prepared contract for 1D, 2D,
-  and 3D, and a provider-neutral command-stream encoding boundary for composed
-  kernels.
 - Runtime-rank `DynamicStridedView`, `FusedExpression`, and separate
   elementwise/reduction fusion seams. Providers own expression lowering and
   validate borrowed Leto layouts without copying storage.

@@ -73,7 +73,7 @@ jobs:
     with:
       rust-toolchain: "1.97.0"
       semver-baseline-source: locked-registry
-      cohort-json: '{"hephaestus-core":"0.33.0"}'
+      cohort-json: '{"hephaestus-core":"0.34.0"}'
 
   publish-backends:
     name: Publish Host, WGPU, CUDA, and ROCm
@@ -88,10 +88,10 @@ jobs:
       semver-baseline-source: locked-registry
       cohort-json: >-
         {
-          "hephaestus-host":"0.32.0",
-          "hephaestus-wgpu":"0.33.0",
-          "hephaestus-cuda":"0.33.0",
-          "hephaestus-rocm":"0.33.0"
+          "hephaestus-host":"0.33.0",
+          "hephaestus-wgpu":"0.34.0",
+          "hephaestus-cuda":"0.34.0",
+          "hephaestus-rocm":"0.34.0"
         }
 
   publish-metal:
@@ -105,4 +105,4 @@ jobs:
     with:
       rust-toolchain: "1.97.0"
       semver-baseline-source: locked-registry
-      cohort-json: '{"hephaestus-metal":"0.33.0"}'
+      cohort-json: '{"hephaestus-metal":"0.34.0"}'
