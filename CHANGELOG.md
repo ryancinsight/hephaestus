@@ -5,7 +5,7 @@
 ### Breaking
 
 - [major] Core, WGPU, CUDA, ROCm and Metal 0.35.0 and Host 0.34.0 use
-  Eunomia 0.13.0, Aequitas 0.11.0 and Leto and Leto Ops 0.53.0. Their
+  Eunomia 0.13.1, Aequitas 0.11.0 and Leto and Leto Ops 0.53.0. Their
   scalar, quantity and layout types appear in the Hephaestus API, so
   upgrade these providers together; earlier versions are distinct Rust
   types. Hephaestus integer division keeps the WGSL rule of ADR 0061
@@ -19,6 +19,10 @@
   Eunomia feature since 0.12.2; each such crate now enables `derive`.
   Leto Ops 0.52.0 also failed under the narrowed `Complex` bound of
   Eunomia 0.12.2, which Leto Ops 0.53 now states.
+- [patch] Require Eunomia 0.13.1 as the floor, not 0.13.0. Eunomia 0.13.0
+  multiplies complex floats about 19 times slower than 0.13.1, so a
+  consumer resolving 0.13.0 would slow every complex product Hephaestus
+  computes on the host. Eunomia Derive stays at 0.13.0.
 
 ## [Unreleased]
 
