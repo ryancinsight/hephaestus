@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-cuda"
-version = "0.34.0"
+version = "0.35.0"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -26,7 +26,8 @@ decomposition = ["cuda"]
 [dependencies]
 hephaestus-core = { workspace = true }
 leto = { workspace = true }
-eunomia = { workspace = true }
+# `#[derive(Pod, Zeroable)]` is an opt-in Eunomia feature since 0.12.2.
+eunomia = { workspace = true, features = ["derive"] }
 leto-ops = { workspace = true }
 smallvec = { workspace = true }
 themis = { workspace = true }

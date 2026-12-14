@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.35.0] - Unreleased
+
+### Breaking
+
+- [major] Core, WGPU, CUDA, ROCm and Metal 0.35.0 and Host 0.34.0 use
+  Eunomia 0.13.0, Aequitas 0.11.0 and Leto and Leto Ops 0.53.0. Their
+  scalar, quantity and layout types appear in the Hephaestus API, so
+  upgrade these providers together; earlier versions are distinct Rust
+  types. Hephaestus integer division keeps the WGSL rule of ADR 0061
+  (the dividend on a zero divisor) on every backend, including Host.
+
+### Fixed
+
+- [patch] Require Eunomia with a caret again instead of the exact
+  `=0.12.1` pin. The pin covered two gaps. Crates that derive `Pod` and
+  `Zeroable` relied on the derive being always on, but it is an opt-in
+  Eunomia feature since 0.12.2; each such crate now enables `derive`.
+  Leto Ops 0.52.0 also failed under the narrowed `Complex` bound of
+  Eunomia 0.12.2, which Leto Ops 0.53 now states.
+
 ## [Unreleased]
 
 ### Breaking
