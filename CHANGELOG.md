@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- [patch] Require Moirai Executor 0.12.1 instead of 0.12.0. Moirai 0.12.1
+  moves onto Mnemosyne Memory 0.11, so the graph carries a single Mnemosyne
+  Memory 0.11 instead of 0.10.2 beside 0.11.0. Moirai Sync stays at 0.12.0:
+  it has no 0.12.1 release and does not depend on Mnemosyne.
+
 ## [0.35.0] - Unreleased
 
 ### Breaking
