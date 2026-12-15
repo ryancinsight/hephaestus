@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## hephaestus-wgpu [0.35.1] - Unreleased
 
 ### Changed
 
@@ -9,7 +9,7 @@
   Memory 0.11 instead of 0.10.2 beside 0.11.0. Moirai Sync stays at 0.12.0:
   it has no 0.12.1 release and does not depend on Mnemosyne.
 
-## [0.35.0] - Unreleased
+## [0.35.0] - 2026-12-14
 
 ### Breaking
 
@@ -33,7 +33,7 @@
   consumer resolving 0.13.0 would slow every complex product Hephaestus
   computes on the host. Eunomia Derive stays at 0.13.0.
 
-## [Unreleased]
+## [0.33.0] - 2026-12-11
 
 ### Breaking
 
@@ -72,7 +72,7 @@
   Typed accelerator quantities use Aequitas 0.5.0. Update callers that
   exchange quantities or array layouts across the provider boundary.
 
-## [0.29.0] - Unreleased
+## [0.29.0] - 2026-11-20
 
 ### Breaking
 
@@ -100,7 +100,7 @@
   storage is unchanged for parameter-block upload, and CFL analysis
   stays caller-side.
 
-## [0.27.0] - Unreleased
+## [0.27.0] - 2026-10-20
 
 ### Added
 
@@ -112,7 +112,7 @@
   `hephaestus_conformance::retained_reduction` oracle and one
   conformance test per backend.
 
-## [0.26.0] - Unreleased
+## [0.26.0] - 2026-10-20
 
 ### Added
 
@@ -132,7 +132,7 @@
   to `25k` ULP); musl `log1pf` four-band core for WGSL `log1p`. All 16
   sweeps pass on CUDA and Vulkan; ROCm/HIP shares the C spellings.
 
-## [0.25.0] - Unreleased
+## [0.25.0] - 2026-10-20
 
 ### Added
 
@@ -143,7 +143,7 @@
   the five shared conformance clauses (gather, scatter-add, position-order
   accumulation, both out-of-range rejections).
 
-## [0.24.0] - Unreleased
+## [0.24.0] - 2026-10-20
 
 ### Changed
 
@@ -156,7 +156,7 @@
   per-backend source twins. Consumers rebind to `FusionScalar<CudaC/HipC/Wgsl>`
   (coeus follow-up). WGSL keeps its own generator (separate ABI).
 
-## [0.22.2] - Unreleased
+## [0.22.2] - 2026-10-19
 
 ### Changed
 
@@ -171,7 +171,7 @@
 
 SemVer 2.0.0; pre-1.0 minor bumps may include breaking changes (documented).
 
-## [0.22.0] - Unreleased
+## [0.22.0] - 2026-10-15
 
 ### Breaking
 
@@ -323,6 +323,16 @@ SemVer 2.0.0; pre-1.0 minor bumps may include breaking changes (documented).
   marking the landed CUDA/ROCm/Metal coverage. (Rescued from #427,
   slice 11b.)
 
+### Added
+
+- [minor] Add ROCm and Metal runtime-rank expression fusion over the shared
+  `FusedElementwiseOps`/`FusedReductionOps` seams. `RocmFusionOps` emits HIP
+  C++ through the `HipC` dialect for `f32`/`i32`/`u32`/`f64` (halves join
+  when the dialect gains them); `MetalFusionOps` delegates to the inner WGPU
+  device in WGSL. A new `assert_fusion_contract` conformance suite pins
+  broadcast, reduction, signed-stride, empty-axis, and rejection semantics
+  identically across WGPU, CUDA, ROCm, and Metal.
+
 ## [0.20.4] - 2026-10-13
 
 ### Added
@@ -403,15 +413,7 @@ SemVer 2.0.0; pre-1.0 minor bumps may include breaking changes (documented).
   readbacks on the process-shared device, plus callback deadline/reuse contracts
   and a Loom notification model. The contract harness retains parallel execution.
 
-## Unreleased
-
-- [minor] Add ROCm and Metal runtime-rank expression fusion over the shared
-  `FusedElementwiseOps`/`FusedReductionOps` seams. `RocmFusionOps` emits HIP
-  C++ through the `HipC` dialect for `f32`/`i32`/`u32`/`f64` (halves join
-  when the dialect gains them); `MetalFusionOps` delegates to the inner WGPU
-  device in WGSL. A new `assert_fusion_contract` conformance suite pins
-  broadcast, reduction, signed-stride, empty-axis, and rejection semantics
-  identically across WGPU, CUDA, ROCm, and Metal.
+## [0.20.0] - 2026-10-12
 
 - [minor] **Breaking:** precision-generic stateful updates over one
   `UpdateWidth` seam (ADR 0071). The `*ParametersF64` twins, `update_f64`
@@ -423,6 +425,8 @@ SemVer 2.0.0; pre-1.0 minor bumps may include breaking changes (documented).
   Leto oracle. Five reasoned `allow(unsafe_code)` Pod impls (the Eunomia
   derive rejects generic `repr(C)`) replace the derived twins under
   crate-wide `deny(unsafe_code)`. Checker `type_suffixed_fns` falls 7 -> 0.
+
+## [0.19.1] - 2026-10-05
 
 - [patch] Add the zero-cost `DenseMatrixFunctionOps` role for host-delegated
   `f32` matrix exponential and pseudoinverse, with one shared conformance clause
@@ -604,6 +608,14 @@ SemVer 2.0.0; pre-1.0 minor bumps may include breaking changes (documented).
   the provider-owned operation vocabulary, with exact backend CI recorded at
   the merged default head `b34b507`.
 
+### Fixed
+
+- [patch] Split the provider attention contract's shared download assertion
+  into a dedicated module, restoring the implementation-file size target at
+  merged provider default `4714b8c`.
+
+## [0.19.0] - 2026-08-11
+
 Target release: 0.19.0 (the current workspace version).
 
 ### Added
@@ -612,11 +624,13 @@ Target release: 0.19.0 (the current workspace version).
   WGPU/Metal, CUDA, and ROCm with provider-resident tensors, shared semantic
   preflight, stable forward probabilities, and additive backward gradients.
 
-### Fixed
+- [minor] Metal implements the backend-neutral `ComputeDeviceAcquisition` seam,
+  including Metal-only adapter selection, device-preference ordering, optional
+  feature intersection, required limits, and bounded multi-device enumeration.
+  The shared acquisition and capability types are re-exported from the Metal
+  crate root alongside the existing compute seam.
 
-- [patch] Split the provider attention contract's shared download assertion
-  into a dedicated module, restoring the implementation-file size target at
-  merged provider default `4714b8c`.
+### Fixed
 
 - [patch] WGPU prepared scalar reductions encode empty, singleton-copy, and
   reduction-tree work as mutually exclusive states; direct empty dispatches
@@ -644,6 +658,10 @@ Target release: 0.19.0 (the current workspace version).
 - [patch] WGPU and Metal non-blocked decomposition paths route 16 full-vector
   host readbacks through provider-owned allocation, eliminating the initialized
   host-vector pass that mapped staging immediately overwrote.
+
+## [0.18.0] - 2026-08-02
+
+### Fixed
 
 - [patch] Bind the `moirai` dependency to its `moirai-runtime` registry package
   identity while retaining the `moirai` Rust crate name, add registry versions
@@ -698,12 +716,6 @@ Target release: 0.19.0 (the current workspace version).
   `Laplacian2DParams::new` argument.
 
 ### Added
-
-- [minor] Metal implements the backend-neutral `ComputeDeviceAcquisition` seam,
-  including Metal-only adapter selection, device-preference ordering, optional
-  feature intersection, required limits, and bounded multi-device enumeration.
-  The shared acquisition and capability types are re-exported from the Metal
-  crate root alongside the existing compute seam.
 
 - [minor] `ComputeDevice::download_owned` allocates host-owned transfer results
   behind the provider seam while remaining source-compatible for external
