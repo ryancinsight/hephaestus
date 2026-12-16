@@ -34,58 +34,10 @@
 - Outcome: macOS CI triggers on WGPU, core, conformance, facade, and test-policy
   changes; it runs minimal/default WGPU and existing Metal contracts with Metal
   acquisition and both required-device flags. Existing public APIs remain stable.
-- Evidence: 2026-10-13, aarch64 macOS, Rust 1.95.0, standalone `--locked` graph:
-  151 default WGPU/Metal, 85 minimal, 88 decomposition-only, 85 sparse-only,
-  and 341 core/conformance/host Nextest tests pass with zero skips; strict
-  Clippy, feature/facade checks, four doctests, and warning-denied rustdoc pass.
-  All 191/142/189/147 consolidated cases retain their value or rejection
-  contracts. Unsupported FP64 executes typed rejection before mutation for
-  fusion, stateful updates, and cross-entropy backward. The shared local
-  Hermes/Hephaestus consumer reduces 515 exact dyadic inputs to -37.625 on
-  both native NEON and Metal under Rust 1.97.0.
 - Design: ADR 0047 makes Metal an adapter of WGPU. FFT, fusion, triangular
   masking, cross product, arg-reduction/top-k, interpolation, and adaptive
   pooling therefore use the existing WGPU implementations on Metal.
-- Publication closure: partition upstream decomposition aggregation, WGPU
-  device ownership/lifetimes, and shared CTC dispatch into leaf modules, and
-  replace the old utility modules with identity/tolerance and storage-binding
-  responsibilities. Integrate upstream `cf811ae9`, partition its typed
-  comparison/arithmetic dispatch and host decomposition type/solve utilities,
-  and remove the internal upload-only forwarding function. Mathematical operation order remains unchanged; later
-  conversion closure makes representation boundaries explicit.
-  Implementation-bearing manifests fall from 17 to
-  the recorded 14; utility modules fall from two to zero. See the scoped
-  [design note](docs/verification/macos/design.md).
-- Upstream conversion closure: replace 64 moved casts without exclusions;
-  preserve pointer identity, validated grids, native canary inputs, and Python
-  integers. Reject oversized CUDA count words before dispatch. Three new
-  bit-pattern/reference/boundary tests raise the complete required-Metal
-  workspace run to 780 passing tests; strict Clippy also passes.
-- Hosted calibration closure: replace the empirical precision cuts with
-  operation/precision error envelopes derived from the portable builtin model;
-  preserve every probe value, reported error, and live grade assertion. Exact
-  rational tests prove outward bounds; zero identities and required Metal
-  acquisition reject invalid results and device faults.
-- Python closure: remove the deprecated workspace-wide extension feature that
-  prevents embedded test executables from linking Python. Preserve Maturin's
-  environment-selected extension mode and use PyO3's cdylib build helper. Both
-  Rust tests pass; the WGPU lifecycle executes its three binding clauses, and
-  a real imported extension computes exact add/sum/min/max Metal values without
-  linking the interpreter library. External dependency identities stay fixed.
-- Loader closure: recognize dyld's direct-image missing-path grammar without
-  concealing dependency, invalid-image, or missing-symbol faults. Driver/NVRTC
-  symbol tests select the real macOS system library. Nine loader contracts
-  pass, and required CUDA still rejects absent hardware. The complete locked
-  Rust 1.97.0 workspace passes 777 tests with zero Nextest skips.
-- Conversion closure: replace bare casts throughout fixed/staggered FD
-  conformance, CTC and window metadata, host CTC/FD, prepared-output identity
-  tests, and Metal Laplacian fixtures with checked/lossless/native-precision
-  conversions. Conformance/core/host/ROCm/WGPU counts fall from
-  50/48/37/169/319 to 30/24/19/162/298 under the unchanged budget. Fixture
-  domains, values, tolerances, and operation order retain their contracts.
-- Residual: hosted workflow execution and Intel hardware are unmeasured;
-  the separate forwarding-crate retirement and native-kernel/performance
-  roadmap retain their existing scope. Target version: 0.20.4.
+- History: the resolved `HEPH-MACOS-METAL-CONFORMANCE-1` entry in `gap_audit.md` holds the evidence and the publication, conversion, calibration, Python link and CUDA portability findings; the scoped [design note](docs/verification/macos/design.md) holds the design.
 
 <a id="heph-shape-ops-provider-1"></a>
 
@@ -97,10 +49,10 @@
 - Status: split one op at a time (per ADR 0062's precedent), not one
   `ShapeOps` seam. Delivered: `PadOps` (ADR 0062), `RollOps` (ADR 0069),
   `TriangularOps` (ADR 0070, tril/triu) — all host + wgpu.
-- Triangular residual: CUDA and ROCm implementors plus the
-  `assert_backend_contract` aggregate fold remain tracked scope; host + wgpu
-  delivery does not close those backend obligations. The canonical WGPU
-  implementation also passes the required-device Metal lane (ADR 0047).
+- Triangular residual: CUDA and ROCm implement `TriangularOps` (ADR 0070) with contracts in
+  `crates/hephaestus-{cuda,rocm}/tests/triangular_contracts.rs`; their required-device runs belong to
+  `HEPH-ROLL-F64-GPU-1` and the `assert_backend_contract` fold to `HEPH-BACKEND-CONTRACT-FOLD-1`.
+  The canonical WGPU implementation also passes the required-device Metal lane (ADR 0047).
 - Outcome: cat, split, stack, gather, scatter, index_select, index_put,
   masked_fill, tile, where, sort, and nonzero remain, implemented
   natively on every accelerator backend (no host round-trip), split into
@@ -842,19 +794,13 @@ status ledger that stood here is program history; recover any entry with
 
 <a id="heph-roll-f64-gpu-1"></a>
 
-## HEPH-ROLL-F64-GPU-1 — Run the n-D roll contract at f64 on CUDA/ROCm [patch] — todo
-- milestone: M-compute-contracts.
-- Outcome: the #483 n-D roll contract runs at f64 on CUDA and ROCm devices.
-- Scope: `crates/hephaestus-{cuda,rocm}/tests/roll_contracts.rs` (one line
-  each).
-- Evidence: #483 runs i32+f32 on GPU; `CudaRollOps`/`RocmRollOps` are
-  generic over `DialectScalar` so f64 compiles, but no device was
-  available to verify dispatch.
-- Acceptance: add the f64 lines when a CUDA/ROCm device is at hand and
-  watch them pass; do not land blind.
-- Dependencies: none. Priority P3.
+## HEPH-ROLL-F64-GPU-1 — Record required-device runs of the CUDA/ROCm roll, pad and triangular contracts [patch] — todo
+- priority: verification; milestone: M-compute-contracts; needs: none; basis: `b14a0b751e21f9cefebd884b6bec57c02f98b853`.
+- Outcome: the roll contract at f64 (lines landed in `be6a71bb` in `crates/hephaestus-{cuda,rocm}/tests/roll_contracts.rs`) and the pad and triangular contracts have a required-device result recorded for CUDA and for ROCm.
+- Scope: the v0.33.1 entry of `docs/release/checklist.md`; the hardware jobs of `.github/workflows/{cuda,rocm}.yml` (read).
+- Evidence: these tests return early without a device unless `HEPHAESTUS_{CUDA,ROCM}_REQUIRE_DEVICE` is set, and the hardware jobs run only on `workflow_dispatch` with `run_hardware` (`cuda.yml:86`, `rocm.yml:133`). Relayed from a judge report, not recorded in the repository: the CUDA pad, roll and triangular contracts passed on an RTX 5080 with the variable set; no ROCm device run is recorded. ADR 0070 (lines 67 to 71) records CUDA triangular as verified on RTX 5080 hardware at a source revision it does not name. The earlier text of this item, "#483 runs i32+f32 on GPU", is not established: per a review of #483, its CUDA roll test skips without a device and its body lists no device run.
+- Acceptance: a `workflow_dispatch` run with `run_hardware` of `cuda.yml` and of `rocm.yml` on a master commit descended from the basis concludes `success`, its log shows the three contract tests executing, and the v0.33.1 entry links both runs (`gh run list --workflow cuda.yml --event workflow_dispatch --json conclusion,headSha` shows no run on such a commit today; the newest is from 2026-08-02). A run whose tests returned through the skip arm in milliseconds does not satisfy it.
 - Verification: required-device contract run.
-- Last-update: 2026-10-14.
 
 <a id="heph-backend-contract-fold-1"></a>
 
@@ -957,10 +903,56 @@ status ledger that stood here is program history; recover any entry with
 - needs: none
 - basis: 18476c90391897813c8d42b454067a34ed8aa08a
 - Scope: `crates/hephaestus-wgpu/src/test_support.rs`; the `module_cases_share_process_state` tests in 14 files under `crates/hephaestus-wgpu/src/`; `crates/hephaestus-wgpu/src/infrastructure/device/acquisition.rs`. `.config/nextest.toml` is read, not changed.
-- Observed: in a pre-push tests stage log, `hephaestus-wgpu application::convolution::tests::module_cases_share_process_state` ended `ABORT` after 5.516 s with `code 0xc0000005: Invalid access to memory location. (os error 998)`; 882 of 883 started tests passed and 110 of 993 never ran after nextest cancelled. The log names no adapter, backend or case. In source at the basis: `.config/nextest.toml` already places `hephaestus-wgpu` in test-group `gpu-serial` (max-threads 1), citing this exit code, so one invocation never overlaps GPU tests; a second process on the adapter is outside the group. `run_cases` runs the cases of a test under `catch_unwind` in one process (an access violation is not a panic: the process ends and no case is named), and every device acquisition these tests make builds a new `wgpu::Instance` in `try_default_with_adapter_config` (`acquisition.rs` line 16), reached from `WgpuDevice::try_default`, `try_with_power_preference_and_adapter_config` and `try_with_device_preference_and_required_device_features`. The convolution cases (`convolution/tests.rs` lines 18 to 27), the loss cases (`loss/tests.rs` lines 250 to 258), 15 of the 16 stream cases (`stream/tests/fixtures.rs` lines 85 to 92) and 7 of the 18 `infrastructure/device/tests.rs` cases (two in that file, five in `readback_tests.rs`) each acquire a new device. The FFT cases reuse one device per helper per process from a `static OnceLock` (`fft/tests_seam.rs` lines 15 to 30; `fft/tests_scalar.rs` lines 25 to 66, also used by `fft/scalar_tests/roundtrip.rs`), the one extra acquisition being `tests_seam.rs` line 429. The cases of the other 7 files acquire no device. ADR 0072 (lines 11 to 12) records an f64 `pow` dispatch access violation on an NVIDIA RTX 5080 Vulkan adapter; inference, not observed: that cause differs, since `convolution/tests.rs` contains no f64 text.
-- Reported, unverified: the aborting test passes alone in 3 of 3 runs; a full `-p hephaestus-wgpu` run aborted `stream_setup::module_cases_share_process_state`; a full run on unmodified origin/master aborted two tests (`loss`, `stream`) once, then passed 133 of 133.
-- Prior reports (PR text, not re-run): PR #546 records a 0xc0000005 abort of `stream_setup::module_cases_share_process_state`, its cause not established, and a second full run passing; a comment on PR #548 cites that same abort ("a stream test") and records that it did not recur in its run R4; PR #44 records a CUDA `concurrent_device_acquisition_is_safe` abort with the same code. No board or gap_audit entry for any of them exists at the basis.
+- Observed: in a pre-push tests stage log (relayed; its revision, date, host and path are not recorded here), `hephaestus-wgpu application::convolution::tests::module_cases_share_process_state` ended `ABORT` after 5.516 s with `code 0xc0000005: Invalid access to memory location. (os error 998)`; 882 of 883 started tests passed and 110 of 993 never ran after nextest cancelled. The log names no adapter, backend or case. In source at the basis: `.config/nextest.toml` already places `hephaestus-wgpu` in test-group `gpu-serial` (max-threads 1), citing this exit code, so one invocation never overlaps GPU tests; a second process on the adapter is outside the group. `run_cases` runs the cases of a test under `catch_unwind` in one process (an access violation is not a panic: the process ends and no case is named), and every device acquisition these tests make builds a new `wgpu::Instance` in `try_default_with_adapter_config` (`acquisition.rs` line 16), reached from `WgpuDevice::try_default`, `try_with_power_preference_and_adapter_config` and `try_with_device_preference_and_required_device_features`. The convolution cases (`convolution/tests.rs` lines 18 to 27), the loss cases (`loss/tests.rs` lines 250 to 258), 15 of the 16 stream cases (`stream/tests/fixtures.rs` lines 85 to 92) and 7 of the 18 `infrastructure/device/tests.rs` cases (two in that file, five in `readback_tests.rs`) each acquire a new device. 13 of the 15 FFT cases in `fft/tests_seam.rs`, `fft/tests_scalar.rs` and `fft/scalar_tests/roundtrip.rs` reuse one device per helper per process from a `static OnceLock` (`fft/tests_seam.rs` lines 15 to 30; `fft/tests_scalar.rs` lines 25 to 66, also used by `fft/scalar_tests/roundtrip.rs`), the one extra acquisition being `tests_seam.rs` line 429; `tests_scalar.rs` line 94 and `roundtrip.rs` line 171 acquire none. The cases of the other 7 files acquire no device. ADR 0072 (lines 11 to 12) records an f64 `pow` dispatch access violation on an NVIDIA RTX 5080 Vulkan adapter; inference, not observed: that cause differs, since `convolution/tests.rs` contains no f64 text.
+- Reported, unverified (relayed by the lead agent, not reproduced by the filing sweep): the aborting test passes alone in 3 of 3 runs; a full `-p hephaestus-wgpu` run aborted `stream_setup::module_cases_share_process_state`; a full run on unmodified origin/master aborted two tests (`loss`, `stream`) once, then passed 133 of 133.
+- Prior reports (PR text, not re-run): PR #546 records a 0xc0000005 abort of `stream_setup::module_cases_share_process_state`, its cause not established, and a second full run passing; a comment on PR #548 cites that same abort ("a stream test") and records that it did not recur in its run R4; PR #44 records a CUDA `concurrent_device_acquisition_is_safe` abort with the same code, and a `hephaestus-cuda` entry in `CHANGELOG.md` records that test later passing 1/1 on a live-CUDA host. No board or gap_audit entry for any of them exists at the basis.
 - Hypothesis (unverified): a driver or wgpu fault in repeated per-case Instance and device creation and teardown, made likely by GPU contention from other host processes (builds, peer test runs). The evidence does not exclude a defect in the code under test.
 - Outcome: full `-p hephaestus-wgpu` runs complete without a process abort under host load; the faulting shared state is identified and fixed where it is touched, never by retry, extra serialization, a raised timeout or a smaller workload.
 - Acceptance: at the basis, one stated reproduction (the full `cargo nextest run -p hephaestus-wgpu` invocation, a stated concurrent load, the profile and configuration) aborts with 0xc0000005 in k >= 1 of R runs. With p_L the one-sided 95 percent Clopper-Pearson lower bound on the abort rate (k = 1: p_L = 1 - 0.95^(1/R); R = 3 gives p_L = 0.0170), N = ceil(ln 0.05 / ln(1 - p_L)) >= 1 (176 for k = 1, R = 3). At the fix, N consecutive runs of that same invocation under that same load, profile, test groups, timeouts, retries (0) and test list show zero aborts, and a named regression test that exercises the identified shared state fails at the basis and passes at the fix. The fix adds no retry, extra serialization, harness restructuring that only lowers the rate, raised timeout or smaller workload. A cause outside this repository closes only with the reproduction filed upstream and the mitigation owned by its own item.
-- Next step: reproduce with no profile or retry change: loop `cargo nextest run -p hephaestus-wgpu -E 'test(module_cases_share_process_state)' --no-capture` alone, then beside a second concurrent invocation on the same adapter plus a CPU-saturating build, recording each exit code; measure k and R with the full `cargo nextest run -p hephaestus-wgpu` under that same load, the reproduction used for both p_L and N; have `run_cases` emit each case name through tracing before it runs so the aborting case is named, and record whether aborts fall on the fresh-device cases (convolution, loss, stream) or the cached-device FFT cases, a control for the per-case Instance hypothesis; read the Windows Application Error event (faulting module and offset) or take a minidump; record the adapter and backend; classify the shared state touched.
+- Next step: reproduce with no profile or retry change: loop `cargo nextest run -p hephaestus-wgpu -E 'test(module_cases_share_process_state)' --no-capture` alone, then beside a second concurrent invocation on the same adapter plus a CPU-saturating build, recording each exit code; measure k and R with the full `cargo nextest run -p hephaestus-wgpu` under that same load, the reproduction used for both p_L and N; have `run_cases` emit each case name through tracing before it runs so the aborting case is named, and record whether aborts fall on the fresh-device cases (convolution, loss, stream and the device cases of `infrastructure/device/tests.rs`) or the cached-device FFT cases, a control for the per-case Instance hypothesis; read the Windows Application Error event (faulting module and offset) or take a minidump; record the adapter and backend; classify the shared state touched.
+
+<a id="heph-release-plan-cuda-1"></a>
+## HEPH-RELEASE-PLAN-CUDA-1 — Master's publish plan verifies CUDA 0.33.0 against unreleased Core [patch] — todo
+- priority: correctness; milestone: M-compute-contracts; needs: none; basis: `b14a0b751e21f9cefebd884b6bec57c02f98b853`.
+- Scope: root `Cargo.toml` lines 29 to 33 (workspace dependency versions), `crates/hephaestus-{cuda,rocm}/Cargo.toml`, `Cargo.lock`. The release workflow is read, not changed.
+- Observed (hosted run output, not reproduced locally): the "Crates.io Release" push runs on master fail from `9a440191`, the merge of `27475e80`, which raised CUDA and ROCm to 0.33.0 for SemVer coverage (its message), through the basis; the run at `7be4b357` passed. In run 47309907865 the job "Plan version-change publish", step "Select and verify the pending set", fails package verification of `hephaestus-cuda` with E0432 (`plan_roll_shifts`, `CFamilyConvolutionOps`, `ConvolutionKey` unresolved) and E0407 (`same_device`, `owns_buffer` not members of `DeviceApi`); no other step fails and the log shows no ROCm verification. Derived, not observed: the packaged crate resolves `hephaestus-core` from the registry under the requirement `0.32.0` (`Cargo.toml` line 29), and that release lacks the items CUDA 0.33.0 uses.
+- Outcome: manifest versions equal what release authority has authorized and the pending set verifies. Either CUDA and ROCm return to their last released version until Core publishes the items they use (no authority needed; recommended, since a manifest version changes only in a release commit), or Core releases first (release authority, listed on the release item).
+- Acceptance: `gh run list --workflow "Crates.io Release" --branch master --limit 1 --json conclusion,headSha` reports `success` for a commit descended from the basis, and `git diff <basis>..<fix> -- .github` is empty. Editing the workflow, dropping the verification step or marking it `continue-on-error` fails the second clause.
+- Next step: read the pending set from the plan job, then take the first outcome; a Core release is blocked on release authority.
+
+<a id="heph-host-pad-roll-residuals-1"></a>
+## HEPH-HOST-PAD-ROLL-RESIDUALS-1 — Pin the Host pad and roll paths no test reaches [patch] — todo
+- priority: verification; milestone: M-backend-parity; needs: none; basis: `b14a0b751e21f9cefebd884b6bec57c02f98b853`.
+- Scope: `crates/hephaestus-host/src/{pad,roll}.rs`, `crates/hephaestus-host/tests/contracts/{pad,roll}.rs`, `crates/hephaestus-core/src/domain/roll.rs`, `crates/hephaestus-conformance/src/pad.rs`.
+- Observed (review mutants run on an export, relayed and not re-run here): four mutants pass the whole Host suite: deleting `validate_storage_len` at `pad.rs:51` (aliased or contended output with short storage) and at `roll.rs:51`; `is_injective().unwrap_or(false)` to `true` at `pad.rs:36`; `try_write` forced to `None` at `pad.rs:37`. The last is equivalent in values, so only an allocation count separates the direct path from the snapshot, and no test pins the zero-allocation claim of the v0.33.1 entry in `docs/release/checklist.md` (its probe, one 1,056,784-byte allocation before and none after for a 511x509 f32 input into 514x514, was never committed). `pad.rs:36` also discards an `is_injective` error (Leto overflow) without surfacing it; the snapshot fallback is correct, so this is restraint, not a value defect.
+- Doc drift: `pad.rs:4` and `tests/contracts/pad.rs:3` say the Host delegates to `leto::pad` while its direct path calls `leto::pad_into`; `conformance/src/pad.rs:3-5` calls `leto::pad` "the same function the host reference device delegates to"; `plan_roll_shifts` (`core/src/domain/roll.rs:132`, exported at `core/src/lib.rs:147`) has `# Errors` and no doctest.
+- Outcome: each mutant above fails a named Host test; the direct path's allocation count is tested; the `is_injective` error is propagated or the fallback is justified at the site; the three doc sites state the `pad_into` direct path and the `pad` snapshot; `plan_roll_shifts` carries a runnable `# Examples`.
+- Acceptance: new Host tests, named for the property: short-storage aliased pad and short-storage roll return `DispatchFailed` with the output unchanged; a broadcast output takes the snapshot and yields last-writer values; a counting-allocator test sees zero allocations in the direct path. `cargo nextest run -p hephaestus-host` with each of the four mutants applied fails at least one of them (all four pass today); `cargo test --doc -p hephaestus-core plan_roll_shifts` reports 1 passed (0 matched today) and the example asserts a plan value, not `no_run` or `ignore`; `git grep -n "Delegates straight" -- crates/hephaestus-host/src/pad.rs` is empty.
+- Next step: add the tests one mutant at a time, asserting the error variant and the sentinel readback; put the counting allocator in a test binary of its own so concurrent cases cannot add allocations.
+
+<a id="heph-triangular-clause-1"></a>
+## HEPH-TRIANGULAR-CLAUSE-1 — Triangular masks: exact-float fixture and wide-scalar capability on WGPU [patch] — todo
+- priority: verification; milestone: M-backend-parity; needs: none; basis: `b14a0b751e21f9cefebd884b6bec57c02f98b853`.
+- Scope: `crates/hephaestus-conformance/src/triangular.rs`; `crates/hephaestus-wgpu/src/application/{pad,roll,triangular}_seam.rs`; `crates/hephaestus-{wgpu,metal}/tests/triangular_contracts.rs`.
+- Observed (reading, not run): `TriangularStorage` is implemented for `f32`, `f64`, `i32` and `u32` (`triangular_seam.rs:64-67`) and `WgpuTriangularOps` accepts each (`:234-236`) with no `ShaderF64` check, while the convolution, loss, window and stateful-update seams refuse `f64` without it (`convolution/seam.rs:42`, `loss/seam.rs:279`, `window/mod.rs:38`, `stateful_update.rs:251`); `pad_seam.rs` and `roll_seam.rs` bound only `DialectScalar<Wgsl> + Pod`. WGPU and Metal run the strided clause at `i32` and `f32` only (`wgpu/tests/triangular_contracts.rs`, `metal/tests/triangular_contracts.rs:12-13`). `assert_triangular_strided_contract` (`triangular.rs:17-30`) uses the integers 1 to 6, 9 and -9, so a float path that truncates through `i32` still passes. Hypothesis, unverified: `f64` on a device without `SHADER_F64` fails at pipeline creation, as the canary probe documents for its own routine (`canary/probe.rs:280`).
+- Outcome: the WGPU seams (Metal reuses them, ADR 0047) refuse `f64` before any mutation with a typed `InvalidConfiguration` naming `ShaderF64` when the device lacks it, and run it under the strided clause where it has it; the float fixture carries values an integer round trip changes, and the integer instantiation keeps integer values.
+- Acceptance: (1) on a default `WgpuDevice` (no feature requested) `triangular_into` at `f64` returns that error and a sentinel output reads back unchanged, in a test named for the property, not the type; no such test exists today. (2) A test-local `TriangularOps` wrapper over `HostTriangularOps` that stores each element through `i32` fails `assert_triangular_strided_contract` at `f32` and at `f64` while the Host passes both; the wrapper passes both today. Fixing one scalar, or adding a fractional value only to the `f32` instantiation, fails (2).
+- Next step: probe pad, roll and triangular at `f64` on a default device to record the real outcome, then add the refusal where the probe shows an untyped failure.
+
+<a id="heph-wgpu-contracts-slow-1"></a>
+## HEPH-WGPU-CONTRACTS-SLOW-1 — The hosted WGPU contract harness crosses the 30 s slow limit [patch] — todo
+- priority: tightening; milestone: M-compute-contracts; needs: none; basis: `b14a0b751e21f9cefebd884b6bec57c02f98b853`.
+- Scope: `crates/hephaestus-wgpu/tests/contracts.rs`, `crates/hephaestus-wgpu/tests/contract_case_registry.rs` and the seam code the slowest cases exercise. `.config/nextest.toml` is read, not changed.
+- Observed (hosted job logs on a software-Vulkan runner, not reproduced here): in the "WGPU feature and software-adapter contracts" job, `hephaestus-wgpu::contracts integration_contract_cases_share_process_devices` is flagged SLOW (over 30 s) and passes in 34.308 s in run 47309906514 (master at the basis) and 31.428 s in run 47306725693 (master at `b5231b44`); a review recorded 32.9 s and 45.1 s on two earlier runs. `.config/nextest.toml` line 8 terminates a test at two 30 s periods. One test runs every registered contract case in one process (`contracts.rs` header), so its time is the sum and no per-case time is recorded.
+- Outcome: per-case durations are recorded under tracing and the dominant cases are optimised where they spend time; only if the irreducible sum still exceeds 30 s is the registry partitioned by seam family with the case list unchanged. No profile edit, retry, removed case or reduced workload.
+- Acceptance: on a master commit descended from the basis the hosted "WGPU Backend" job log contains no `SLOW` line (the latest two runs each contain one); `git diff <basis>..<fix> -- .config/nextest.toml` is empty; every case registered in `contract_case_registry.rs` at the basis is still registered and the job's test count stays at least 133. A raised `slow-timeout`, a deleted case or a shrunken fixture fails the second or third clause.
+- Next step: add a span per registry case (the case-name tracing of `HEPH-WGPU-TEST-ABORT-1` serves both) and read the durations from one hosted run.
+
+<a id="heph-v0330-closure-1"></a>
+## HEPH-V0330-CLOSURE-1 — Close the v0.33.0 checklist entry on its hosted lanes [patch] — todo
+- priority: verification; milestone: M-backend-parity; needs: none; basis: `b14a0b751e21f9cefebd884b6bec57c02f98b853`.
+- Scope: the v0.33.0 entry of `docs/release/checklist.md` (line 58) only; `docs/release/sprints.md` is read.
+- Observed: the entry stays unticked with "Close after the software Vulkan and native Metal lanes confirm the same clause". WGPU Backend run 47241276144 and Metal Backend run 47241276047 are `success` at `a623311f`, which is on master and whose `crates/hephaestus-conformance/src/pad.rs` holds the padded-output clause (line 54); the master push runs of both workflows at the basis are `success` (runs 47309906514 and 47309906555). No board item or checklist line owns the tick.
+- Outcome: the entry is ticked with the run URLs of lanes that executed that clause.
+- Acceptance: `git show origin/master:docs/release/checklist.md` holds `- [x] **v0.33.0**` (no match today), and each cited run's `gh run view <id> --json conclusion,headSha` reports `success` with a `headSha` that `git merge-base --is-ancestor` places on master and whose `crates/hephaestus-conformance/src/pad.rs` contains the padded-output clause. A run of a commit before the clause fails the last clause.
+- Next step: confirm the lanes ran the clause's test at `a623311f`, then tick the entry with the run links.
