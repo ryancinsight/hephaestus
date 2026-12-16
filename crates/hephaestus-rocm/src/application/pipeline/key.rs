@@ -203,8 +203,8 @@ pub(crate) enum PipelineKey {
     },
     AdaptivePooling {
         scalar: TypeId,
-        width: u32,
         maximum: bool,
+        wide_windows: bool,
     },
     ArgReduce {
         scalar: TypeId,
