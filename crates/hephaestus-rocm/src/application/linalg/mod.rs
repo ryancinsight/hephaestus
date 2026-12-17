@@ -10,6 +10,7 @@
 //! thread per logical element.
 
 mod batched_matmul;
+mod empty_product;
 mod kron;
 mod layout;
 mod matmul;
