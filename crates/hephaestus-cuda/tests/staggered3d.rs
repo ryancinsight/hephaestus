@@ -9,6 +9,7 @@
 //! The shared conformance clauses run beside the differential, so the CUDA
 //! backend answers the same three oracles the WGPU backend does.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_conformance::assert_staggered_3d_contract;
 use hephaestus_core::ComputeDevice;
 use hephaestus_cuda::{
@@ -98,7 +99,7 @@ fn params(axis: StaggeredAxis, order: usize, spacing: [f32; 3]) -> Staggered3DPa
         SHAPE[2] as u32,
         axis,
         taps.taps(),
-        spacing,
+        spacing.map(Length::from_base),
     )
     .expect("a grid deeper than the stencil")
 }

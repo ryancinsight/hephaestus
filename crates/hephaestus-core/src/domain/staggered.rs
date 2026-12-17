@@ -37,6 +37,7 @@
 //! Consumers that genuinely need such a grid run it on the CPU backend, where
 //! the contract is unchanged.
 
+use aequitas::systems::si::quantities::{Length, ReciprocalLength};
 use eunomia::{Pod, Zeroable};
 
 use crate::{HephaestusError, Result};
@@ -89,7 +90,7 @@ pub struct Staggered3DParams {
     pub dims_axis: [u32; 4],
     /// `(half_order, 0, 0, 0)`.
     pub order: [u32; 4],
-    /// `(1/dx, 1/dy, 1/dz, 0)`; a dispatch reads only its own axis.
+    /// `(1/dx, 1/dy, 1/dz, 0)` in SI metres⁻¹; a dispatch reads only its own axis.
     pub inv_spacing: [f32; 4],
     /// Derived taps `c_1 … c_4`.
     pub taps_low: [f32; 4],
@@ -104,6 +105,19 @@ impl Staggered3DParams {
     /// `leto_ops::staggered_first_derivative_coefficients`; their count sets
     /// the half-order, so the accuracy order is `2 * taps.len()`.
     ///
+    /// `spacing` is `(dx, dy, dz)` as [`Length`] values. Each lane is reduced
+    /// once to metres before the reciprocal is stored.
+    ///
+    /// A timestep is not a spacing:
+    ///
+    /// ```compile_fail
+    /// use aequitas::systems::si::quantities::Time;
+    /// use hephaestus_core::{Staggered3DParams, StaggeredAxis};
+    ///
+    /// let step = Time::from_base(1.0e-5_f32);
+    /// let _ = Staggered3DParams::new(8, 8, 8, StaggeredAxis::X, &[1.0], [step, step, step]);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`HephaestusError::InvalidConfiguration`] when `taps` is empty,
@@ -117,7 +131,7 @@ impl Staggered3DParams {
         nz: u32,
         axis: StaggeredAxis,
         taps: &[f32],
-        spacing: [f32; 3],
+        spacing: [Length<f32>; 3],
     ) -> Result<Self> {
         let half_order = taps.len();
         if half_order == 0 || half_order > MAX_HALF_ORDER {
@@ -157,6 +171,7 @@ impl Staggered3DParams {
             });
         }
 
+        let spacing = spacing.map(Length::into_base);
         let mut inv_spacing = [0.0_f32; 4];
         for (lane, (value, name)) in inv_spacing
             .iter_mut()
@@ -167,7 +182,9 @@ impl Staggered3DParams {
                     message: format!("staggered {name} must be finite and positive, got {value}"),
                 });
             }
-            *lane = 1.0 / *value;
+            // Same `1/h` parenthesization as the raw metre path. The
+            // reciprocal is a `ReciprocalLength` unwrapped once into the lane.
+            *lane = ReciprocalLength::<f32>::from_base(1.0 / *value).into_base();
         }
 
         let mut lanes = [0.0_f32; 2 * 4];
@@ -322,4 +339,64 @@ pub trait Staggered3DOps<D: crate::ComputeDevice> {
         output: &D::Buffer<f32>,
         params: &Staggered3DParams,
     ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use aequitas::systems::si::{
+        quantities::Length,
+        units::{Meter, Millimeter},
+    };
+
+    use super::*;
+
+    fn metres(values: [f32; 3]) -> [Length<f32>; 3] {
+        values.map(Length::from_base)
+    }
+
+    #[test]
+    fn metre_spacing_keeps_the_raw_reciprocal_bits() {
+        let raw = [0.5_f32, 0.25, 1.0];
+        for value in raw {
+            assert_eq!(
+                Length::<f32>::from_unit::<Meter>(value)
+                    .into_base()
+                    .to_bits(),
+                value.to_bits()
+            );
+        }
+        let params = Staggered3DParams::new(8, 8, 8, StaggeredAxis::X, &[1.0], metres(raw))
+            .expect("metre spacing");
+        let named = Staggered3DParams::new(
+            8,
+            8,
+            8,
+            StaggeredAxis::X,
+            &[1.0],
+            raw.map(Length::from_unit::<Meter>),
+        )
+        .expect("named metres");
+        for (got, want) in params.inv_spacing.into_iter().zip(named.inv_spacing) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        for (got, h) in params.inv_spacing.into_iter().zip(raw) {
+            assert_eq!(got.to_bits(), (1.0 / h).to_bits());
+        }
+        assert_eq!(params.inv_spacing[3].to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn millimetre_spacing_uses_the_reduced_metre() {
+        let spacing = [
+            Length::from_unit::<Millimeter>(500.0),
+            Length::from_unit::<Millimeter>(250.0),
+            Length::from_unit::<Millimeter>(1000.0),
+        ];
+        let params = Staggered3DParams::new(8, 8, 8, StaggeredAxis::Z, &[0.5, -0.1], spacing)
+            .expect("millimetre spacing");
+        for (got, length) in params.inv_spacing.into_iter().zip(spacing) {
+            let h = length.into_base();
+            assert_eq!(got.to_bits(), (1.0 / h).to_bits());
+        }
+    }
 }

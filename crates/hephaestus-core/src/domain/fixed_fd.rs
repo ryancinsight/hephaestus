@@ -39,6 +39,7 @@
 //! latter takes a Rust closure, which has no device spelling. The portable
 //! core — the per-axis sweeps — is what this seam covers.
 
+use aequitas::systems::si::quantities::{Length, ReciprocalLength};
 use eunomia::{Pod, Zeroable};
 
 use crate::{HephaestusError, Result, StaggeredAxis};
@@ -100,16 +101,34 @@ pub struct FixedFd3DParams {
     pub dims_axis: [u32; 4],
     /// `(scheme_discriminant, 0, 0, 0)`.
     pub scheme: [u32; 4],
-    /// `(1/h, 1/2h, 1/12h, 1/60h)` for the differentiated axis.
+    /// `(1/h, 1/2h, 1/12h, 1/60h)` for the differentiated axis, in SI metres⁻¹.
     pub scales: [f32; 4],
 }
 
 impl FixedFd3DParams {
     /// Build a validated parameter block.
     ///
-    /// `spacing` is `(dx, dy, dz)`; every lane must be finite and positive,
-    /// matching the provider constructor, while only the differentiated
-    /// axis's scales ride in the block.
+    /// `spacing` is `(dx, dy, dz)` as [`Length`] values in any linear unit.
+    /// Each lane is reduced once to metres, then the reciprocal scales are
+    /// formed with the provider's parenthesization. Every lane must be finite
+    /// and positive. Only the differentiated axis's scales ride in the block.
+    ///
+    /// A timestep is not a spacing:
+    ///
+    /// ```compile_fail
+    /// use aequitas::systems::si::quantities::Time;
+    /// use hephaestus_core::{FixedFd3DParams, FixedFd3DScheme, StaggeredAxis};
+    ///
+    /// let step = Time::from_base(1.0e-5_f32);
+    /// let _ = FixedFd3DParams::new(
+    ///     8,
+    ///     8,
+    ///     8,
+    ///     StaggeredAxis::X,
+    ///     FixedFd3DScheme::CentralSecondOrder,
+    ///     [step, step, step],
+    /// );
+    /// ```
     ///
     /// # Errors
     ///
@@ -123,7 +142,7 @@ impl FixedFd3DParams {
         nz: u32,
         axis: StaggeredAxis,
         scheme: FixedFd3DScheme,
-        spacing: [f32; 3],
+        spacing: [Length<f32>; 3],
     ) -> Result<Self> {
         let dims = [nx, ny, nz];
         for (index, extent) in dims.iter().enumerate() {
@@ -144,6 +163,7 @@ impl FixedFd3DParams {
             });
         }
 
+        let spacing = spacing.map(Length::into_base);
         for (value, name) in spacing.iter().zip(["dx", "dy", "dz"]) {
             if !value.is_finite() || *value <= 0.0 {
                 return Err(HephaestusError::InvalidConfiguration {
@@ -152,9 +172,15 @@ impl FixedFd3DParams {
             }
         }
         // The same parenthesization the provider uses, in f32: identical
-        // IEEE operations round identically on host and device.
+        // IEEE operations round identically on host and device. The
+        // reciprocal is a `ReciprocalLength` unwrapped once into the POD lane.
         let h = spacing[axis.index()];
-        let scales = [1.0 / h, 1.0 / (2.0 * h), 1.0 / (12.0 * h), 1.0 / (60.0 * h)];
+        let scales = [
+            per_metre(1.0 / h),
+            per_metre(1.0 / (2.0 * h)),
+            per_metre(1.0 / (12.0 * h)),
+            per_metre(1.0 / (60.0 * h)),
+        ];
 
         let axis_index =
             u32::try_from(axis.index()).map_err(|error| HephaestusError::InvalidConfiguration {
@@ -286,6 +312,11 @@ impl FixedFd3DParams {
             _ => StaggeredAxis::Z,
         }
     }
+}
+
+/// Read a reciprocal already evaluated in SI metres⁻¹.
+fn per_metre(reciprocal: f32) -> f32 {
+    ReciprocalLength::<f32>::from_base(reciprocal).into_base()
 }
 
 fn grid_cells(dims: &[u32], role: &str) -> Result<usize> {

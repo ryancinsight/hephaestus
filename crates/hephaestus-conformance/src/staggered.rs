@@ -14,6 +14,7 @@
 //!   divergence gathers rather than scatters re-derives the transpose, and this
 //!   is the clause that says whether it re-derived it correctly.
 
+use aequitas::systems::si::quantities::Length;
 use eunomia::FloatElement;
 use hephaestus_core::{ComputeDevice, Staggered3DOps, Staggered3DParams, StaggeredAxis};
 use leto_ops::staggered_first_derivative_coefficients;
@@ -49,7 +50,7 @@ fn params(axis: StaggeredAxis, order: usize, spacing: f32) -> Staggered3DParams 
         SHAPE[2],
         axis,
         taps.taps(),
-        [spacing; 3],
+        [Length::from_base(spacing); 3],
     )
     .expect("a grid deeper than the stencil")
 }

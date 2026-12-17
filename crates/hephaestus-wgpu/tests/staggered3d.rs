@@ -15,6 +15,7 @@
 //! and being an adjoint are different claims and a shared derivation mistake
 //! could satisfy the first while failing the second.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_core::ComputeDevice;
 use hephaestus_wgpu::{Staggered3DKernel, Staggered3DParams, StaggeredAxis, WgpuDevice};
 use leto::{Array3, ArrayView3, Layout};
@@ -99,7 +100,7 @@ fn run_device(
         shape[2] as u32,
         axis,
         taps.taps(),
-        spacing,
+        spacing.map(Length::from_base),
     )
     .unwrap();
 
@@ -172,7 +173,7 @@ pub(super) fn staggered_high_order_matches_cpu() {
 pub(super) fn a_field_constant_along_the_axis_has_no_device_gradient() {
     for axis in [StaggeredAxis::X, StaggeredAxis::Y, StaggeredAxis::Z] {
         let values = vec![2.75_f32; SHAPE[0] * SHAPE[1] * SHAPE[2]];
-        let Some(got) = run_device(&values, SHAPE, axis, 4, [1.0, 1.0, 1.0], false) else {
+        let Some(got) = run_device(&values, SHAPE, axis, 4, [1.0; 3], false) else {
             return;
         };
         for (index, value) in got.iter().enumerate() {
@@ -216,11 +217,27 @@ pub(super) fn a_grid_thinner_than_the_stencil_is_rejected() {
     let taps = staggered_first_derivative_coefficients::<f32>(3).unwrap();
     // Order six needs six cells on the swept axis; give it five.
     assert!(
-        Staggered3DParams::new(5, 8, 8, StaggeredAxis::X, taps.taps(), [1.0, 1.0, 1.0]).is_err()
+        Staggered3DParams::new(
+            5,
+            8,
+            8,
+            StaggeredAxis::X,
+            taps.taps(),
+            [Length::from_base(1.0); 3]
+        )
+        .is_err()
     );
     // The same grid is fine on an axis that is deep enough.
     assert!(
-        Staggered3DParams::new(5, 8, 8, StaggeredAxis::Y, taps.taps(), [1.0, 1.0, 1.0]).is_ok()
+        Staggered3DParams::new(
+            5,
+            8,
+            8,
+            StaggeredAxis::Y,
+            taps.taps(),
+            [Length::from_base(1.0); 3]
+        )
+        .is_ok()
     );
 }
 
@@ -229,8 +246,15 @@ pub(super) fn storage_length_mismatch_is_rejected_before_launch() {
         return;
     };
     let taps = staggered_first_derivative_coefficients::<f32>(1).unwrap();
-    let params =
-        Staggered3DParams::new(4, 4, 4, StaggeredAxis::Z, taps.taps(), [1.0, 1.0, 1.0]).unwrap();
+    let params = Staggered3DParams::new(
+        4,
+        4,
+        4,
+        StaggeredAxis::Z,
+        taps.taps(),
+        [Length::from_base(1.0); 3],
+    )
+    .unwrap();
     let input = device.upload(&vec![0.0_f32; 63]).unwrap();
     let output = device.alloc_zeroed::<f32>(64).unwrap();
     let kernel = Staggered3DKernel::new(&device).unwrap();
