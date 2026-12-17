@@ -12,42 +12,21 @@
 
 use std::any::TypeId;
 
-use eunomia::{Pod, Zeroable};
+use eunomia::Pod;
+use hephaestus_core::domain::roll::RollDeviceMeta;
 use hephaestus_core::{
-    BlockWidth, DialectScalar, HephaestusError, Result, RollOps, StridedView, Wgsl,
+    BlockWidth, DialectScalar, HephaestusError, Result, RollOps, StridedView, Wgsl, map_layout_err,
 };
 
 use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{cached_pipeline, encode_compute_pass, workgroups};
-use crate::application::strided::{
-    MAX_STRIDED_RANK, map_layout_err, pad_shape, pad_strides, to_u32,
-};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
-/// WGSL `RollMeta` uniform: rank-8 padded output shape, input and output
-/// strides, per-axis effective back-shifts, and `[input_offset,
-/// output_offset, len, _]`.
-///
-/// Each back-shift is already reduced modulo its dim extent, so the kernel
-/// subtracts without underflow; unrolled lanes hold zero. Shapes pack
-/// leading ones, so the operation rank occupies the trailing lanes.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct RollMeta {
-    out_shape: [u32; 8],
-    in_strides: [i32; 8],
-    out_strides: [i32; 8],
-    back_shifts: [u32; 8],
-    offsets: [u32; 4],
-}
-
-const _: () = assert!(core::mem::size_of::<RollMeta>() == 144);
-
-const WGSL_ROLL_META: &str = r"struct RollMeta {
-    out_shape: array<vec4<u32>, 2>,
-    in_strides: array<vec4<i32>, 2>,
-    out_strides: array<vec4<i32>, 2>,
+const WGSL_ROLL_META: &str = r"struct RollDeviceMeta {
+    shape: array<vec4<u32>, 2>,
+    input_strides: array<vec4<u32>, 2>,
+    output_strides: array<vec4<u32>, 2>,
     back_shifts: array<vec4<u32>, 2>,
     offsets: vec4<u32>,
 }
@@ -56,7 +35,7 @@ const WGSL_ROLL_META: &str = r"struct RollMeta {
 fn roll_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
         r#"{meta}
-@group(0) @binding(0) var<uniform> rmeta: RollMeta;
+@group(0) @binding(0) var<uniform> rmeta: RollDeviceMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
 
@@ -67,14 +46,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         return;
     }}
     var rem = i;
-    var in_off = i32(rmeta.offsets.x);
-    var out_off = i32(rmeta.offsets.y);
-    for (var p: i32 = 7; p >= 0; p = p - 1) {{
-        let group = p / 4;
-        let lane = p % 4;
-        let out_dim = rmeta.out_shape[group][lane];
-        let c = rem % out_dim;
-        rem = rem / out_dim;
+    var in_off = rmeta.offsets.x;
+    var out_off = rmeta.offsets.y;
+    let reversed = rmeta.offsets.w;
+    for (var axis = 8u; axis > 0u; axis -= 1u) {{
+        let p = axis - 1u;
+        let group = p / 4u;
+        let lane = p % 4u;
+        let extent = rmeta.shape[group][lane];
+        let c = rem % extent;
+        rem = rem / extent;
         // Input and output share shape, so the output extent is the roll
         // modulus; the back-shift is already reduced below it.
         let back = rmeta.back_shifts[group][lane];
@@ -82,12 +63,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if (c >= back) {{
             src_c = c - back;
         }} else {{
-            src_c = out_dim - (back - c);
+            src_c = extent - (back - c);
         }}
-        in_off = in_off + i32(src_c) * rmeta.in_strides[group][lane];
-        out_off = out_off + i32(c) * rmeta.out_strides[group][lane];
+        let in_c = select(src_c, extent - 1u - src_c, (reversed & (1u << p)) != 0u);
+        let out_c = select(c, extent - 1u - c, (reversed & (1u << (p + 8u))) != 0u);
+        in_off += in_c * rmeta.input_strides[group][lane];
+        out_off += out_c * rmeta.output_strides[group][lane];
     }}
-    out[u32(out_off)] = input[u32(in_off)];
+    out[out_off] = input[in_off];
 }}
 "#,
         meta = WGSL_ROLL_META,
@@ -138,19 +121,9 @@ pub fn roll_into<T, const N: usize>(
 where
     T: DialectScalar<Wgsl> + Pod,
 {
-    const {
-        assert!(N <= MAX_STRIDED_RANK, "roll dispatch supports rank <= 8");
-    }
-
-    let shifts = hephaestus_core::plan_roll_shifts(
-        input.layout.shape(),
-        shifts,
-        dims,
-        output.layout.shape(),
-    )?;
-
     let in_layout = input.layout;
     let out_layout = output.layout;
+    let meta = RollDeviceMeta::plan(in_layout, out_layout, shifts, dims)?;
     in_layout
         .validate_storage_len(input.buffer.len)
         .map_err(map_layout_err)?;
@@ -167,35 +140,9 @@ where
             message: "roll output buffer must not alias the input buffer".to_string(),
         });
     }
-    let len = out_layout.checked_size().map_err(map_layout_err)?;
-    if len == 0 {
-        // Every extent is nonzero below this point, so no back-shift
-        // normalizes against a zero modulus.
+    let Some(meta) = meta else {
         return Ok(());
-    }
-
-    let mut back_shifts = [0u32; 8];
-    for (d, shift) in shifts.into_iter().enumerate() {
-        back_shifts[8 - N + d] = to_u32(shift, "roll back-shift")?;
-    }
-
-    let meta = RollMeta {
-        out_shape: pad_shape(out_layout.shape())?,
-        in_strides: pad_strides(in_layout.strides())?,
-        out_strides: pad_strides(out_layout.strides())?,
-        back_shifts,
-        offsets: [
-            to_u32(in_layout.offset(), "input offset")?,
-            to_u32(out_layout.offset(), "output offset")?,
-            to_u32(len, "dispatch size")?,
-            0,
-        ],
     };
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<RollMeta>(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
     let pipeline = cached_pipeline(
         device,
         (
@@ -206,8 +153,29 @@ where
         "hephaestus-roll",
         || roll_shader::<T>(block_width),
     );
+    dispatch_roll(
+        device,
+        &pipeline,
+        &meta,
+        input.buffer,
+        output.buffer,
+        block_width,
+    )
+}
 
-    let groups = workgroups(len, block_width)?;
+fn dispatch_roll<T: Pod>(
+    device: &WgpuDevice,
+    pipeline: &wgpu::ComputePipeline,
+    meta: &RollDeviceMeta,
+    input: &WgpuBuffer<T>,
+    output: &WgpuBuffer<T>,
+    block_width: BlockWidth,
+) -> Result<()> {
+    let groups = workgroups(meta.dispatch_len() as usize, block_width)?;
+    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<RollDeviceMeta>(1)?)?;
+    device
+        .queue()
+        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(meta));
 
     let mut entries = BindGroupEntries::with_capacity(3);
     entries.push(wgpu::BindGroupEntry {
@@ -216,11 +184,11 @@ where
     });
     entries.push(wgpu::BindGroupEntry {
         binding: 1,
-        resource: input.buffer.buffer.as_entire_binding(),
+        resource: input.buffer.as_entire_binding(),
     });
     entries.push(wgpu::BindGroupEntry {
         binding: 2,
-        resource: output.buffer.buffer.as_entire_binding(),
+        resource: output.buffer.as_entire_binding(),
     });
     let bind_group = device
         .inner()
@@ -237,7 +205,7 @@ where
         });
     encode_compute_pass(
         &mut encoder,
-        &pipeline,
+        pipeline,
         &bind_group,
         groups,
         "hephaestus-roll",
@@ -246,12 +214,56 @@ where
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
     use super::*;
+    use hephaestus_conformance::roll::{assert_roll_address_contract, roll_address_probe_source};
+    use hephaestus_core::ComputeDevice;
+
+    struct AddressProbe;
 
     #[test]
-    fn roll_meta_matches_the_wgsl_uniform_layout() {
-        assert_eq!(core::mem::size_of::<RollMeta>(), 144);
+    fn roll_preserves_unsigned_physical_addresses() {
+        let require_metal = std::env::var_os("HEPHAESTUS_METAL_REQUIRE_DEVICE").is_some();
+        let acquired = if require_metal {
+            WgpuDevice::try_metal("roll address probe")
+        } else {
+            WgpuDevice::try_default("roll address probe")
+        };
+        let device = match acquired {
+            Ok(device) => device,
+            Err(error @ HephaestusError::AdapterUnavailable { .. })
+                if !require_metal
+                    && std::env::var_os("HEPHAESTUS_WGPU_REQUIRE_DEVICE").is_none() =>
+            {
+                eprintln!("skip roll address probe: {error}");
+                return;
+            }
+            Err(error) => panic!("roll address probe requires a device: {error}"),
+        };
+        let width = BlockWidth::DEFAULT;
+        let pipeline = cached_pipeline(
+            &device,
+            (
+                TypeId::of::<AddressProbe>(),
+                TypeId::of::<u32>(),
+                width.get(),
+            ),
+            "roll address probe",
+            || roll_address_probe_source(&roll_shader::<u32>(width)),
+        );
+        let input = device.upload(&[0_u32]).expect("dummy input");
+        assert_roll_address_contract(|meta| {
+            let output = device
+                .upload(&[0xdead_beefu32; 8])
+                .expect("poison probe output");
+            dispatch_roll(&device, &pipeline, meta, &input, &output, width)
+                .expect("dispatch probe");
+            let mut actual = [0; 8];
+            device
+                .download(&output, &mut actual)
+                .expect("download probe");
+            actual
+        });
     }
 }

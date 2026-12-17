@@ -23,6 +23,10 @@ use super::device::ComputeDevice;
 use super::error::{HephaestusError, Result};
 use super::view::StridedView;
 
+mod device;
+
+pub use device::{RollDeviceMeta, roll_c_source};
+
 /// Device-neutral n-D circular shift.
 ///
 /// Implementors are zero-sized per-backend markers, so a bound of
