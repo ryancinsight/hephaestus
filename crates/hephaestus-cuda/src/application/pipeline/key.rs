@@ -32,13 +32,8 @@ pub(crate) enum PipelineKey {
     AxisReduction {
         op: TypeId,
         scalar: TypeId,
-        axis: usize,
-        width: u32,
-    },
-    MeanAxis {
-        scalar: TypeId,
-        axis: usize,
-        width: u32,
+        block_width: Option<u32>,
+        mean: bool,
     },
     AxisScan {
         marker: TypeId,
