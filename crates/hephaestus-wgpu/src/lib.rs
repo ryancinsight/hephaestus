@@ -134,7 +134,7 @@ pub use application::topk_seam::WgpuTopKOps;
 pub use application::triangular_seam::{TriangularStorage, WgpuTriangularOps};
 pub use application::vector::{WgpuPreparedDot, WgpuPreparedNorm, WgpuVectorOps};
 pub use application::volume::{
-    FieldGeometry, RAY_STRIDE, WgpuRayIntegralOps, ray_line_integrals, ray_line_integrals_into,
+    FieldGeometry, RAY_STRIDE, Ray, WgpuRayIntegralOps, ray_line_integrals, ray_line_integrals_into,
 };
 pub use application::where_seam::{WgpuWhereOps, where_into};
 pub use application::window::{

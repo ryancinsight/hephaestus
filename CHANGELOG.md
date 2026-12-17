@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.36.0] - Unreleased
+
+### Breaking
+
+- [major] Volume ray integrals take aequitas lengths. `FieldGeometry::new`
+  accepts an origin and a spacing of `[Length<f32>; 3]`, `Ray::new` packs a
+  length origin with a dimensionless direction, and the march `step` on
+  `validate_ray_line_integrals`, `RayIntegralOps`, and the host, WGPU, CUDA,
+  ROCm, and Metal entry points is `Length<f32>`. Values are reduced once to
+  metres; the packed parameter block and ray lanes stay `f32`. Origin is a
+  position, so it remains `Length` until aequitas#212. Core, WGPU, CUDA,
+  ROCm, and Metal are 0.36.0. Host is 0.35.0. Callers that built
+  `FieldGeometry` with a struct literal, or that passed a raw `f32` step,
+  construct `Length` values instead.
+
 ## hephaestus-wgpu [0.35.1] - Unreleased
 
 ### Changed

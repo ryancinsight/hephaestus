@@ -9,7 +9,7 @@ dependency edge.
 
 Conceptually, **Hephaestus is to the GPU what [`leto`](../leto) is to the CPU**. Much like `leto` serves as the non-differentiable CPU array vocabulary, `hephaestus` serves as the shared GPU buffer and compute substrate. It decouples high-level packages (such as `apollo` spectral transforms and `coeus` tensor backends) so they can share device contexts and memory allocations without direct dependencies, mirroring the role of **CuPy** in the Python (NumPy/SciPy) ecosystem.
 
-Hephaestus 0.35 follows Eunomia 0.13, Aequitas 0.11, and Leto 0.53 layouts.
+Hephaestus 0.36 follows Eunomia 0.13, Aequitas 0.11, and Leto 0.53 layouts.
 Update those dependencies together when passing their values to Hephaestus.
 The registry release provides core, host, WGPU, CUDA, ROCm, and Metal.
 
@@ -21,8 +21,8 @@ kernels are forged for accelerator hardware.
 ## Install a backend
 
 ```toml
-hephaestus-core = "0.35.0"
-hephaestus-wgpu = "0.35.0"
+hephaestus-core = "0.36.0"
+hephaestus-wgpu = "0.36.0"
 ```
 
 Use `hephaestus-core` by itself for device contracts. Choose
@@ -142,8 +142,10 @@ register each package's Trusted Publisher with that environment.
   ROCm linkage and returns a typed
   unavailable-device error instead of falling back to WGPU or CPU.
 - The volume ray-integral contract is backend-neutral: `FieldGeometry` and
-  `RAY_STRIDE` live in `hephaestus-core`; WGPU, CUDA, and ROCm keep the field
-  and packed rays on their selected device, while Metal delegates through its
+  `RAY_STRIDE` live in `hephaestus-core`. Origins, spacings, and the march
+  step are aequitas `Length<f32>` values, reduced once to metres before the
+  `f32` device parameter block. WGPU, CUDA, and ROCm keep the field and
+  packed rays on their selected device, while Metal delegates through its
   native Metal-selected WGPU device. All providers share the same validation
   and midpoint/trilinear value contract.
 - The 2D Laplacian stencil contract is backend-neutral:

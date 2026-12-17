@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-rocm"
-version = "0.35.0"
+version = "0.36.0"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -18,6 +18,7 @@ decomposition = []
 
 [dependencies]
 hephaestus-core = { workspace = true }
+aequitas = { workspace = true }
 smallvec = { workspace = true }
 themis = { workspace = true }
 leto = { workspace = true }
@@ -28,7 +29,6 @@ cubecl-hip-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 hephaestus-conformance = { workspace = true }
-aequitas = { workspace = true }
 
 [lints]
 workspace = true

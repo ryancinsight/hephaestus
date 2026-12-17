@@ -110,7 +110,8 @@ pub use application::topk_seam::MetalTopKOps;
 pub use application::triangular_seam::MetalTriangularOps;
 pub use application::vector::{MetalPreparedDot, MetalPreparedNorm, MetalVectorOps};
 pub use application::volume::{
-    FieldGeometry, MetalRayIntegralOps, RAY_STRIDE, ray_line_integrals, ray_line_integrals_into,
+    FieldGeometry, MetalRayIntegralOps, RAY_STRIDE, Ray, ray_line_integrals,
+    ray_line_integrals_into,
 };
 pub use application::where_seam::MetalWhereOps;
 pub use application::window::{MetalPoolingOps, MetalSlidingWindowOps};

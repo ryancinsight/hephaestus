@@ -150,7 +150,7 @@ pub use application::vector::{
     CudaVectorOps, PreparedDot as CudaPreparedDot, PreparedL2Norm as CudaPreparedNorm,
 };
 pub use application::volume::{
-    CudaRayIntegralOps, FieldGeometry, RAY_STRIDE, ray_line_integrals, ray_line_integrals_into,
+    CudaRayIntegralOps, FieldGeometry, RAY_STRIDE, Ray, ray_line_integrals, ray_line_integrals_into,
 };
 pub use application::where_seam::CudaWhereOps;
 pub use application::window::{CudaPoolingOps, CudaSlidingWindowOps};

@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-metal"
-version = "0.35.0"
+version = "0.36.0"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -21,6 +21,7 @@ decomposition = []
 
 [dependencies]
 hephaestus-core = { workspace = true }
+aequitas = { workspace = true }
 hephaestus-wgpu = { workspace = true }
 leto = { workspace = true }
 # `#[derive(Pod, Zeroable)]` is an opt-in Eunomia feature since 0.12.2.
@@ -31,7 +32,6 @@ themis = { workspace = true }
 [dev-dependencies]
 hephaestus-conformance = { workspace = true }
 leto-ops = { workspace = true }
-aequitas = { workspace = true }
 
 [lints]
 workspace = true

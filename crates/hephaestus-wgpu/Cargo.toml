@@ -1,7 +1,7 @@
 [package]
 name = "hephaestus-wgpu"
 autotests = false
-version = "0.35.1"
+version = "0.36.0"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -23,6 +23,7 @@ sparse = ["dep:leto-ops"]
 
 [dependencies]
 hephaestus-core = { workspace = true }
+aequitas = { workspace = true }
 leto = { workspace = true }
 # `#[derive(Pod, Zeroable)]` is an opt-in Eunomia feature since 0.12.2.
 eunomia = { workspace = true, features = ["derive"] }
@@ -44,7 +45,6 @@ criterion = { workspace = true }
 pollster = { workspace = true }
 leto-ops = { workspace = true }
 loom = { workspace = true }
-aequitas = { workspace = true }
 syn = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

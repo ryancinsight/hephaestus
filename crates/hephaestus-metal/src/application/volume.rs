@@ -1,5 +1,6 @@
 //! Metal volume ray-integral delegation.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, Result, validate_ray_line_integrals,
 };
@@ -8,7 +9,7 @@ use hephaestus_wgpu as wgpu_backend;
 use crate::infrastructure::buffer::MetalBuffer;
 use crate::infrastructure::device::MetalDevice;
 
-pub use hephaestus_core::{FieldGeometry, RAY_STRIDE};
+pub use hephaestus_core::{FieldGeometry, RAY_STRIDE, Ray};
 
 /// Integrate a device-resident field along packed device-resident rays through
 /// the native Metal-selected WGPU device.
@@ -17,7 +18,7 @@ pub fn ray_line_integrals_into(
     field: &MetalBuffer<f32>,
     geometry: FieldGeometry,
     rays: &MetalBuffer<f32>,
-    step: f32,
+    step: Length<f32>,
     out: &MetalBuffer<f32>,
     width: BlockWidth,
 ) -> Result<()> {
@@ -39,7 +40,7 @@ pub fn ray_line_integrals(
     geometry: FieldGeometry,
     rays: &MetalBuffer<f32>,
     n_rays: usize,
-    step: f32,
+    step: Length<f32>,
     width: BlockWidth,
 ) -> Result<MetalBuffer<f32>> {
     validate_ray_line_integrals(field.len(), geometry, rays.len(), n_rays, step)?;
@@ -59,7 +60,7 @@ impl hephaestus_core::RayIntegralOps<MetalDevice> for MetalRayIntegralOps {
         field: &MetalBuffer<f32>,
         geometry: hephaestus_core::FieldGeometry,
         rays: &MetalBuffer<f32>,
-        step: f32,
+        step: Length<f32>,
         out: &MetalBuffer<f32>,
     ) -> hephaestus_core::Result<()> {
         ray_line_integrals_into(
