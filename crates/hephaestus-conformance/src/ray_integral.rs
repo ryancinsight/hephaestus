@@ -17,6 +17,7 @@
 //! inside-origin cases march no more terms than the fine step-dependence
 //! case, so the same bound covers them.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_core::test_support::assert_rejects;
 use hephaestus_core::{ComputeDevice, FieldGeometry, RAY_STRIDE, RayIntegralOps};
 
@@ -25,20 +26,21 @@ const SUM_BOUND: f32 = 1e-4;
 
 /// 9x5x5 field, spacing 2: an 18x10x10 world-unit volume at the origin.
 fn geometry() -> FieldGeometry {
-    FieldGeometry {
-        dims: [9, 5, 5],
-        origin: [0.0, 0.0, 0.0],
-        spacing: [2.0, 2.0, 2.0],
-    }
+    FieldGeometry::new(
+        [9, 5, 5],
+        [Length::from_base(0.0); 3],
+        [Length::from_base(2.0); 3],
+    )
+    .expect("geometry")
 }
 
 /// Build the row-major host field from an index function.
 fn build_field(f: impl Fn(u32, u32, u32) -> f32) -> Vec<f32> {
     let g = geometry();
     let mut host = Vec::new();
-    for ix in 0..g.dims[0] {
-        for iy in 0..g.dims[1] {
-            for iz in 0..g.dims[2] {
+    for ix in 0..g.dims()[0] {
+        for iy in 0..g.dims()[1] {
+            for iz in 0..g.dims()[2] {
                 host.push(f(ix, iy, iz));
             }
         }
@@ -56,8 +58,15 @@ where
     let ray_buf = device.upload(rays).expect("ray upload");
     let n = rays.len() / RAY_STRIDE;
     let out = device.alloc_zeroed::<f32>(n).expect("output alloc");
-    ops.ray_line_integrals_into(device, &field, geometry(), &ray_buf, step, &out)
-        .expect("ray integral dispatch");
+    ops.ray_line_integrals_into(
+        device,
+        &field,
+        geometry(),
+        &ray_buf,
+        Length::from_base(step),
+        &out,
+    )
+    .expect("ray integral dispatch");
     let mut got = vec![0.0f32; n];
     device.download(&out, &mut got).expect("download");
     got
@@ -151,8 +160,14 @@ where
         ])
         .expect("ray upload");
     let short_out = device.upload(&[9.0f32]).expect("output upload");
-    let result =
-        ops.ray_line_integrals_into(device, &field, geometry(), &two_rays, 0.5, &short_out);
+    let result = ops.ray_line_integrals_into(
+        device,
+        &field,
+        geometry(),
+        &two_rays,
+        Length::from_base(0.5),
+        &short_out,
+    );
     assert_rejects(
         &result,
         "host length 12 does not match device buffer length 6",

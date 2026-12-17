@@ -1,5 +1,6 @@
 //! ROCm differential contracts for volume ray integrals.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_core::{BlockWidth, ComputeDevice, DeviceBuffer, HephaestusError};
 use hephaestus_rocm::{
     FieldGeometry, RAY_STRIDE, RocmDevice, ray_line_integrals, ray_line_integrals_into,
@@ -19,11 +20,12 @@ fn device(test: &str) -> Option<RocmDevice> {
 }
 
 fn geometry() -> FieldGeometry {
-    FieldGeometry {
-        dims: [9, 5, 5],
-        origin: [0.0, 0.0, 0.0],
-        spacing: [2.0, 2.0, 2.0],
-    }
+    FieldGeometry::new(
+        [9, 5, 5],
+        [Length::from_base(0.0); 3],
+        [Length::from_base(2.0); 3],
+    )
+    .expect("geometry")
 }
 
 fn constant_field(value: f32) -> Vec<f32> {
@@ -52,7 +54,7 @@ fn read(device: &RocmDevice, host: &[f32], rays: &[f32], step: f32) -> Vec<f32> 
         geometry(),
         &rays,
         count,
-        step,
+        Length::from_base(step),
         BlockWidth::DEFAULT,
     )
     .expect("volume dispatch");
@@ -99,7 +101,7 @@ fn invalid_volume_contracts_are_rejected_before_launch() {
         &field,
         geometry(),
         &rays,
-        0.0,
+        Length::from_base(0.0),
         &output,
         BlockWidth::DEFAULT,
     )
@@ -112,7 +114,7 @@ fn invalid_volume_contracts_are_rejected_before_launch() {
         &field,
         geometry(),
         &wrong_rays,
-        1.0,
+        Length::from_base(1.0),
         &output,
         BlockWidth::DEFAULT,
     )

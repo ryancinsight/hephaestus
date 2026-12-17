@@ -1,5 +1,6 @@
 //! ROCm/HIP volume ray-integral dispatch.
 
+use aequitas::systems::si::quantities::Length;
 use eunomia::{Pod, Zeroable};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, DispatchGrid, MultiStorageKernel, Result,
@@ -10,7 +11,7 @@ use crate::RocmDevice;
 use crate::application::storage_kernel::{RocmMultiStorageKernel, RocmStorageBinding};
 use crate::infrastructure::RocmBuffer;
 
-pub use hephaestus_core::{FieldGeometry, RAY_STRIDE};
+pub use hephaestus_core::{FieldGeometry, RAY_STRIDE, Ray};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -148,7 +149,7 @@ pub fn ray_line_integrals_into(
     field: &RocmBuffer<f32>,
     geometry: FieldGeometry,
     rays: &RocmBuffer<f32>,
-    step: f32,
+    step: Length<f32>,
     out: &RocmBuffer<f32>,
     width: BlockWidth,
 ) -> Result<()> {
@@ -170,19 +171,7 @@ pub fn ray_line_integrals_into(
         1,
     );
     let params = VolumeParams {
-        values: [
-            geometry.dims[0] as f32,
-            geometry.dims[1] as f32,
-            geometry.dims[2] as f32,
-            n_rays as f32,
-            geometry.origin[0],
-            geometry.origin[1],
-            geometry.origin[2],
-            geometry.spacing[0],
-            geometry.spacing[1],
-            geometry.spacing[2],
-            step,
-        ],
+        values: geometry.parameter_lanes(n_rays, step),
     };
     let kernel = RocmMultiStorageKernel::new(
         "hephaestus-volume-ray-integral",
@@ -212,7 +201,7 @@ pub fn ray_line_integrals(
     geometry: FieldGeometry,
     rays: &RocmBuffer<f32>,
     n_rays: usize,
-    step: f32,
+    step: Length<f32>,
     width: BlockWidth,
 ) -> Result<RocmBuffer<f32>> {
     validate_ray_line_integrals(field.len(), geometry, rays.len(), n_rays, step)?;
@@ -232,7 +221,7 @@ impl hephaestus_core::RayIntegralOps<RocmDevice> for RocmRayIntegralOps {
         field: &RocmBuffer<f32>,
         geometry: hephaestus_core::FieldGeometry,
         rays: &RocmBuffer<f32>,
-        step: f32,
+        step: Length<f32>,
         out: &RocmBuffer<f32>,
     ) -> hephaestus_core::Result<()> {
         ray_line_integrals_into(

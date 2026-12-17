@@ -11,6 +11,7 @@
 //! outside the node range contributes zero, as in the kernels, where leto's
 //! interpolation would clamp.
 
+use aequitas::systems::si::quantities::Length;
 use eunomia::FloatElement;
 use eunomia::convert::IntegerTarget;
 use hephaestus_core::{
@@ -33,15 +34,20 @@ pub struct HostRayIntegralOps;
 /// from its origin, so an inside origin starts at `t = 0` and a backward ray
 /// misses. The caller rejects a zero direction before calling: every axis
 /// would divide by zero and an origin on a box face would form `0 * inf`.
-fn chord(origin: [f32; 3], direction: [f32; 3], geometry: &FieldGeometry) -> Option<(f32, f32)> {
+fn chord(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    field_origin: [f32; 3],
+    spacing: [f32; 3],
+    dims: [u32; 3],
+) -> Option<(f32, f32)> {
     let mut enter = f32::NEG_INFINITY;
     let mut exit = f32::INFINITY;
     for axis in 0..3 {
-        let low = geometry.origin[axis];
+        let low = field_origin[axis];
         // `dims - 1` nodes span the box; dims are validated below 2^24, so
         // the conversion is exact (single round-to-nearest, as `as` performs).
-        let high =
-            low + f32::from_integer(i64::from(geometry.dims[axis] - 1)) * geometry.spacing[axis];
+        let high = low + f32::from_integer(i64::from(dims[axis] - 1)) * spacing[axis];
         // An axis-parallel ray divides by zero; the resulting infinities fall
         // out of the min/max below exactly as in the kernels.
         let inverse = 1.0 / direction[axis];
@@ -80,7 +86,7 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
         field: &HostBuffer<f32>,
         geometry: FieldGeometry,
         rays: &HostBuffer<f32>,
-        step: f32,
+        step: Length<f32>,
         out: &HostBuffer<f32>,
     ) -> Result<()> {
         require_disjoint_output(field, rays, out)?;
@@ -88,17 +94,21 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
         let field_cells = field.read();
         let ray_cells = rays.read();
         validate_ray_line_integrals(field_cells.len(), geometry, ray_cells.len(), out_len, step)?;
+        // Metres, read once for the whole march. `into_base` is the stored
+        // metre value; it does not scale a second time.
+        let step = step.into_base();
+        let field_origin = geometry.origin().map(Length::into_base);
+        let spacing = geometry.spacing().map(Length::into_base);
+        let field_dims = geometry.dims();
         let mut dims = [0_usize; 3];
-        for (slot, extent) in dims.iter_mut().zip(geometry.dims) {
+        for (slot, extent) in dims.iter_mut().zip(field_dims) {
             *slot = usize::try_from(extent).map_err(|_| HephaestusError::DispatchFailed {
                 message: format!("volume extent {extent} exceeds usize"),
             })?;
         }
         let layout = Layout::c_contiguous(dims).map_err(map_leto_error)?;
         let volume = ArrayView::try_new(layout, &field_cells).map_err(map_leto_error)?;
-        let last_node = geometry
-            .dims
-            .map(|extent| f32::from_integer(i64::from(extent - 1)));
+        let last_node = field_dims.map(|extent| f32::from_integer(i64::from(extent - 1)));
 
         let mut integrals = Vec::with_capacity(out_len);
         for ray in ray_cells.chunks_exact(RAY_STRIDE) {
@@ -109,7 +119,8 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
                 integrals.push(0.0);
                 continue;
             }
-            let Some((enter, exit)) = chord(origin, direction, &geometry) else {
+            let Some((enter, exit)) = chord(origin, direction, field_origin, spacing, field_dims)
+            else {
                 integrals.push(0.0);
                 continue;
             };
@@ -132,8 +143,7 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
             for index in 0..segments {
                 let t = enter + (f32::from_integer(i64::from(index)) + 0.5) * parameter_step;
                 let node = [0, 1, 2].map(|axis| {
-                    (origin[axis] + direction[axis] * t - geometry.origin[axis])
-                        / geometry.spacing[axis]
+                    (origin[axis] + direction[axis] * t - field_origin[axis]) / spacing[axis]
                 });
                 let inside = node
                     .iter()

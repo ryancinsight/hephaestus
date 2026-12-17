@@ -15,12 +15,14 @@
 //! directions integrate the same world chord. Samples falling outside the node
 //! range after clipping (floating-point boundary rounding) contribute `0`.
 
+use aequitas::systems::si::quantities::Length;
+
 use crate::application::pipeline::{cached_pipeline, workgroups};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 use hephaestus_core::{BlockWidth, ComputeDevice, Result, validate_ray_line_integrals};
 
-pub use hephaestus_core::{FieldGeometry, RAY_STRIDE};
+pub use hephaestus_core::{FieldGeometry, RAY_STRIDE, Ray};
 
 fn shader_source(width: BlockWidth) -> String {
     format!(
@@ -136,13 +138,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// # Errors
 /// [`hephaestus_core::HephaestusError`] if `rays` is not
 /// `out.len × RAY_STRIDE` long, the field length does not match
-/// `geometry.dims`, or dispatch fails.
+/// `geometry.dims()`, or dispatch fails.
 pub fn ray_line_integrals_into(
     device: &WgpuDevice,
     field: &WgpuBuffer<f32>,
     geometry: FieldGeometry,
     rays: &WgpuBuffer<f32>,
-    step: f32,
+    step: Length<f32>,
     out: &WgpuBuffer<f32>,
     width: BlockWidth,
 ) -> Result<()> {
@@ -150,19 +152,7 @@ pub fn ray_line_integrals_into(
     if n_rays == 0 {
         return Ok(());
     }
-    let pf = device.upload(&[
-        geometry.dims[0] as f32,
-        geometry.dims[1] as f32,
-        geometry.dims[2] as f32,
-        n_rays as f32,
-        geometry.origin[0],
-        geometry.origin[1],
-        geometry.origin[2],
-        geometry.spacing[0],
-        geometry.spacing[1],
-        geometry.spacing[2],
-        step,
-    ])?;
+    let pf = device.upload(&geometry.parameter_lanes(n_rays, step))?;
 
     let groups = workgroups(n_rays, width)?;
     let key = (
@@ -244,7 +234,7 @@ pub fn ray_line_integrals(
     geometry: FieldGeometry,
     rays: &WgpuBuffer<f32>,
     n_rays: usize,
-    step: f32,
+    step: Length<f32>,
     width: BlockWidth,
 ) -> Result<WgpuBuffer<f32>> {
     validate_ray_line_integrals(field.len, geometry, rays.len, n_rays, step)?;
@@ -264,7 +254,7 @@ impl hephaestus_core::RayIntegralOps<WgpuDevice> for WgpuRayIntegralOps {
         field: &WgpuBuffer<f32>,
         geometry: hephaestus_core::FieldGeometry,
         rays: &WgpuBuffer<f32>,
-        step: f32,
+        step: Length<f32>,
         out: &WgpuBuffer<f32>,
     ) -> hephaestus_core::Result<()> {
         ray_line_integrals_into(

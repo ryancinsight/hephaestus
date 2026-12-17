@@ -165,7 +165,7 @@ pub use application::vector::{
     PreparedDot as RocmPreparedDot, PreparedL2Norm as RocmPreparedNorm, RocmVectorOps,
 };
 pub use application::volume::{
-    FieldGeometry, RAY_STRIDE, RocmRayIntegralOps, ray_line_integrals, ray_line_integrals_into,
+    FieldGeometry, RAY_STRIDE, Ray, RocmRayIntegralOps, ray_line_integrals, ray_line_integrals_into,
 };
 pub use application::where_seam::RocmWhereOps;
 pub use application::window::{RocmPoolingOps, RocmSlidingWindowOps};

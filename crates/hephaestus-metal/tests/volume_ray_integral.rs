@@ -1,5 +1,6 @@
 //! Metal differential contracts for volume ray integrals.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_core::{BlockWidth, ComputeDevice, DeviceBuffer, HephaestusError};
 use hephaestus_metal::{
     FieldGeometry, MetalDevice, RAY_STRIDE, ray_line_integrals, ray_line_integrals_into,
@@ -19,11 +20,12 @@ fn device(test: &str) -> Option<MetalDevice> {
 }
 
 fn geometry() -> FieldGeometry {
-    FieldGeometry {
-        dims: [9, 5, 5],
-        origin: [0.0, 0.0, 0.0],
-        spacing: [2.0, 2.0, 2.0],
-    }
+    FieldGeometry::new(
+        [9, 5, 5],
+        [Length::from_base(0.0); 3],
+        [Length::from_base(2.0); 3],
+    )
+    .expect("geometry")
 }
 
 fn affine_field() -> Vec<f32> {
@@ -57,7 +59,7 @@ fn uniform_hit_and_miss_match_analytic_chords() {
         geometry(),
         &rays,
         2,
-        0.5,
+        Length::from_base(0.5),
         BlockWidth::DEFAULT,
     )
     .expect("volume dispatch");
@@ -84,7 +86,7 @@ fn affine_field_matches_midpoint_trilinear_reference() {
         geometry(),
         &rays,
         1,
-        1.0,
+        Length::from_base(1.0),
         BlockWidth::DEFAULT,
     )
     .expect("volume dispatch");
@@ -111,7 +113,7 @@ fn empty_ray_batch_returns_empty_output() {
         geometry(),
         &rays,
         0,
-        0.5,
+        Length::from_base(0.5),
         BlockWidth::DEFAULT,
     )
     .expect("empty volume dispatch");
@@ -137,7 +139,7 @@ fn invalid_volume_contracts_are_rejected_before_launch() {
         &field,
         geometry(),
         &rays,
-        0.0,
+        Length::from_base(0.0),
         &output,
         BlockWidth::DEFAULT,
     )
@@ -151,7 +153,7 @@ fn invalid_volume_contracts_are_rejected_before_launch() {
         &field,
         geometry(),
         &wrong_rays,
-        1.0,
+        Length::from_base(1.0),
         &output,
         BlockWidth::DEFAULT,
     )

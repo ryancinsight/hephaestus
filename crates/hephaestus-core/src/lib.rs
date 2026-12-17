@@ -174,6 +174,8 @@ pub use domain::triangular::{
 };
 pub use domain::vector::{DenseVectorOps, RetainedReductions, VectorFactor, VectorScalar};
 pub use domain::view::{DynamicStridedView, StridedOperand, StridedView};
-pub use domain::volume::{FieldGeometry, RAY_STRIDE, RayIntegralOps, validate_ray_line_integrals};
+pub use domain::volume::{
+    FieldGeometry, RAY_STRIDE, Ray, RayIntegralOps, validate_ray_line_integrals,
+};
 pub use domain::where_cond::{WhereOps, validate_where_shape};
 pub use domain::window::WindowPlan;

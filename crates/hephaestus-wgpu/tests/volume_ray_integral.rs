@@ -10,6 +10,7 @@
 //! integrate to zero — the same analytical contracts as a CPU midpoint
 //! ray-marcher, evaluated on the live GPU.
 
+use aequitas::systems::si::quantities::Length;
 use hephaestus_core::{BlockWidth, ComputeDevice};
 use hephaestus_wgpu::{FieldGeometry, RAY_STRIDE, WgpuDevice, ray_line_integrals};
 
@@ -19,19 +20,20 @@ fn device_or_skip() -> Option<WgpuDevice> {
 
 /// 9×5×5 field with 2.0 world spacing → node box [0,16]×[0,8]×[0,8].
 fn geometry() -> FieldGeometry {
-    FieldGeometry {
-        dims: [9, 5, 5],
-        origin: [0.0, 0.0, 0.0],
-        spacing: [2.0, 2.0, 2.0],
-    }
+    FieldGeometry::new(
+        [9, 5, 5],
+        [Length::from_base(0.0); 3],
+        [Length::from_base(2.0); 3],
+    )
+    .expect("geometry")
 }
 
 fn build_field(f: impl Fn(u32, u32, u32) -> f32) -> Vec<f32> {
     let g = geometry();
     let mut host = Vec::new();
-    for ix in 0..g.dims[0] {
-        for iy in 0..g.dims[1] {
-            for iz in 0..g.dims[2] {
+    for ix in 0..g.dims()[0] {
+        for iy in 0..g.dims()[1] {
+            for iz in 0..g.dims()[2] {
                 host.push(f(ix, iy, iz));
             }
         }
@@ -49,7 +51,7 @@ fn run(device: &WgpuDevice, host_field: &[f32], rays: &[f32], step: f32) -> Vec<
         geometry(),
         &ray_buf,
         n,
-        step,
+        Length::from_base(step),
         BlockWidth::DEFAULT,
     )
     .unwrap();
@@ -121,8 +123,10 @@ pub(super) fn oblique_ray_matches_cpu_reference() {
 
     // CPU reference: identical slab clip + midpoint march + trilinear.
     let g = geometry();
+    let origin = g.origin().map(Length::into_base);
+    let spacing = g.spacing().map(Length::into_base);
     let (o, d) = ([-10.0f32, -6.0, 4.0], [inv, inv, 0.0f32]);
-    let bmin = g.origin;
+    let bmin = origin;
     let bmax = [16.0f32, 8.0, 8.0];
     let (mut t_enter, mut t_exit) = (f32::NEG_INFINITY, f32::INFINITY);
     for a in 0..3 {
@@ -137,9 +141,7 @@ pub(super) fn oblique_ray_matches_cpu_reference() {
     let n = ((len / step).ceil() as usize).max(1);
     let actual = len / n as f32;
     let sample = |p: [f32; 3]| -> f32 {
-        let idx: Vec<f32> = (0..3)
-            .map(|a| (p[a] - g.origin[a]) / g.spacing[a])
-            .collect();
+        let idx: Vec<f32> = (0..3).map(|a| (p[a] - origin[a]) / spacing[a]).collect();
         let dims = [9usize, 5, 5];
         for a in 0..3 {
             if idx[a] < 0.0 || idx[a] > (dims[a] - 1) as f32 {
