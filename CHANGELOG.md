@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.38.0] - Unreleased
+
+### Breaking
+
+- [major] FDTD accessors return aequitas quantities. `FdtdMedium::density`
+  is `MassDensity<f32>`, `sound_speed` is `Velocity<f32>`, and
+  `Fdtd3dParams::{dx, dy, dz, dt}` are `Length<f32>` and `Time<f32>`.
+  `FdtdVelocity::new` takes `[Velocity<f32>; 3]` and `components` returns
+  the same; the raw lanes are private and the 16-byte `Pod` layout is
+  unchanged. Core is 0.38.0. Callers that read these accessors as `f32`,
+  including kwavers GPU/CPU equivalence, use the quantity or `into_base`
+  at the kernel boundary.
+
 ## [0.37.0] - Unreleased
 
 ### Breaking

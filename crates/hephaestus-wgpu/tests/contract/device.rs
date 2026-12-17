@@ -79,15 +79,14 @@ pub(crate) fn fdtd_3d_provider_matches_sequential_cpu_reference() {
                         (previous_pressure[index + 5] - previous_pressure[index - 5]) * 0.5,
                         (previous_pressure[index + 25] - previous_pressure[index - 25]) * 0.5,
                     ];
-                    let previous = expected_velocity[index];
-                    expected_velocity[index] = FdtdVelocity {
-                        components: [
-                            previous.components[0] - 0.01 * gradient[0] / 2.0,
-                            previous.components[1] - 0.01 * gradient[1] / 2.0,
-                            previous.components[2] - 0.01 * gradient[2] / 2.0,
-                        ],
-                        padding: 0.0,
-                    };
+                    let previous = expected_velocity[index]
+                        .components()
+                        .map(Velocity::into_base);
+                    expected_velocity[index] = FdtdVelocity::new([
+                        Velocity::from_base(previous[0] - 0.01 * gradient[0] / 2.0),
+                        Velocity::from_base(previous[1] - 0.01 * gradient[1] / 2.0),
+                        Velocity::from_base(previous[2] - 0.01 * gradient[2] / 2.0),
+                    ]);
                 }
             }
         }
@@ -99,14 +98,16 @@ pub(crate) fn fdtd_3d_provider_matches_sequential_cpu_reference() {
                         expected_pressure[index] = 0.0;
                         continue;
                     }
-                    let divergence = (expected_velocity[index + 1].components[0]
-                        - expected_velocity[index - 1].components[0])
+                    let lane =
+                        |sample: FdtdVelocity, axis: usize| sample.components()[axis].into_base();
+                    let divergence = (lane(expected_velocity[index + 1], 0)
+                        - lane(expected_velocity[index - 1], 0))
                         * 0.5
-                        + (expected_velocity[index + 5].components[1]
-                            - expected_velocity[index - 5].components[1])
+                        + (lane(expected_velocity[index + 5], 1)
+                            - lane(expected_velocity[index - 5], 1))
                             * 0.5
-                        + (expected_velocity[index + 25].components[2]
-                            - expected_velocity[index - 25].components[2])
+                        + (lane(expected_velocity[index + 25], 2)
+                            - lane(expected_velocity[index - 25], 2))
                             * 0.5;
                     expected_pressure[index] =
                         previous_pressure[index] - 0.01 * 2.0 * 9.0 * divergence;
@@ -148,8 +149,8 @@ pub(crate) fn fdtd_3d_provider_matches_sequential_cpu_reference() {
         assert_close(*actual, *expected, tolerance);
     }
     for (actual, expected) in actual_velocity.iter().zip(&expected_velocity) {
-        for (actual, expected) in actual.components.iter().zip(expected.components) {
-            assert_close(*actual, expected, tolerance);
+        for (actual, expected) in actual.components().into_iter().zip(expected.components()) {
+            assert_close(actual.into_base(), expected.into_base(), tolerance);
         }
     }
 }
