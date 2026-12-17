@@ -22,6 +22,7 @@
 //!   device. The provider proves `⟨Af, u⟩ = ⟨f, Aᵀu⟩` itself; this clause
 //!   proves the device computes the same transpose.
 
+use aequitas::systems::si::quantities::Length;
 use eunomia::FloatElement;
 use hephaestus_core::{
     ComputeDevice, FixedFd3DOps, FixedFd3DParams, FixedFd3DScheme, StaggeredAxis,
@@ -236,7 +237,7 @@ where
                     u32::try_from(nz).expect("fixture z extent fits device"),
                     axis,
                     scheme,
-                    [SPACING; 3],
+                    [Length::from_base(SPACING); 3],
                 )
                 .expect("a valid parameter block");
                 let count = nx * ny * nz;

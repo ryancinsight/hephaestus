@@ -17,7 +17,7 @@ pub use leto::{BoundaryCondition, LaplacianPolarity};
 pub struct Laplacian2DParams {
     /// `(nx, ny, boundary_condition, padding)`.
     pub dims_bc: [u32; 4],
-    /// `(signed_dx^-2, signed_dy^-2, 0, 0)`.
+    /// `(signed_dx^-2, signed_dy^-2, 0, 0)` in SI metres⁻².
     pub inv2: [f32; 4],
 }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.37.0] - Unreleased
+
+### Breaking
+
+- [major] `FixedFd3DParams::new` and `Staggered3DParams::new` take
+  `[Length<f32>; 3]` grid spacing. Each lane is reduced once to metres, and
+  the reciprocal scales stay the provider's `f32` formula
+  (`1.0 / (12.0 * h)` and `1.0 / h`) before one unwrap into the POD block.
+  Core is 0.37.0. Callers that passed a raw `[f32; 3]` spacing pass lengths.
+
 ## [0.36.0] - Unreleased
 
 ### Breaking
