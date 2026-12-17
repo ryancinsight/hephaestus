@@ -11,14 +11,49 @@ use crate::{ComputeDevice, HephaestusError, Result};
 /// One cell's collocated particle-velocity storage layout.
 ///
 /// The fourth lane preserves the 16-byte alignment required by common GPU
-/// storage layouts for a three-component vector.
+/// storage layouts for a three-component vector. The lanes stay plain `f32`
+/// metres per second; [`FdtdVelocity::new`] and [`FdtdVelocity::components`]
+/// are the typed boundary.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct FdtdVelocity {
     /// Cartesian velocity components in metres per second.
-    pub components: [f32; 3],
+    components: [f32; 3],
     /// Alignment padding; it is ignored by the kernel.
-    pub padding: f32,
+    padding: f32,
+}
+
+impl FdtdVelocity {
+    /// Pack a particle-velocity vector.
+    ///
+    /// Each component is reduced once to metres per second. Padding is zero,
+    /// so the 16-byte `Pod` layout is unchanged.
+    ///
+    /// A length is not a velocity:
+    ///
+    /// ```compile_fail
+    /// use aequitas::systems::si::quantities::Length;
+    /// use hephaestus_core::FdtdVelocity;
+    ///
+    /// let _ = FdtdVelocity::new([Length::from_base(1.0_f32); 3]);
+    /// ```
+    #[must_use]
+    pub fn new(components: [Velocity<f32>; 3]) -> Self {
+        Self {
+            components: components.map(Velocity::into_base),
+            padding: 0.0,
+        }
+    }
+
+    /// Cartesian components in metres per second.
+    #[must_use]
+    pub const fn components(self) -> [Velocity<f32>; 3] {
+        [
+            Velocity::from_base(self.components[0]),
+            Velocity::from_base(self.components[1]),
+            Velocity::from_base(self.components[2]),
+        ]
+    }
 }
 
 /// One cell's homogeneous or heterogeneous acoustic-medium properties.
@@ -59,16 +94,37 @@ impl FdtdMedium {
         })
     }
 
-    /// Return the density in kilograms per cubic metre.
+    /// Return the density.
+    ///
+    /// The stored lane is kilograms per cubic metre. Re-wrapping it is free:
+    /// [`MassDensity`] is a transparent newtype.
+    ///
+    /// Density is not a raw `f32`, so it cannot be divided as one:
+    ///
+    /// ```compile_fail
+    /// use aequitas::systems::si::{
+    ///     quantities::{MassDensity, Velocity},
+    ///     units::{KilogramPerCubicMeter, MeterPerSecond},
+    /// };
+    /// use hephaestus_core::FdtdMedium;
+    ///
+    /// let medium = FdtdMedium::new(
+    ///     MassDensity::from_unit::<KilogramPerCubicMeter>(1000.0),
+    ///     Velocity::from_unit::<MeterPerSecond>(1500.0),
+    /// )
+    /// .unwrap();
+    /// let ratio: f32 = medium.density() / medium.sound_speed();
+    /// let _ = ratio;
+    /// ```
     #[must_use]
-    pub const fn density(self) -> f32 {
-        self.density
+    pub const fn density(self) -> MassDensity<f32> {
+        MassDensity::from_base(self.density)
     }
 
     /// Return the sound speed in metres per second.
     #[must_use]
-    pub const fn sound_speed(self) -> f32 {
-        self.sound_speed
+    pub const fn sound_speed(self) -> Velocity<f32> {
+        Velocity::from_base(self.sound_speed)
     }
 }
 
@@ -162,27 +218,47 @@ impl Fdtd3dParams {
     }
 
     /// Return the x-axis spacing in metres.
+    ///
+    /// The timestep is not a spacing:
+    ///
+    /// ```compile_fail
+    /// use aequitas::systems::si::{quantities::Length, units::{Meter, Second}};
+    /// use hephaestus_core::Fdtd3dParams;
+    ///
+    /// let params = Fdtd3dParams::new(
+    ///     4,
+    ///     4,
+    ///     4,
+    ///     Length::from_unit::<Meter>(1.0e-3),
+    ///     Length::from_unit::<Meter>(1.0e-3),
+    ///     Length::from_unit::<Meter>(1.0e-3),
+    ///     aequitas::systems::si::quantities::Time::from_unit::<Second>(1.0e-7),
+    /// )
+    /// .unwrap();
+    /// let step: Length<f32> = params.dt();
+    /// let _ = step;
+    /// ```
     #[must_use]
-    pub const fn dx(self) -> f32 {
-        self.spacing_dt[0]
+    pub const fn dx(self) -> Length<f32> {
+        Length::from_base(self.spacing_dt[0])
     }
 
     /// Return the y-axis spacing in metres.
     #[must_use]
-    pub const fn dy(self) -> f32 {
-        self.spacing_dt[1]
+    pub const fn dy(self) -> Length<f32> {
+        Length::from_base(self.spacing_dt[1])
     }
 
     /// Return the z-axis spacing in metres.
     #[must_use]
-    pub const fn dz(self) -> f32 {
-        self.spacing_dt[2]
+    pub const fn dz(self) -> Length<f32> {
+        Length::from_base(self.spacing_dt[2])
     }
 
     /// Return the explicit Euler timestep in seconds.
     #[must_use]
-    pub const fn dt(self) -> f32 {
-        self.spacing_dt[3]
+    pub const fn dt(self) -> Time<f32> {
+        Time::from_base(self.spacing_dt[3])
     }
 
     /// Return the flattened storage length after validating the encoded dimensions.
@@ -284,6 +360,10 @@ mod tests {
         )
         .expect("valid grid");
         assert_eq!((params.nx(), params.ny(), params.nz()), (4, 5, 6));
+        assert_eq!(params.dx().into_base().to_bits(), 0.1_f32.to_bits());
+        assert_eq!(params.dy().into_base().to_bits(), 0.2_f32.to_bits());
+        assert_eq!(params.dz().into_base().to_bits(), 0.3_f32.to_bits());
+        assert_eq!(params.dt().into_base().to_bits(), 1.0e-5_f32.to_bits());
         assert_eq!(params.storage_len().expect("valid storage"), 120);
         params
             .validate_storage(120, 120, 120)
@@ -326,6 +406,27 @@ mod tests {
             Velocity::from_unit::<MeterPerSecond>(1500.0),
         )
         .expect("valid medium");
-        assert_eq!((medium.density(), medium.sound_speed()), (1000.0, 1500.0));
+        assert_eq!(medium.density().into_base().to_bits(), 1000.0_f32.to_bits());
+        assert_eq!(
+            medium.sound_speed().into_base().to_bits(),
+            1500.0_f32.to_bits()
+        );
+        let raw = [1.5_f32, -0.25, 0.0];
+        let velocity = FdtdVelocity::new(raw.map(Velocity::from_unit::<MeterPerSecond>));
+        let from_base = FdtdVelocity::new(raw.map(Velocity::from_base));
+        for ((got, named), want) in velocity
+            .components()
+            .into_iter()
+            .zip(from_base.components())
+            .zip(raw)
+        {
+            assert_eq!(got.into_base().to_bits(), want.to_bits());
+            assert_eq!(named.into_base().to_bits(), want.to_bits());
+        }
+        assert_eq!(core::mem::size_of::<FdtdVelocity>(), 16);
+        assert_eq!(
+            core::mem::align_of::<FdtdVelocity>(),
+            core::mem::align_of::<f32>()
+        );
     }
 }
