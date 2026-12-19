@@ -11,7 +11,8 @@
   the same; the raw lanes are private and the 16-byte `Pod` layout is
   unchanged. Core is 0.38.0. Callers that read these accessors as `f32`,
   including kwavers GPU/CPU equivalence, use the quantity or `into_base`
-  at the kernel boundary.
+  at the kernel boundary. WGPU uses these FDTD types, and its 0.36.0 release
+  carries this change.
 
 ## [0.37.0] - Unreleased
 
@@ -21,7 +22,9 @@
   `[Length<f32>; 3]` grid spacing. Each lane is reduced once to metres, and
   the reciprocal scales stay the provider's `f32` formula
   (`1.0 / (12.0 * h)` and `1.0 / h`) before one unwrap into the POD block.
-  Core is 0.37.0. Callers that passed a raw `[f32; 3]` spacing pass lengths.
+  Core is 0.37.0. WGPU, CUDA, ROCm and Metal re-export both types, so their
+  0.36.0 releases carry this change too. Callers that passed a raw `[f32; 3]`
+  spacing pass lengths.
 
 ## [0.36.0] - Unreleased
 
