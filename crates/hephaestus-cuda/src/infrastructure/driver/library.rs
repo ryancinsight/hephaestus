@@ -22,18 +22,42 @@ pub(super) fn open(name: &str) -> Result<Library, libloading::Error> {
     }
 }
 
+/// A loader failure with the platform diagnostic it wraps.
+///
+/// Since libloading 0.9 an [`libloading::Error`] displays only which loader
+/// call failed ("dlopen failed"); the platform's own text (`dlerror`, or the
+/// Windows system message) is its [`source`](std::error::Error::source).
+/// Diagnostics print both so the reason is not lost.
+pub(crate) struct LoaderDiagnostic<'a>(pub(crate) &'a libloading::Error);
+
+impl std::fmt::Display for LoaderDiagnostic<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)?;
+        match std::error::Error::source(self.0) {
+            Some(source) => write!(formatter, ": {source}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The platform loader's own diagnostic text, when it reported one.
+#[cfg(not(target_os = "windows"))]
+fn platform_diagnostic(error: &libloading::Error) -> Option<String> {
+    match error {
+        libloading::Error::DlOpen { source } => Some(source.to_string()),
+        _ => None,
+    }
+}
+
 pub(super) fn absent(name: &str, error: &libloading::Error) -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::error::Error;
-        // ERROR_MOD_NOT_FOUND can also name a missing dependent DLL. Confirm
-        // the requested system DLL itself is absent before reporting no adapter.
-        if error
-            .source()
-            .and_then(|source| source.downcast_ref::<std::io::Error>())
-            .and_then(std::io::Error::raw_os_error)
-            != Some(126)
-        {
+        // libloading 0.9 no longer exposes the Win32 code (its source is an
+        // opaque `WindowsError`), so ERROR_MOD_NOT_FOUND cannot be read back.
+        // It never decided absence alone anyway: it also names a missing
+        // dependent DLL. Absence is the requested system DLL itself missing
+        // after a `LoadLibraryExW` failure; anything else is a driver fault.
+        if !matches!(error, libloading::Error::LoadLibraryExW { .. }) {
             return false;
         }
         system_path(name).is_some_and(|path| match path.try_exists() {
@@ -50,7 +74,9 @@ pub(super) fn absent(name: &str, error: &libloading::Error) -> bool {
         // report absence. Unknown, invalid-image, and dependency errors remain
         // driver faults. No path existence probe can substitute for dyld:
         // system images can exist solely in its shared cache.
-        let diagnostic = error.to_string();
+        let Some(diagnostic) = platform_diagnostic(error) else {
+            return false;
+        };
         let prefix = format!("dlopen({name}, ");
         let Some((flags, reason)) = diagnostic
             .strip_prefix(&prefix)
@@ -108,8 +134,10 @@ pub(super) fn absent(name: &str, error: &libloading::Error) -> bool {
         // dlerror exposes text rather than errno. Recognize only the exact
         // requested-soname ENOENT diagnostic; a dependency name, unfamiliar
         // loader, or localized message remains a driver fault, never absence.
-        error.to_string()
-            == format!("{name}: cannot open shared object file: No such file or directory")
+        platform_diagnostic(error).is_some_and(|diagnostic| {
+            diagnostic
+                == format!("{name}: cannot open shared object file: No such file or directory")
+        })
     }
 }
 

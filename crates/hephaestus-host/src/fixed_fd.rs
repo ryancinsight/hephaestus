@@ -11,7 +11,7 @@ use hephaestus_core::{
     FixedFd3DOps, FixedFd3DParams, FixedFd3DScheme, HephaestusError, Result, StaggeredAxis,
 };
 use leto::{ArrayView3, ArrayViewMut3, Layout};
-use leto_ops::{Axis, FiniteDifference3D, FiniteDifference3DScheme};
+use leto_ops::{Axis, FiniteDifference3D, FiniteDifference3DScheme, Spacing3};
 
 use crate::operands::require_disjoint_output;
 use crate::{HostBuffer, HostDevice, map_leto_error};
@@ -74,8 +74,9 @@ impl FixedFd3DOps<HostDevice> for HostFixedFdOps {
         // the recovered spacing is positive and finite. Only the swept
         // axis's spacing reaches the sweep; the block carries that lane.
         let h = 1.0 / params.scales[0];
-        let operator = FiniteDifference3D::new(map_scheme(params.scheme()), h, h, h)
-            .map_err(map_leto_error)?;
+        let operator =
+            FiniteDifference3D::new(map_scheme(params.scheme()), Spacing3::from_metres(h, h, h))
+                .map_err(map_leto_error)?;
         let [nx, ny, nz] = params.output_dims().map(|extent| {
             usize::try_from(extent).expect("validated stencil extent fits host usize")
         });
@@ -110,8 +111,9 @@ impl FixedFd3DOps<HostDevice> for HostFixedFdOps {
         let mut grad_cells = grad.write();
         params.validate_adjoint_storage(upstream_cells.len(), grad_cells.len())?;
         let h = 1.0 / params.scales[0];
-        let operator = FiniteDifference3D::new(map_scheme(params.scheme()), h, h, h)
-            .map_err(map_leto_error)?;
+        let operator =
+            FiniteDifference3D::new(map_scheme(params.scheme()), Spacing3::from_metres(h, h, h))
+                .map_err(map_leto_error)?;
         let [nx, ny, nz] = params.dims().map(|extent| {
             usize::try_from(extent).expect("validated stencil extent fits host usize")
         });

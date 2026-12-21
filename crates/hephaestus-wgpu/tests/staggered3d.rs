@@ -19,7 +19,7 @@ use aequitas::systems::si::quantities::Length;
 use hephaestus_core::ComputeDevice;
 use hephaestus_wgpu::{Staggered3DKernel, Staggered3DParams, StaggeredAxis, WgpuDevice};
 use leto::{Array3, ArrayView3, Layout};
-use leto_ops::{Axis, StaggeredLeapfrog3D, staggered_first_derivative_coefficients};
+use leto_ops::{Axis, Spacing3, StaggeredLeapfrog3D, staggered_first_derivative_coefficients};
 
 fn device_or_skip() -> Option<WgpuDevice> {
     super::device_or_skip()
@@ -69,7 +69,7 @@ fn cpu_reference(
     divergence: bool,
 ) -> Vec<f32> {
     let operator =
-        StaggeredLeapfrog3D::<f32>::new(order, spacing[0], spacing[1], spacing[2]).unwrap();
+        StaggeredLeapfrog3D::<f32>::new(order, Spacing3::from_metres_array(spacing)).unwrap();
     let view = ArrayView3::try_new(row_major(shape), values).unwrap();
     let mut out = Array3::<f32>::zeros(shape);
     if divergence {

@@ -16,7 +16,7 @@ use hephaestus_cuda::{
     CudaDevice, CudaStaggered3DOps, Staggered3DKernel, Staggered3DParams, StaggeredAxis,
 };
 use leto::{Array3, ArrayView3, Layout};
-use leto_ops::{Axis, StaggeredLeapfrog3D, staggered_first_derivative_coefficients};
+use leto_ops::{Axis, Spacing3, StaggeredLeapfrog3D, staggered_first_derivative_coefficients};
 
 const SHAPE: [usize; 3] = [8, 8, 10];
 const AXES: [StaggeredAxis; 3] = [StaggeredAxis::X, StaggeredAxis::Y, StaggeredAxis::Z];
@@ -74,7 +74,7 @@ fn cpu_reference(
     spacing: [f32; 3],
     divergence: bool,
 ) -> Vec<f32> {
-    let operator = StaggeredLeapfrog3D::<f32>::new(order, spacing[0], spacing[1], spacing[2])
+    let operator = StaggeredLeapfrog3D::<f32>::new(order, Spacing3::from_metres_array(spacing))
         .expect("supported order and positive spacing");
     let view = ArrayView3::try_new(row_major(), values).expect("view over the grid");
     let mut out = Array3::<f32>::zeros(SHAPE);

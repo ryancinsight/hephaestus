@@ -1,6 +1,7 @@
 //! Process-lifetime ownership of NVRTC exports and loader failures.
 
 use super::{nvrtcProgram, nvrtcResult};
+use crate::infrastructure::driver::LoaderDiagnostic;
 use libloading::Library;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -51,7 +52,7 @@ impl std::fmt::Display for LoadError {
                         "; library {} ({:?}): {}",
                         failure.candidate.display(),
                         failure.kind,
-                        failure.source
+                        LoaderDiagnostic(&failure.source)
                     )?;
                 }
                 for failure in directories {
@@ -65,7 +66,11 @@ impl std::fmt::Display for LoadError {
                 Ok(())
             }
             Self::Symbol { name, source } => {
-                write!(formatter, "NVRTC required symbol {name}: {source}")
+                write!(
+                    formatter,
+                    "NVRTC required symbol {name}: {}",
+                    LoaderDiagnostic(source)
+                )
             }
         }
     }
