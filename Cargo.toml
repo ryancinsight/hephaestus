@@ -46,7 +46,7 @@ hephaestus-metal = { version = "0.37.0", path = "crates/hephaestus-metal" }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "metal"] }
 pollster = "1.0.3"
 criterion = "0.8.2"
-cubecl-hip-sys = "7.2.5321100"
+cubecl-hip-sys = "7.14.6085002"
 
 # gpu-allocator 0.28 accepts Windows bindings 0.53..=0.62 while WGPU HAL 30
 # exchanges its D3D12 types with Windows 0.62. Pin the shared edge so Cargo

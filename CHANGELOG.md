@@ -36,8 +36,8 @@
   migration: every generated WGSL shader that uses `f64` must declare
   `enable wgpu_f64;`, and `Queue::submit` returns an optional index.
   `windows` stays `=0.62.2`, the newest release WGPU HAL 30 and
-  gpu-allocator 0.28 accept. cubecl-hip-sys stays 7.2, matching the ROCm
-  7.2 image CI builds against.
+  gpu-allocator 0.28 accept. The cubecl-hip-sys floor rises to
+  7.14.6085002, the newest release and the one the lock already used.
 
 ## [0.38.0] - Unreleased
 
