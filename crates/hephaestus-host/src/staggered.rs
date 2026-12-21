@@ -9,7 +9,7 @@
 
 use hephaestus_core::{HephaestusError, Result, Staggered3DOps, Staggered3DParams, StaggeredAxis};
 use leto::{ArrayView, ArrayViewMut, Layout};
-use leto_ops::{Axis, StaggeredLeapfrog3D, TapCoefficients};
+use leto_ops::{Axis, InverseSpacing3, StaggeredLeapfrog3D, TapCoefficients};
 
 use crate::operands::require_disjoint_output;
 use crate::{HostBuffer, HostDevice, map_leto_error};
@@ -38,7 +38,8 @@ fn operator(params: &Staggered3DParams) -> Result<StaggeredLeapfrog3D<f32>> {
         })?;
     let coefficients = TapCoefficients::from_taps(taps).map_err(map_leto_error)?;
     let [x, y, z, _] = params.inv_spacing;
-    StaggeredLeapfrog3D::from_parts(coefficients, [x, y, z]).map_err(map_leto_error)
+    StaggeredLeapfrog3D::from_parts(coefficients, InverseSpacing3::from_per_metre(x, y, z))
+        .map_err(map_leto_error)
 }
 
 fn sweep(

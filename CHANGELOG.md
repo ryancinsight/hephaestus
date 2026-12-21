@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.39.0] - 2026-12-21
+
+### Breaking
+
+- [major] Core 0.39.0, WGPU, CUDA, ROCm and Metal 0.37.0 and Host 0.36.0
+  use Aequitas 0.12.0, Eunomia 0.13.6, Leto 0.55.0 and Leto Ops 0.56.0.
+  Their quantity, scalar and layout types appear in the Hephaestus API, so
+  upgrade these providers together. Core 0.38 and the 0.36 backends require
+  Aequitas 0.11 and Leto 0.53, so a consumer already on Aequitas 0.12
+  resolved both Aequitas versions side by side, with two distinct quantity
+  types; this release carries one Aequitas and one Leto.
+
+### Changed
+
+- [patch] Host and the conformance oracles build Leto Ops 0.56's typed
+  spacing. The fixed finite-difference sweep passes `Spacing3`, and the
+  staggered pair passes the parameter block's reciprocal spacings as
+  `InverseSpacing3` to `StaggeredLeapfrog3D::from_parts`, so the host still
+  applies exactly the reciprocals a device kernel reads.
+- [patch] CUDA requires libloading 0.9.1. libloading 0.9 reports the
+  platform loader's text as the error's source instead of its message, so
+  driver-absence classification reads `dlerror` from the source on Linux
+  and macOS. Windows no longer exposes the Win32 code; absence there is a
+  failed `LoadLibraryExW` with the requested System32 DLL missing, the same
+  existence check that already decided it. NVRTC loader diagnostics print
+  the platform text. Without this, a machine with no CUDA driver reported
+  `DeviceUnavailable` instead of `AdapterUnavailable`.
+- [patch] Raise the remaining requirements to their newest releases:
+  WGPU 30.0.2, smallvec 1.16.7, thiserror 2.0.21, tracing 0.1.45,
+  tracing-subscriber 0.3.24, PyO3 0.30.1, numpy 0.30.0, and for tests and
+  benches pollster 1.0.3, syn 3.0.10 and loom 0.7.3.
+- Not moved: Moirai stays at 0.12 (see the root manifest; Moirai 0.13 would
+  add Mnemosyne Memory 0.12 beside Leto's 0.11). WGPU 31 is a separate
+  migration: every generated WGSL shader that uses `f64` must declare
+  `enable wgpu_f64;`, and `Queue::submit` returns an optional index.
+  `windows` stays `=0.62.2`, the newest release WGPU HAL 30 and
+  gpu-allocator 0.28 accept. The cubecl-hip-sys floor rises to
+  7.14.6085002, the newest release and the one the lock already used.
+
 ## [0.38.0] - Unreleased
 
 ### Breaking

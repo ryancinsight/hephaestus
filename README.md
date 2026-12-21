@@ -21,8 +21,8 @@ kernels are forged for accelerator hardware.
 ## Install a backend
 
 ```toml
-hephaestus-core = "0.38.0"
-hephaestus-wgpu = "0.36.0"
+hephaestus-core = "0.39.0"
+hephaestus-wgpu = "0.37.0"
 ```
 
 Use `hephaestus-core` by itself for device contracts. Choose

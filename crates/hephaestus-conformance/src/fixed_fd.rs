@@ -28,7 +28,7 @@ use hephaestus_core::{
     ComputeDevice, FixedFd3DOps, FixedFd3DParams, FixedFd3DScheme, StaggeredAxis,
 };
 use leto::{ArrayView3, ArrayViewMut3, Layout as LetoLayout};
-use leto_ops::{Axis, FiniteDifference3D, FiniteDifference3DScheme as LetoScheme};
+use leto_ops::{Axis, FiniteDifference3D, FiniteDifference3DScheme as LetoScheme, Spacing3};
 
 const AXES: [StaggeredAxis; 3] = [StaggeredAxis::X, StaggeredAxis::Y, StaggeredAxis::Z];
 const SCHEMES: [FixedFd3DScheme; 5] = [
@@ -98,8 +98,11 @@ fn oracle(
     shape: [usize; 3],
     field: &[f32],
 ) -> Vec<f32> {
-    let operator = FiniteDifference3D::new(map_scheme(scheme), SPACING, SPACING, SPACING)
-        .expect("the provider accepts a positive spacing");
+    let operator = FiniteDifference3D::new(
+        map_scheme(scheme),
+        Spacing3::from_metres(SPACING, SPACING, SPACING),
+    )
+    .expect("the provider accepts a positive spacing");
     let [nx, ny, nz] = shape;
     let input_layout = dense_layout([nx, ny, nz]);
     let mut out_shape = shape;
@@ -147,8 +150,11 @@ fn adjoint_oracle(
     shape: [usize; 3],
     upstream: &[f32],
 ) -> Vec<f32> {
-    let operator = FiniteDifference3D::new(map_scheme(scheme), SPACING, SPACING, SPACING)
-        .expect("the provider accepts a positive spacing");
+    let operator = FiniteDifference3D::new(
+        map_scheme(scheme),
+        Spacing3::from_metres(SPACING, SPACING, SPACING),
+    )
+    .expect("the provider accepts a positive spacing");
     let [nx, ny, nz] = shape;
     let mut out_shape = shape;
     if !scheme.preserves_shape() {
