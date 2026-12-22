@@ -234,6 +234,28 @@ impl RocmDevice {
                 });
             }
         }
+        if let (Some(available), Some(needed)) = (
+            actual.max_storage_buffer_binding_size,
+            required.max_storage_buffer_binding_size,
+        ) && available < needed
+        {
+            return Err(HephaestusError::DeviceUnavailable {
+                message: format!(
+                    "ROCm storage-buffer binding limit {available} is below required {needed}"
+                ),
+            });
+        }
+        if let (Some(available), Some(needed)) = (
+            actual.max_uniform_buffer_binding_size,
+            required.max_uniform_buffer_binding_size,
+        ) && available < needed
+        {
+            return Err(HephaestusError::DeviceUnavailable {
+                message: format!(
+                    "ROCm uniform-buffer binding limit {available} is below required {needed}"
+                ),
+            });
+        }
         Ok(())
     }
 

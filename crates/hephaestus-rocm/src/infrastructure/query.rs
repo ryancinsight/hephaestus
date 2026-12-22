@@ -83,6 +83,8 @@ pub(super) fn query_device_limits(context: &RocmContext) -> Result<DeviceLimits>
         )?,
         max_storage_buffers_per_shader_stage: None,
         max_buffers_and_acceleration_structures_per_shader_stage: None,
+        max_storage_buffer_binding_size: None,
+        max_uniform_buffer_binding_size: None,
         max_immediate_size: 0,
     })
 }
