@@ -124,8 +124,6 @@ where
         let key = PipelineKey::AxisReduction3 {
             op: core::any::TypeId::of::<Op>(),
             scalar: core::any::TypeId::of::<T>(),
-            axis,
-            width: width.get(),
         };
         let kernel = cached_kernel(device, key, "axis_reduction3_kernel", || {
             crate::application::reduction::axis_reduction3_shader_source::<Op, T>(preserve_extremes)
@@ -156,8 +154,6 @@ where
         };
         let key = PipelineKey::MeanAxis3 {
             scalar: core::any::TypeId::of::<T>(),
-            axis,
-            width: width.get(),
         };
         let kernel = cached_kernel(device, key, "mean_axis3_kernel", || {
             crate::application::reduction::mean_axis3_shader_source::<T>()

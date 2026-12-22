@@ -154,27 +154,29 @@ impl CudaDevice {
                 ),
             });
         }
-        if let (Some(available), Some(needed)) = (
-            actual.max_storage_buffer_binding_size,
-            required.max_storage_buffer_binding_size,
-        ) && available < needed
-        {
-            return Err(HephaestusError::DeviceUnavailable {
-                message: format!(
-                    "CUDA storage-buffer binding limit {available} is below required {needed}"
-                ),
-            });
+        if let Some(needed) = required.max_storage_buffer_binding_size {
+            let available = actual
+                .max_storage_buffer_binding_size
+                .unwrap_or(actual.max_buffer_size);
+            if available < needed {
+                return Err(HephaestusError::DeviceUnavailable {
+                    message: format!(
+                        "CUDA storage-buffer binding limit {available} is below required {needed}"
+                    ),
+                });
+            }
         }
-        if let (Some(available), Some(needed)) = (
-            actual.max_uniform_buffer_binding_size,
-            required.max_uniform_buffer_binding_size,
-        ) && available < needed
-        {
-            return Err(HephaestusError::DeviceUnavailable {
-                message: format!(
-                    "CUDA uniform-buffer binding limit {available} is below required {needed}"
-                ),
-            });
+        if let Some(needed) = required.max_uniform_buffer_binding_size {
+            let available = actual
+                .max_uniform_buffer_binding_size
+                .unwrap_or(actual.max_buffer_size);
+            if available < needed {
+                return Err(HephaestusError::DeviceUnavailable {
+                    message: format!(
+                        "CUDA uniform-buffer binding limit {available} is below required {needed}"
+                    ),
+                });
+            }
         }
         Ok(())
     }

@@ -45,8 +45,34 @@ extern "C" __global__ void reduction_kernel(
     )
 }
 
-pub(crate) fn axis_reduction_shader_source<Op: CombineExpr<CudaC>, T: IdentityToken<Op, CudaC>>()
--> String {
+fn extremum_init_accum<Op: CombineExpr<CudaC>, T: IdentityToken<Op, CudaC>>(
+    preserve_extremes: bool,
+) -> (&'static str, String) {
+    if preserve_extremes {
+        (
+            "int has_val = 0;",
+            format!(
+                "if (has_val == 0) {{ acc = rhs; has_val = 1; }} else {{ {ty} lhs = acc; acc = {expr}; }}",
+                ty = T::TYPE_TOKEN,
+                expr = Op::EXPR,
+            ),
+        )
+    } else {
+        (
+            "",
+            format!(
+                "{ty} lhs = acc; acc = {expr};",
+                ty = T::TYPE_TOKEN,
+                expr = Op::EXPR,
+            ),
+        )
+    }
+}
+
+pub(crate) fn axis_reduction_shader_source<Op: CombineExpr<CudaC>, T: IdentityToken<Op, CudaC>>(
+    preserve_extremes: bool,
+) -> String {
+    let (init, accum) = extremum_init_accum::<Op, T>(preserve_extremes);
     format!(
         r#"{prelude}
 struct AxisReductionMeta {{
@@ -72,6 +98,7 @@ extern "C" __global__ void axis_reduction_kernel(
     unsigned int out_row = (axis == 0u) ? 0u : i;
     unsigned int out_col = (axis == 0u) ? i : 0u;
     {ty} acc = {identity};
+    {init}
 
     for (unsigned int r = 0u; r < axis_len; r++) {{
         unsigned int in_row = (axis == 0u) ? r : out_row;
@@ -79,9 +106,8 @@ extern "C" __global__ void axis_reduction_kernel(
         int in_off = (int)meta.offsets[0]
             + (int)in_row * meta.input_strides[0]
             + (int)in_col * meta.input_strides[1];
-        {ty} lhs = acc;
         {ty} rhs = input[in_off];
-        acc = {expr};
+        {accum}
     }}
 
     int out_off = (int)meta.offsets[1]
@@ -93,7 +119,8 @@ extern "C" __global__ void axis_reduction_kernel(
         prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         identity = T::TOKEN,
-        expr = Op::EXPR,
+        init = init,
+        accum = accum,
     )
 }
 
@@ -148,24 +175,7 @@ extern "C" __global__ void mean_axis_kernel(
 pub(crate) fn axis_reduction3_shader_source<Op: CombineExpr<CudaC>, T: IdentityToken<Op, CudaC>>(
     preserve_extremes: bool,
 ) -> String {
-    let init = if preserve_extremes {
-        "int has_val = 0;"
-    } else {
-        ""
-    };
-    let accum = if preserve_extremes {
-        format!(
-            "if (has_val == 0) {{ acc = rhs; has_val = 1; }} else {{ {ty} lhs = acc; acc = {expr}; }}",
-            ty = T::TYPE_TOKEN,
-            expr = Op::EXPR,
-        )
-    } else {
-        format!(
-            "{ty} lhs = acc; acc = {expr};",
-            ty = T::TYPE_TOKEN,
-            expr = Op::EXPR,
-        )
-    };
+    let (init, accum) = extremum_init_accum::<Op, T>(preserve_extremes);
     format!(
         r#"{prelude}
 struct AxisReduction3Meta {{

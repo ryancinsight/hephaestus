@@ -240,6 +240,16 @@ pub struct AxisReductionDispatch {
     pub groups: u32,
 }
 
+fn to_shader_offset_u32(value: usize, label: &str) -> Result<u32> {
+    let signed_host = isize::try_from(value).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("{label} {value} exceeds i32 range"),
+    })?;
+    let signed = to_i32(signed_host, label)?;
+    u32::try_from(signed).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("{label} {value} must be non-negative"),
+    })
+}
+
 /// Validate a rank-2 axis reduction and build its dispatch plan.
 ///
 /// Returns `Ok(None)` when the output is empty (a no-op dispatch). The output
@@ -335,8 +345,8 @@ pub fn plan_axis_reduction(
         ],
         _pre_offsets_pad: [0; 2],
         offsets: [
-            to_u32(input_layout.offset(), "input offset")?,
-            to_u32(output_layout.offset(), "output offset")?,
+            to_shader_offset_u32(input_layout.offset(), "input offset")?,
+            to_shader_offset_u32(output_layout.offset(), "output offset")?,
             to_u32(axis, "axis")?,
             to_u32(output_len, "output length")?,
         ],
@@ -465,8 +475,8 @@ pub fn plan_axis_reduction_3d(
             0,
         ],
         offsets: [
-            to_u32(input_layout.offset(), "input offset")?,
-            to_u32(output_layout.offset(), "output offset")?,
+            to_shader_offset_u32(input_layout.offset(), "input offset")?,
+            to_shader_offset_u32(output_layout.offset(), "output offset")?,
             to_u32(axis, "axis")?,
             to_u32(output_len, "output length")?,
         ],

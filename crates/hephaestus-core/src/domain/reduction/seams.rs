@@ -278,6 +278,11 @@ pub trait AxisReductionOps<D: ComputeDevice, T: Pod> {
         MinOp: CombineExpr<Self::Dialect>,
         T: OpIdentity<MinOp> + IdentityToken<MinOp, Self::Dialect>,
     {
+        if input.layout.shape().get(axis) == Some(&0) {
+            return Err(crate::domain::error::HephaestusError::DispatchFailed {
+                message: format!("min_axis3 is undefined for empty axis {axis}"),
+            });
+        }
         self.reduce_axis3_into::<MinOp>(device, input, axis, output)
     }
 
@@ -298,6 +303,11 @@ pub trait AxisReductionOps<D: ComputeDevice, T: Pod> {
         MaxOp: CombineExpr<Self::Dialect>,
         T: OpIdentity<MaxOp> + IdentityToken<MaxOp, Self::Dialect>,
     {
+        if input.layout.shape().get(axis) == Some(&0) {
+            return Err(crate::domain::error::HephaestusError::DispatchFailed {
+                message: format!("max_axis3 is undefined for empty axis {axis}"),
+            });
+        }
         self.reduce_axis3_into::<MaxOp>(device, input, axis, output)
     }
 }

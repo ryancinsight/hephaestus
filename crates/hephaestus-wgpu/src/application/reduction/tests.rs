@@ -52,6 +52,11 @@ fn f16_reduction_shaders_carry_the_enable_prelude() {
         axis_reduction3_tiled_shader_source::<MinOp, f32>(width, true)
             .contains("var<workgroup> valid: array<u32,")
     );
+    assert!(
+        axis_reduction3_tiled_shader_source::<SumOp, f32>(width, false)
+            .contains("if (tile_idx >= max_tiles)")
+    );
+    assert!(mean_axis3_tiled_shader_source::<f32>(width).contains("if (tile_idx >= max_tiles)"));
     // Empty prelude for f32: shaders are byte-identical to before.
     assert!(
         shader_source::<SumOp, f32>(width).starts_with("@group"),

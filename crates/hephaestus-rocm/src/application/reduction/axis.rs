@@ -93,8 +93,11 @@ where
         axis,
         width: width.get(),
     };
+    let preserve_extremes = core::any::TypeId::of::<Op>()
+        == core::any::TypeId::of::<hephaestus_core::MinOp>()
+        || core::any::TypeId::of::<Op>() == core::any::TypeId::of::<hephaestus_core::MaxOp>();
     let kernel = cached_kernel(device, key, "axis_reduction_kernel", || {
-        axis_reduction_shader_source::<Op, T>()
+        axis_reduction_shader_source::<Op, T>(preserve_extremes)
     })?;
     launch_axis_dispatch(device, &kernel, dispatch, &input, &output, width)
 }

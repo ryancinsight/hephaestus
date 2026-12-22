@@ -701,6 +701,11 @@ fn main(
     var in_bounds = false;
     if (axis == 0u) {{
         let tile_idx = workgroup_id.y * num_workgroups.x + workgroup_id.x;
+        let max_tiles = axis_meta.offsets.w / {tile_cols}u
+            + select(0u, 1u, (axis_meta.offsets.w % {tile_cols}u) != 0u);
+        if (tile_idx >= max_tiles) {{
+            return;
+        }}
         let inner_idx = tile_idx * {tile_cols}u + local_id.x;
         in_bounds = inner_idx < axis_meta.offsets.w;
         out_d1 = inner_idx / d2;
@@ -907,6 +912,11 @@ fn main(
     var in_bounds = false;
     if (axis == 0u) {{
         let tile_idx = workgroup_id.y * num_workgroups.x + workgroup_id.x;
+        let max_tiles = axis_meta.offsets.w / {tile_cols}u
+            + select(0u, 1u, (axis_meta.offsets.w % {tile_cols}u) != 0u);
+        if (tile_idx >= max_tiles) {{
+            return;
+        }}
         let inner_idx = tile_idx * {tile_cols}u + local_id.x;
         in_bounds = inner_idx < axis_meta.offsets.w;
         out_d1 = inner_idx / d2;

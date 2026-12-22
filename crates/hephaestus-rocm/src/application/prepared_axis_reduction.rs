@@ -112,6 +112,9 @@ where
     let Some(dispatch) = plan_axis_reduction_dispatch(input, axis, output, width)? else {
         return Ok(empty_prepared_axis_reduction(input, output, width));
     };
+    let preserve_extremes = core::any::TypeId::of::<Op>()
+        == core::any::TypeId::of::<hephaestus_core::MinOp>()
+        || core::any::TypeId::of::<Op>() == core::any::TypeId::of::<hephaestus_core::MaxOp>();
     let kernel = cached_kernel(
         device,
         PipelineKey::AxisReduction {
@@ -121,7 +124,7 @@ where
             width: width.get(),
         },
         "axis_reduction_kernel",
-        axis_reduction_shader_source::<Op, T>,
+        || axis_reduction_shader_source::<Op, T>(preserve_extremes),
     )?;
     Ok(prepared_axis_reduction(
         input, output, width, dispatch, kernel,

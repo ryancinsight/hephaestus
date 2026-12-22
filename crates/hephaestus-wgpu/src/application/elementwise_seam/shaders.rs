@@ -15,7 +15,10 @@ fn main(
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {{
-    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = lmeta.offsets.w / {wg}u + select(0u, 1u, (lmeta.offsets.w % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{ return; }}
 {decode}    let x = a[u32(a_off)];
     out[u32(o_off)] = {expr};
@@ -44,7 +47,10 @@ fn main(
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {{
-    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = lmeta.offsets.w / {wg}u + select(0u, 1u, (lmeta.offsets.w % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{ return; }}
 {decode}    let lhs = a[u32(a_off)];
     let rhs = b[u32(b_off)];
@@ -76,6 +82,7 @@ mod tests {
             assert!(source.starts_with("enable f16;"), "{source}");
             assert!(source.contains("@builtin(num_workgroups)"), "{source}");
             assert!(source.contains("wid.y * nwg.x + wid.x"), "{source}");
+            assert!(source.contains("if (g >= max_g)"), "{source}");
         }
     }
 }
