@@ -9,10 +9,11 @@
 
 use eunomia::Pod;
 use hephaestus_core::{
-    AxisReductionOps, BlockWidth, CombineExpr, CudaC, DialectScalar, IdentityToken, OpIdentity,
-    ProdOp, Result, StridedView, SumOp,
+    AxisReductionOps, BlockWidth, CombineExpr, CudaC, DialectScalar, IdentityToken, MaxOp, MinOp,
+    OpIdentity, ProdOp, Result, StridedView, SumOp,
 };
 
+use crate::application::pipeline::{PipelineKey, cached_kernel};
 use crate::application::prepared_axis_reduction::{
     PreparedAxisReduction, prepare_reduce_axis_into,
 };
@@ -97,5 +98,101 @@ where
     #[inline]
     fn dispatch_prepared(&self, device: &CudaDevice, prepared: &Self::Prepared<'_>) -> Result<()> {
         prepared.dispatch(device)
+    }
+
+    fn reduce_axis3_into<Op>(
+        &self,
+        device: &CudaDevice,
+        input: StridedView<'_, CudaBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, CudaBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        Op: CombineExpr<CudaC>,
+        T: OpIdentity<Op> + IdentityToken<Op, CudaC>,
+    {
+        let width = BlockWidth::DEFAULT;
+        let Some(dispatch) = crate::application::reduction::plan_axis_reduction3_dispatch(
+            input, axis, output, width,
+        )?
+        else {
+            return Ok(());
+        };
+        let preserve_extremes = core::any::TypeId::of::<Op>() == core::any::TypeId::of::<MinOp>()
+            || core::any::TypeId::of::<Op>() == core::any::TypeId::of::<MaxOp>();
+        let key = PipelineKey::AxisReduction3 {
+            op: core::any::TypeId::of::<Op>(),
+            scalar: core::any::TypeId::of::<T>(),
+            axis,
+            width: width.get(),
+        };
+        let kernel = cached_kernel(device, key, "axis_reduction3_kernel", || {
+            crate::application::reduction::axis_reduction3_shader_source::<Op, T>(preserve_extremes)
+        })?;
+        crate::application::reduction::launch_axis3_dispatch(
+            device, &kernel, dispatch, &input, &output, width,
+        )
+    }
+
+    fn mean_axis3_into(
+        &self,
+        device: &CudaDevice,
+        input: StridedView<'_, CudaBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, CudaBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<SumOp> + IdentityToken<SumOp, CudaC>,
+    {
+        let width = BlockWidth::DEFAULT;
+        let reduced_len = crate::application::reduction::axis3_len(input, axis)?;
+        crate::application::reduction::reject_empty_axis(reduced_len, "mean_axis3", axis)?;
+        let Some(dispatch) = crate::application::reduction::plan_axis_reduction3_dispatch(
+            input, axis, output, width,
+        )?
+        else {
+            return Ok(());
+        };
+        let key = PipelineKey::MeanAxis3 {
+            scalar: core::any::TypeId::of::<T>(),
+            axis,
+            width: width.get(),
+        };
+        let kernel = cached_kernel(device, key, "mean_axis3_kernel", || {
+            crate::application::reduction::mean_axis3_shader_source::<T>()
+        })?;
+        crate::application::reduction::launch_axis3_dispatch(
+            device, &kernel, dispatch, &input, &output, width,
+        )
+    }
+
+    fn min_axis3_into(
+        &self,
+        device: &CudaDevice,
+        input: StridedView<'_, CudaBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, CudaBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<MinOp> + IdentityToken<MinOp, CudaC>,
+    {
+        let reduced_len = crate::application::reduction::axis3_len(input, axis)?;
+        crate::application::reduction::reject_empty_axis(reduced_len, "min_axis3", axis)?;
+        self.reduce_axis3_into::<MinOp>(device, input, axis, output)
+    }
+
+    fn max_axis3_into(
+        &self,
+        device: &CudaDevice,
+        input: StridedView<'_, CudaBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, CudaBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<MaxOp> + IdentityToken<MaxOp, CudaC>,
+    {
+        let reduced_len = crate::application::reduction::axis3_len(input, axis)?;
+        crate::application::reduction::reject_empty_axis(reduced_len, "max_axis3", axis)?;
+        self.reduce_axis3_into::<MaxOp>(device, input, axis, output)
     }
 }

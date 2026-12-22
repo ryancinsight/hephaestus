@@ -21,6 +21,117 @@ fn host_satisfies_the_axis_reduction_contract() {
     assert_axis_reduction_contract(&HostDevice::new(), &hephaestus_host::HostAxisReductionOps);
 }
 
+#[test]
+fn host_rank3_axis_reduction_preserves_infinities_and_handles_all_axes() {
+    use hephaestus_core::{AxisReductionOps, MaxOp, MinOp};
+
+    let device = HostDevice::new();
+    let ops = hephaestus_host::HostAxisReductionOps;
+    let data = [
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+        -2.0,
+        3.0,
+        4.0,
+        -5.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+    ];
+    let input = device.upload(&data).expect("upload rank-3 data");
+    let in_layout = Layout::c_contiguous([2, 2, 3]).expect("in layout");
+
+    // axis 1 max: preserves -inf in row 0, col 0? Let's check exact slices:
+    // Slice (0, *, 0) = [-inf, inf], (0, *, 1) = [-inf, -2], (0, *, 2) = [inf, 3]
+    let out = device.alloc_zeroed::<f32>(6).expect("out alloc");
+    let out_layout = Layout::c_contiguous([2, 1, 3]).expect("out layout");
+    ops.max_axis3_into(
+        &device,
+        StridedView::new(&input, &in_layout),
+        1,
+        StridedView::new(&out, &out_layout),
+    )
+    .expect("host max_axis3");
+    assert_eq!(
+        device.download_owned(&out).expect("download"),
+        vec![f32::INFINITY, -2.0, f32::INFINITY, 4.0, 3.0, 4.0]
+    );
+
+    // All -inf slice preserves -inf for MaxOp and all +inf preserves +inf for MinOp
+    let inf_data = [
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+    ];
+    let inf_buf = device.upload(&inf_data).expect("upload inf");
+    let inf_layout = Layout::c_contiguous([2, 2, 1]).expect("inf layout");
+    let inf_out = device.alloc_zeroed::<f32>(2).expect("inf out");
+    let inf_out_layout = Layout::c_contiguous([2, 1, 1]).expect("inf out layout");
+    ops.reduce_axis3_into::<MaxOp>(
+        &device,
+        StridedView::new(&inf_buf, &inf_layout),
+        1,
+        StridedView::new(&inf_out, &inf_out_layout),
+    )
+    .expect("host max inf");
+    assert_eq!(
+        device.download_owned(&inf_out).expect("download max inf"),
+        vec![f32::NEG_INFINITY, f32::INFINITY]
+    );
+    ops.reduce_axis3_into::<MinOp>(
+        &device,
+        StridedView::new(&inf_buf, &inf_layout),
+        1,
+        StridedView::new(&inf_out, &inf_out_layout),
+    )
+    .expect("host min inf");
+    assert_eq!(
+        device.download_owned(&inf_out).expect("download min inf"),
+        vec![f32::NEG_INFINITY, f32::INFINITY]
+    );
+
+    // Axis 0 sum & axis 2 mean
+    let out0 = device.alloc_zeroed::<f32>(6).expect("out0");
+    let out0_layout = Layout::c_contiguous([1, 2, 3]).expect("out0 layout");
+    ops.reduce_axis3_into::<SumOp>(
+        &device,
+        StridedView::new(&input, &in_layout),
+        0,
+        StridedView::new(&out0, &out0_layout),
+    )
+    .expect("host sum axis 0");
+    assert_eq!(
+        device.download_owned(&out0).expect("download out0"),
+        vec![
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+            1.0,
+            7.0
+        ]
+    );
+
+    let out2 = device.alloc_zeroed::<f32>(4).expect("out2");
+    let out2_layout = Layout::c_contiguous([2, 2, 1]).expect("out2 layout");
+    ops.mean_axis3_into(
+        &device,
+        StridedView::new(&input, &in_layout),
+        2,
+        StridedView::new(&out2, &out2_layout),
+    )
+    .expect("host mean axis 2");
+    let mean2 = device.download_owned(&out2).expect("download mean2");
+    assert!(mean2[0].is_nan()); // (-inf + -inf + +inf) / 3
+    assert!(mean2[1].is_infinite() && mean2[1].is_sign_positive());
+    assert!((mean2[2] - 0.0).abs() < 1e-6);
+    assert!((mean2[3] - 3.0).abs() < 1e-6);
+}
+
 /// A combine marker that implements the source trait for `Host` directly,
 /// without `CombineValue` — the overlap analysis ADR 0061 Consequences
 /// documents: legal, and `value` reports `None`.

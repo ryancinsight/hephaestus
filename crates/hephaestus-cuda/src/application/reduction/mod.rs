@@ -17,9 +17,13 @@ pub use named::{
     sum_axis_into,
 };
 pub(crate) use plan::{
-    axis_len, launch_axis_dispatch, plan_axis_reduction_dispatch, reject_empty_axis,
+    axis_len, axis3_len, launch_axis_dispatch, launch_axis3_dispatch, plan_axis_reduction_dispatch,
+    plan_axis_reduction3_dispatch, reject_empty_axis,
 };
-pub(crate) use shaders::{axis_reduction_shader_source, mean_axis_shader_source, shader_source};
+pub(crate) use shaders::{
+    axis_reduction_shader_source, axis_reduction3_shader_source, mean_axis_shader_source,
+    mean_axis3_shader_source, shader_source,
+};
 
 #[cfg(test)]
 mod tests;

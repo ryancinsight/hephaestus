@@ -6,13 +6,13 @@
 //! reduction counterpart of [`crate::WgpuSparseOps`] and [`crate::WgpuVectorOps`].
 
 use hephaestus_core::{
-    AxisReductionOps, BlockWidth, CombineExpr, DialectScalar, IdentityToken, OpIdentity, ProdOp,
-    Result, StridedView, SumOp, Wgsl,
+    AxisReductionOps, BlockWidth, CombineExpr, DialectScalar, IdentityToken, MaxOp, MinOp,
+    OpIdentity, ProdOp, Result, StridedView, SumOp, Wgsl,
 };
 
 use crate::application::reduction::{
-    PreparedAxisReduction, mean_axis_into, prepare_reduce_axis_into, prod_axis_into,
-    reduce_axis_into,
+    PreparedAxisReduction, max_axis3_into, mean_axis_into, mean_axis3_into, min_axis3_into,
+    prepare_reduce_axis_into, prod_axis_into, prod_axis3_into, reduce_axis_into, reduce_axis3_into,
 };
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -100,5 +100,76 @@ where
     #[inline]
     fn dispatch_prepared(&self, device: &WgpuDevice, prepared: &Self::Prepared<'_>) -> Result<()> {
         prepared.dispatch(device)
+    }
+
+    #[inline]
+    fn reduce_axis3_into<Op>(
+        &self,
+        device: &WgpuDevice,
+        input: StridedView<'_, WgpuBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, WgpuBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        Op: CombineExpr<Wgsl>,
+        T: OpIdentity<Op> + IdentityToken<Op, Wgsl>,
+    {
+        reduce_axis3_into::<Op, T>(device, input, axis, output, BlockWidth::DEFAULT)
+    }
+
+    #[inline]
+    fn prod_axis3_into(
+        &self,
+        device: &WgpuDevice,
+        input: StridedView<'_, WgpuBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, WgpuBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<ProdOp> + IdentityToken<ProdOp, Wgsl>,
+    {
+        prod_axis3_into::<T>(device, input, axis, output, BlockWidth::DEFAULT)
+    }
+
+    #[inline]
+    fn mean_axis3_into(
+        &self,
+        device: &WgpuDevice,
+        input: StridedView<'_, WgpuBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, WgpuBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<SumOp> + IdentityToken<SumOp, Wgsl>,
+    {
+        mean_axis3_into::<T>(device, input, axis, output, BlockWidth::DEFAULT)
+    }
+
+    #[inline]
+    fn min_axis3_into(
+        &self,
+        device: &WgpuDevice,
+        input: StridedView<'_, WgpuBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, WgpuBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<MinOp> + IdentityToken<MinOp, Wgsl>,
+    {
+        min_axis3_into::<T>(device, input, axis, output, BlockWidth::DEFAULT)
+    }
+
+    #[inline]
+    fn max_axis3_into(
+        &self,
+        device: &WgpuDevice,
+        input: StridedView<'_, WgpuBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, WgpuBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<MaxOp> + IdentityToken<MaxOp, Wgsl>,
+    {
+        max_axis3_into::<T>(device, input, axis, output, BlockWidth::DEFAULT)
     }
 }

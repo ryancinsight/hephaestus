@@ -345,5 +345,139 @@ pub fn plan_axis_reduction(
     Ok(Some(AxisReductionDispatch { meta, groups }))
 }
 
+/// Launch metadata for the rank-3 `[outer, r, inner]` axis-reduction kernel.
+///
+/// `#[repr(C)]` so it is bitwise-compatible with the WGSL uniform struct the
+/// shaders declare. Every field is a 16-byte vector so no implicit padding
+/// occurs across host and device layouts.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct AxisReduction3Meta {
+    /// Input shape `[d0, d1, d2, 0]`.
+    pub input_shape: [u32; 4],
+    /// Input strides `[s0, s1, s2, 0]` in elements.
+    pub input_strides: [i32; 4],
+    /// Output strides `[o0, o1, o2, 0]` in elements.
+    pub output_strides: [i32; 4],
+    /// `[input_offset, output_offset, axis, output_len]`.
+    pub offsets: [u32; 4],
+}
+
+/// A validated rank-3 axis-reduction dispatch: launch metadata plus the 2D
+/// workgroup grid.
+#[derive(Clone, Copy, Debug)]
+pub struct AxisReduction3Dispatch {
+    /// Launch metadata for the shader uniform.
+    pub meta: AxisReduction3Meta,
+    /// Workgroup count along X.
+    pub groups_x: u32,
+    /// Workgroup count along Y.
+    pub groups_y: u32,
+}
+
+/// Validate a rank-3 axis reduction and build its dispatch plan.
+///
+/// Returns `Ok(None)` when the output is empty (a no-op dispatch). The output
+/// shape must equal the input shape with the reduced `axis` collapsed to 1.
+/// The returned `groups_x` and `groups_y` default to `1`; backend dispatchers
+/// populate them for the selected tiled or parallel kernel.
+///
+/// # Errors
+/// Returns [`HephaestusError::DispatchFailed`] when the block width is not a
+/// power of two, the axis is out of range, the output shape does not match the
+/// reduced input shape, the buffers alias, the output layout has zero-stride
+/// aliasing, a layout does not fit its buffer, or an extent/stride exceeds the
+/// shader's `u32`/`i32` range.
+pub fn plan_axis_reduction_3d(
+    input_layout: &Layout<3>,
+    input_buf_len: usize,
+    output_layout: &Layout<3>,
+    output_buf_len: usize,
+    axis: usize,
+    width: BlockWidth,
+    buffers_alias: bool,
+) -> Result<Option<AxisReduction3Dispatch>> {
+    if !width.get().is_power_of_two() {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "reduction block width {} must be a power of two",
+                width.get()
+            ),
+        });
+    }
+    if axis >= 3 {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!("axis {axis} is out of bounds for rank-3 reduction"),
+        });
+    }
+
+    let mut expected_shape = input_layout.shape();
+    expected_shape[axis] = 1;
+    if output_layout.shape() != expected_shape {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "axis reduction output shape mismatch: input {:?}, axis {axis}, out {:?}",
+                input_layout.shape(),
+                output_layout.shape()
+            ),
+        });
+    }
+    if buffers_alias {
+        return Err(HephaestusError::DispatchFailed {
+            message: "axis reduction output buffer must not alias input buffer".to_string(),
+        });
+    }
+    if output_layout.has_zero_stride_aliasing() {
+        return Err(HephaestusError::DispatchFailed {
+            message: "axis reduction output layout must not contain zero-stride aliasing"
+                .to_string(),
+        });
+    }
+
+    input_layout
+        .validate_storage_len(input_buf_len)
+        .map_err(map_layout_err)?;
+    output_layout
+        .validate_storage_len(output_buf_len)
+        .map_err(map_layout_err)?;
+    let output_len = output_layout.checked_size().map_err(map_layout_err)?;
+    if output_len == 0 {
+        return Ok(None);
+    }
+
+    let meta = AxisReduction3Meta {
+        input_shape: [
+            to_u32(input_layout.shape()[0], "input dim 0")?,
+            to_u32(input_layout.shape()[1], "input dim 1")?,
+            to_u32(input_layout.shape()[2], "input dim 2")?,
+            0,
+        ],
+        input_strides: [
+            to_i32(input_layout.strides()[0], "input stride 0")?,
+            to_i32(input_layout.strides()[1], "input stride 1")?,
+            to_i32(input_layout.strides()[2], "input stride 2")?,
+            0,
+        ],
+        output_strides: [
+            to_i32(output_layout.strides()[0], "output stride 0")?,
+            to_i32(output_layout.strides()[1], "output stride 1")?,
+            to_i32(output_layout.strides()[2], "output stride 2")?,
+            0,
+        ],
+        offsets: [
+            to_u32(input_layout.offset(), "input offset")?,
+            to_u32(output_layout.offset(), "output offset")?,
+            to_u32(axis, "axis")?,
+            to_u32(output_len, "output length")?,
+        ],
+    };
+
+    Ok(Some(AxisReduction3Dispatch {
+        meta,
+        groups_x: 1,
+        groups_y: 1,
+    }))
+}
+
 #[cfg(test)]
 mod tests;

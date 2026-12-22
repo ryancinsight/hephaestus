@@ -137,9 +137,9 @@ pub use domain::pooling::{
 };
 pub use domain::random::RandomInitOps;
 pub use domain::reduction::{
-    AxisReductionDispatch, AxisReductionMeta, AxisReductionOps, FullReductionOps,
-    StridedComputeBackend, checked_shared_bytes, plan_axis_reduction, reduction_pass_count,
-    validate_reduction_width,
+    AxisReduction3Dispatch, AxisReduction3Meta, AxisReductionDispatch, AxisReductionMeta,
+    AxisReductionOps, FullReductionOps, StridedComputeBackend, checked_shared_bytes,
+    plan_axis_reduction, plan_axis_reduction_3d, reduction_pass_count, validate_reduction_width,
 };
 pub use domain::roll::{RollOps, plan_roll_shifts, validate_roll_shape};
 pub use domain::scan::{AxisScanDispatch, AxisScanMeta, ScanDirection, ScanOps, plan_axis_scan};

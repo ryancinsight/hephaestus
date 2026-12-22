@@ -61,3 +61,32 @@ pub(crate) fn axis_len(shape: [usize; 2], axis: usize) -> hephaestus_core::Resul
             message: format!("axis {axis} is out of bounds for rank-2 reduction"),
         })
 }
+
+/// Physical element offset into a rank-3 buffer at `(d0, d1, d2)`.
+pub(crate) fn offset_3d(
+    base: u32,
+    strides: [i32; 4],
+    d0: usize,
+    d1: usize,
+    d2: usize,
+) -> usize {
+    let d0 = i64::try_from(d0).expect("invariant: axis index fits i64");
+    let d1 = i64::try_from(d1).expect("invariant: axis index fits i64");
+    let d2 = i64::try_from(d2).expect("invariant: axis index fits i64");
+    let offset = i64::from(base)
+        + d0 * i64::from(strides[0])
+        + d1 * i64::from(strides[1])
+        + d2 * i64::from(strides[2]);
+    usize::try_from(offset).expect("invariant: validated layout offset stays in-bounds")
+}
+
+/// The length of `axis` in a rank-3 shape, or the same out-of-range
+/// rejection [`hephaestus_core::plan_axis_reduction_3d`] gives for a bad axis.
+pub(crate) fn axis3_len(shape: [usize; 3], axis: usize) -> hephaestus_core::Result<usize> {
+    shape
+        .get(axis)
+        .copied()
+        .ok_or_else(|| HephaestusError::DispatchFailed {
+            message: format!("axis {axis} is out of bounds for rank-3 reduction"),
+        })
+}

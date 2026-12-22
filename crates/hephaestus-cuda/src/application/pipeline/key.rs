@@ -35,7 +35,18 @@ pub(crate) enum PipelineKey {
         axis: usize,
         width: u32,
     },
+    AxisReduction3 {
+        op: TypeId,
+        scalar: TypeId,
+        axis: usize,
+        width: u32,
+    },
     MeanAxis {
+        scalar: TypeId,
+        axis: usize,
+        width: u32,
+    },
+    MeanAxis3 {
         scalar: TypeId,
         axis: usize,
         width: u32,

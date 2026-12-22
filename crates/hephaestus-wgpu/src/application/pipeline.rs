@@ -176,6 +176,9 @@ pub(crate) fn try_cached_fusion_pipeline(
     cached_compilation(&cell, || compile_pipeline(device, label, source))
 }
 
+/// Maximum workgroups allowed along a single WebGPU dispatch dimension.
+pub(crate) const MAX_WORKGROUPS_PER_DIM: u32 = 65_535;
+
 /// Convert a logical work-item count into WGPU workgroup count.
 pub(crate) fn workgroups(len: usize, width: BlockWidth) -> Result<u32> {
     let len = u64::try_from(len).map_err(|_| HephaestusError::DispatchFailed {
@@ -188,6 +191,27 @@ pub(crate) fn workgroups(len: usize, width: BlockWidth) -> Result<u32> {
                 message: format!("dispatch size {len} exceeds u32 workgroup range"),
             })?;
     Ok(checked)
+}
+
+/// Split a total workgroup count into a 2D `(groups_x, groups_y)` grid fitting
+/// within [`MAX_WORKGROUPS_PER_DIM`] per axis.
+pub(crate) fn workgroups_2d(total_groups: u32) -> Result<(u32, u32)> {
+    if total_groups == 0 {
+        return Ok((0, 0));
+    }
+    if total_groups <= MAX_WORKGROUPS_PER_DIM {
+        return Ok((total_groups, 1));
+    }
+    let groups_x = MAX_WORKGROUPS_PER_DIM;
+    let groups_y = total_groups.div_ceil(groups_x);
+    if groups_y > MAX_WORKGROUPS_PER_DIM {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "workgroup count {total_groups} exceeds 2D dispatch limit ({MAX_WORKGROUPS_PER_DIM}x{MAX_WORKGROUPS_PER_DIM})"
+            ),
+        });
+    }
+    Ok((groups_x, groups_y))
 }
 
 #[cfg(test)]
@@ -208,6 +232,10 @@ mod tests {
             (
                 "workgroups_rejects_beyond_u32_group_limit",
                 workgroups_rejects_beyond_u32_group_limit as fn(),
+            ),
+            (
+                "workgroups_2d_splits_above_65535",
+                workgroups_2d_splits_above_65535 as fn(),
             ),
             (
                 "cached_compilation_initializes_once_under_concurrency",
@@ -291,5 +319,13 @@ mod tests {
             ),
             other => panic!("expected dispatch-size rejection, got {other:?}"),
         }
+    }
+
+    fn workgroups_2d_splits_above_65535() {
+        assert_eq!(workgroups_2d(0).expect("zero"), (0, 0));
+        assert_eq!(workgroups_2d(65_535).expect("max 1d"), (65_535, 1));
+        assert_eq!(workgroups_2d(65_536).expect("min 2d"), (65_535, 2));
+        assert_eq!(workgroups_2d(131_070).expect("exact 2 rows"), (65_535, 2));
+        assert_eq!(workgroups_2d(131_071).expect("3 rows"), (65_535, 3));
     }
 }
