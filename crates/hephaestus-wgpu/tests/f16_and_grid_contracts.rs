@@ -1,9 +1,10 @@
 //! Live Metal/WGPU `ShaderF16` and 2D-grid (>16.77M elements) contract tests.
 
+use super::device_features::device_with_optional_features;
 use eunomia::F16;
 use hephaestus_core::{
-    AddOp, AxisReductionOps, BlockWidth, CatOps, ComputeDevice, DeviceFeature, DevicePreference,
-    ElementwiseOps, EmbeddingOps, IdentityOp, MulOp, StridedView, SumOp,
+    AddOp, AxisReductionOps, BlockWidth, CatOps, ComputeDevice, DeviceFeature, ElementwiseOps,
+    EmbeddingOps, IdentityOp, MulOp, StridedView, SumOp,
 };
 use hephaestus_wgpu::{
     StridedOperand, WgpuAxisReductionOps, WgpuCatOps, WgpuDevice, WgpuElementwiseOps,
@@ -13,22 +14,8 @@ use hephaestus_wgpu::{
 use leto::Layout;
 
 fn acquire_f16_device() -> Option<WgpuDevice> {
-    let Ok(base) = WgpuDevice::try_metal("hephaestus-f16-contracts-base") else {
-        if std::env::var_os("HEPHAESTUS_WGPU_REQUIRE_DEVICE").is_some()
-            || std::env::var_os("HEPHAESTUS_METAL_REQUIRE_DEVICE").is_some()
-        {
-            panic!("Metal/WGPU device required for F16 contracts");
-        }
-        return None;
-    };
     let device =
-        WgpuDevice::try_metal_with_device_preference_and_optional_device_features_and_limits(
-            "hephaestus-f16-contracts",
-            DevicePreference::HighPerformance,
-            &[DeviceFeature::ShaderF16],
-            base.device_limits(),
-        )
-        .expect("ShaderF16 Metal acquisition");
+        device_with_optional_features("hephaestus-f16-contracts", &[DeviceFeature::ShaderF16])?;
     if !device.supports_device_feature(DeviceFeature::ShaderF16) {
         return None;
     }
