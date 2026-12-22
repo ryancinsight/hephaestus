@@ -79,7 +79,8 @@ pub use domain::dialect::{CudaC, DialectScalar, HipC, Host, KernelDialect, Wgsl}
 pub use domain::dot::{DotOps, validate_dot_shape};
 pub use domain::elementwise::ElementwiseOps;
 pub use domain::embedding::{
-    EmbeddingOps, validate_embedding_gather_shape, validate_embedding_scatter_add_shape,
+    EmbeddingOps, validate_embedding_gather_shape, validate_embedding_padding_idx,
+    validate_embedding_scatter_add_shape,
 };
 pub use domain::error::{HephaestusError, Result};
 pub use domain::fdtd::{Fdtd3dOps, Fdtd3dParams, FdtdMedium, FdtdVelocity};

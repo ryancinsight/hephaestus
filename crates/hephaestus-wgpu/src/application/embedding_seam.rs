@@ -25,7 +25,8 @@ use std::any::TypeId;
 use eunomia::{Pod, Zeroable};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, DialectScalar, EmbeddingOps, HephaestusError, Result,
-    Wgsl, validate_embedding_gather_shape, validate_embedding_scatter_add_shape,
+    Wgsl, validate_embedding_gather_shape, validate_embedding_padding_idx,
+    validate_embedding_scatter_add_shape,
 };
 
 use crate::application::bindings::BindGroupEntries;
@@ -34,7 +35,8 @@ use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
-/// WGSL `EmbeddingMeta` uniform: `[embedding_dim, num_embeddings, rows, _pad]`.
+/// WGSL `EmbeddingMeta` uniform: `[embedding_dim, num_embeddings, rows, padding_idx]`.
+/// `padding_idx` is `u32::MAX` when no padding row is configured.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct EmbeddingMeta {
@@ -52,7 +54,7 @@ struct EmbeddingGatherKernel;
 
 fn gather_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> gmeta: EmbeddingMeta;
 @group(0) @binding(1) var<storage, read> emb_table: array<{ty}>;
 @group(0) @binding(2) var<storage, read> indices: array<u32>;
@@ -79,6 +81,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_EMBEDDING_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -114,7 +117,7 @@ struct EmbeddingScatterAccumulateKernel;
 
 fn scatter_accumulate_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> gmeta: EmbeddingMeta;
 @group(0) @binding(1) var<storage, read> indices: array<u32>;
 @group(0) @binding(2) var<storage, read> grad_output: array<{ty}>;
@@ -123,7 +126,7 @@ fn scatter_accumulate_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> Strin
 @compute @workgroup_size({wg})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let e = gid.x;
-    if (e >= gmeta.offsets.y) {{
+    if (e >= gmeta.offsets.y || e == gmeta.offsets.w) {{
         return;
     }}
     let dim = gmeta.offsets.x;
@@ -140,6 +143,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_EMBEDDING_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -180,7 +184,7 @@ where
                 to_u32(embedding_dim, "embedding dimension")?,
                 to_u32(num_embeddings, "embedding count")?,
                 to_u32(rows, "dispatch size")?,
-                0,
+                u32::MAX,
             ],
         };
         let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<EmbeddingMeta>(1)?)?;
@@ -267,6 +271,27 @@ where
         indices: &WgpuBuffer<u32>,
         grad_output: &WgpuBuffer<T>,
     ) -> Result<()> {
+        self.scatter_add_into_with_padding(
+            device,
+            grad_table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            grad_output,
+            None,
+        )
+    }
+
+    fn scatter_add_into_with_padding(
+        &self,
+        device: &WgpuDevice,
+        grad_table: &WgpuBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &WgpuBuffer<u32>,
+        grad_output: &WgpuBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
         let updates = validate_embedding_scatter_add_shape(
             grad_table.len(),
             num_embeddings,
@@ -274,17 +299,22 @@ where
             indices.len(),
             grad_output.len(),
         )?;
+        let padding_idx = validate_embedding_padding_idx(padding_idx, num_embeddings)?;
         if updates == 0 {
             return Ok(());
         }
         let block_width = BlockWidth::DEFAULT;
+        let padding_u32 = padding_idx
+            .map(|idx| to_u32(idx, "embedding padding index"))
+            .transpose()?
+            .unwrap_or(u32::MAX);
 
         let meta = EmbeddingMeta {
             offsets: [
                 to_u32(embedding_dim, "embedding dimension")?,
                 to_u32(num_embeddings, "embedding count")?,
                 to_u32(updates, "dispatch size")?,
-                0,
+                padding_u32,
             ],
         };
         let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<EmbeddingMeta>(1)?)?;
@@ -402,4 +432,27 @@ fn submit_pass(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
     encode_compute_pass(&mut encoder, pipeline, &bind_group, groups, label);
     device.queue().submit(Some(encoder.finish()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_embedding_shaders_emit_enable_f16_prelude_and_padding_guard() {
+        let gather = gather_shader::<eunomia::F16>(BlockWidth::DEFAULT);
+        assert!(
+            gather.starts_with("enable f16;"),
+            "gather shader missing enable f16 prelude: {gather}"
+        );
+        let scatter = scatter_accumulate_shader::<eunomia::F16>(BlockWidth::DEFAULT);
+        assert!(
+            scatter.starts_with("enable f16;"),
+            "scatter shader missing enable f16 prelude: {scatter}"
+        );
+        assert!(
+            scatter.contains("e == gmeta.offsets.w"),
+            "scatter shader missing padding_idx guard: {scatter}"
+        );
+    }
 }

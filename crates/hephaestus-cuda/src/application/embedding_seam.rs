@@ -20,7 +20,7 @@ use eunomia::Pod;
 use hephaestus_core::{
     BlockWidth, ComputeDevice, CudaC, DeviceBuffer, DialectScalar, EmbeddingOps, HephaestusError,
     IdentityToken, Result, SumOp, to_u32, validate_embedding_gather_shape,
-    validate_embedding_scatter_add_shape,
+    validate_embedding_padding_idx, validate_embedding_scatter_add_shape,
 };
 
 use crate::application::pipeline::{
@@ -70,10 +70,19 @@ fn scatter_source<T: DialectScalar<CudaC> + IdentityToken<SumOp, CudaC>>() -> St
     unsigned int* error_flag,
     unsigned int embedding_dim,
     unsigned int num_embeddings,
-    unsigned int rows
+    unsigned int rows,
+    unsigned int padding_idx
 ) {{
     unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < num_embeddings) {{
+        if (r == padding_idx) {{
+            for (unsigned int i = 0u; i < rows; ++i) {{
+                if (indices[i] >= num_embeddings) {{
+                    atomicExch(error_flag, 1u);
+                }}
+            }}
+            return;
+        }}
         for (unsigned int d = 0u; d < embedding_dim; ++d) {{
             {ty} acc = {identity};
             for (unsigned int i = 0u; i < rows; ++i) {{
@@ -111,6 +120,7 @@ struct EmbeddingLaunch<'a, F> {
     dim: u32,
     num: u32,
     rows: u32,
+    padding_idx: Option<u32>,
     threads: usize,
     key: PipelineKey,
     entry: &'static str,
@@ -132,10 +142,11 @@ impl<F: FnOnce() -> String> EmbeddingLaunch<'_, F> {
         let mut dim_val = self.dim;
         let mut num_val = self.num;
         let mut rows_val = self.rows;
+        let mut padding_val = self.padding_idx.unwrap_or(u32::MAX);
 
         // Argument list mirrors the embedding kernels' (const T*,
-        // const unsigned int*, T*, unsigned int*, unsigned int x3).
-        let mut args: [*mut core::ffi::c_void; 7] = [
+        // const unsigned int*, T*, unsigned int*, unsigned int x3[, unsigned int]).
+        let mut args = vec![
             core::ptr::addr_of_mut!(source_ptr).cast::<u64>().cast(),
             core::ptr::addr_of_mut!(indices_ptr).cast::<u64>().cast(),
             core::ptr::addr_of_mut!(dest_ptr).cast::<u64>().cast(),
@@ -144,6 +155,9 @@ impl<F: FnOnce() -> String> EmbeddingLaunch<'_, F> {
             core::ptr::addr_of_mut!(num_val).cast::<u32>().cast(),
             core::ptr::addr_of_mut!(rows_val).cast::<u32>().cast(),
         ];
+        if self.padding_idx.is_some() {
+            args.push(core::ptr::addr_of_mut!(padding_val).cast::<u32>().cast());
+        }
         launch_kernel(
             self.device,
             &kernel,
@@ -201,6 +215,7 @@ where
             dim: to_u32(embedding_dim, "embedding dimension")?,
             num: to_u32(num_embeddings, "embedding count")?,
             rows: to_u32(rows, "embedding row count")?,
+            padding_idx: None,
             threads: rows,
             key: PipelineKey::EmbeddingGather {
                 scalar: TypeId::of::<T>(),
@@ -223,6 +238,27 @@ where
         indices: &CudaBuffer<u32>,
         grad_out: &CudaBuffer<T>,
     ) -> Result<()> {
+        self.scatter_add_into_with_padding(
+            device,
+            grad_table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            grad_out,
+            None,
+        )
+    }
+
+    fn scatter_add_into_with_padding(
+        &self,
+        device: &CudaDevice,
+        grad_table: &CudaBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &CudaBuffer<u32>,
+        grad_out: &CudaBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
         let rows = validate_embedding_scatter_add_shape(
             grad_table.len(),
             num_embeddings,
@@ -230,6 +266,7 @@ where
             indices.len(),
             grad_out.len(),
         )?;
+        let padding_idx = validate_embedding_padding_idx(padding_idx, num_embeddings)?;
         if rows == 0 {
             return Ok(());
         }
@@ -244,6 +281,10 @@ where
                 ),
             });
         }
+        let padding_u32 = padding_idx
+            .map(|idx| to_u32(idx, "embedding padding index"))
+            .transpose()?
+            .unwrap_or(u32::MAX);
         EmbeddingLaunch {
             device,
             source: grad_out.raw(),
@@ -252,6 +293,7 @@ where
             dim: to_u32(embedding_dim, "embedding dimension")?,
             num: to_u32(num_embeddings, "embedding count")?,
             rows: to_u32(rows, "embedding row count")?,
+            padding_idx: Some(padding_u32),
             threads: num_embeddings,
             key: PipelineKey::EmbeddingScatter {
                 scalar: TypeId::of::<T>(),
