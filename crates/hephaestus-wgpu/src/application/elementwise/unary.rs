@@ -21,7 +21,7 @@ pub use hephaestus_core::{
 
 fn shader_source<Op: UnaryExpr<Wgsl>, T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"@group(0) @binding(0) var<storage, read> a: array<{ty}>;
+        r#"{prelude}@group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
@@ -34,6 +34,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[i] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         expr = <Op as UnaryExpr<Wgsl>>::EXPR,

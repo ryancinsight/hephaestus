@@ -134,6 +134,8 @@ fn metal_zero_enumeration_bound_returns_no_devices() {
             max_compute_workgroup_storage_size: 1,
             max_storage_buffers_per_shader_stage: Some(1),
             max_buffers_and_acceleration_structures_per_shader_stage: Some(1),
+            max_storage_buffer_binding_size: None,
+            max_uniform_buffer_binding_size: None,
             max_immediate_size: 0,
         }
     };
@@ -182,4 +184,39 @@ fn metal_impossible_limits_reject_without_backend_fallback() {
         ),
         other => panic!("impossible Metal limits must reject acquisition: {other:?}"),
     }
+}
+
+#[test]
+fn metal_acquires_512_mib_storage_buffer_binding_limit() {
+    let _trace = trace();
+    let Some(base) = device_or_skip() else {
+        return;
+    };
+    let requested = 512 * 1024 * 1024;
+    let limits = base
+        .device_limits()
+        .with_max_storage_buffer_binding_size(requested);
+    let acquired =
+        WgpuDevice::try_metal_with_device_preference_and_optional_device_features_and_limits(
+            "hephaestus-native-metal-512mib-storage-binding",
+            DevicePreference::HighPerformance,
+            &[],
+            limits,
+        )
+        .expect("Metal adapter should support 512 MiB storage buffer binding");
+
+    let actual = acquired.device_limits();
+    assert!(
+        actual
+            .max_storage_buffer_binding_size
+            .is_some_and(|v| v >= requested),
+        "expected >= {requested}, got {:?}",
+        actual.max_storage_buffer_binding_size
+    );
+    assert!(
+        actual.max_buffer_size >= requested,
+        "expected max_buffer_size >= {requested}, got {}",
+        actual.max_buffer_size
+    );
+    assert!(actual.max_uniform_buffer_binding_size.is_some());
 }

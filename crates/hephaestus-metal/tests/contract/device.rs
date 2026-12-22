@@ -37,6 +37,8 @@ fn metal_zero_device_acquisition_does_not_probe_or_fabricate_a_device() {
             max_compute_workgroup_storage_size: 0,
             max_storage_buffers_per_shader_stage: None,
             max_buffers_and_acceleration_structures_per_shader_stage: None,
+            max_storage_buffer_binding_size: None,
+            max_uniform_buffer_binding_size: None,
             max_immediate_size: 0,
         },
     )

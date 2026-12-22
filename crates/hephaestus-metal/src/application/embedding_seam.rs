@@ -1,7 +1,7 @@
 //! Provider-owned embedding-table gather seam for Metal.
 
 use eunomia::Pod;
-use hephaestus_core::{DialectScalar, EmbeddingOps, IdentityToken, Result, SumOp, Wgsl};
+use hephaestus_core::{DialectScalar, EmbeddingOps, Result, Wgsl};
 use hephaestus_wgpu::WgpuEmbeddingOps;
 
 use crate::infrastructure::buffer::MetalBuffer;
@@ -15,7 +15,7 @@ pub struct MetalEmbeddingOps {
 
 impl<T> EmbeddingOps<MetalDevice, T> for MetalEmbeddingOps
 where
-    T: DialectScalar<Wgsl> + Pod + IdentityToken<SumOp, Wgsl>,
+    T: DialectScalar<Wgsl> + Pod,
 {
     fn gather_into(
         &self,
@@ -52,6 +52,27 @@ where
             embedding_dim,
             &indices.inner,
             &grad_out.inner,
+        )
+    }
+
+    fn scatter_add_into_with_padding(
+        &self,
+        device: &MetalDevice,
+        grad_table: &MetalBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &MetalBuffer<u32>,
+        grad_out: &MetalBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        self.inner.scatter_add_into_with_padding(
+            device.wgpu_device(),
+            &grad_table.inner,
+            num_embeddings,
+            embedding_dim,
+            &indices.inner,
+            &grad_out.inner,
+            padding_idx,
         )
     }
 }

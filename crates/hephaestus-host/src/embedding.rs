@@ -11,7 +11,7 @@ use std::ops::AddAssign;
 use eunomia::Pod;
 use hephaestus_core::{
     EmbeddingOps, HephaestusError, Result, validate_embedding_gather_shape,
-    validate_embedding_scatter_add_shape,
+    validate_embedding_padding_idx, validate_embedding_scatter_add_shape,
 };
 
 use crate::operands::require_disjoint_output;
@@ -64,12 +64,33 @@ impl<T: Pod + Copy + AddAssign> EmbeddingOps<HostDevice, T> for HostEmbeddingOps
 
     fn scatter_add_into(
         &self,
+        device: &HostDevice,
+        grad_table: &HostBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &HostBuffer<u32>,
+        grad_output: &HostBuffer<T>,
+    ) -> Result<()> {
+        self.scatter_add_into_with_padding(
+            device,
+            grad_table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            grad_output,
+            None,
+        )
+    }
+
+    fn scatter_add_into_with_padding(
+        &self,
         _device: &HostDevice,
         grad_table: &HostBuffer<T>,
         num_embeddings: usize,
         embedding_dim: usize,
         indices: &HostBuffer<u32>,
         grad_output: &HostBuffer<T>,
+        padding_idx: Option<usize>,
     ) -> Result<()> {
         require_disjoint_output(grad_output, grad_output, grad_table)?;
 
@@ -82,6 +103,7 @@ impl<T: Pod + Copy + AddAssign> EmbeddingOps<HostDevice, T> for HostEmbeddingOps
             index_cells.len(),
             grad_cells.len(),
         )?;
+        let padding_idx = validate_embedding_padding_idx(padding_idx, num_embeddings)?;
 
         let mut table_cells = grad_table.write();
         for row in 0..updates {
@@ -97,6 +119,9 @@ impl<T: Pod + Copy + AddAssign> EmbeddingOps<HostDevice, T> for HostEmbeddingOps
                          range for {num_embeddings} embeddings"
                     ),
                 });
+            }
+            if padding_idx == Some(index) {
+                continue;
             }
             let table_base = index * embedding_dim;
             let grad_base = row * embedding_dim;

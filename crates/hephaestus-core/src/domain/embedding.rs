@@ -71,6 +71,69 @@ pub trait EmbeddingOps<D: ComputeDevice, T: Pod> {
         indices: &D::Buffer<u32>,
         grad_output: &D::Buffer<T>,
     ) -> Result<()>;
+
+    /// Scatter-add the upstream gradient into the table gradient, in place,
+    /// optionally ignoring updates whose index equals `padding_idx`.
+    ///
+    /// When `padding_idx` is `Some(pad)`, `pad` must be `< num_embeddings`,
+    /// out-of-range indices in `indices` are still rejected, and rows at
+    /// `grad_table[pad]` are left untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when the buffer lengths do not agree
+    /// with `num_embeddings`/`embedding_dim`, when `padding_idx` is out of
+    /// range, when any index in `indices` is `>= num_embeddings`, or when the
+    /// backend dispatch fails.
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_add_into_with_padding(
+        &self,
+        device: &D,
+        grad_table: &D::Buffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &D::Buffer<u32>,
+        grad_output: &D::Buffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        validate_embedding_padding_idx(padding_idx, num_embeddings)?;
+        match padding_idx {
+            None => self.scatter_add_into(
+                device,
+                grad_table,
+                num_embeddings,
+                embedding_dim,
+                indices,
+                grad_output,
+            ),
+            Some(_) => Err(HephaestusError::InvalidConfiguration {
+                message: "backend does not support embedding scatter_add_into_with_padding"
+                    .to_string(),
+            }),
+        }
+    }
+}
+
+/// Validate an optional embedding padding index against `num_embeddings`.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `padding_idx` is
+/// `>= num_embeddings`.
+pub fn validate_embedding_padding_idx(
+    padding_idx: Option<usize>,
+    num_embeddings: usize,
+) -> Result<Option<usize>> {
+    if let Some(idx) = padding_idx
+        && idx >= num_embeddings
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "embedding padding_idx {idx} is out of range for {num_embeddings} embeddings"
+            ),
+        });
+    }
+    Ok(padding_idx)
 }
 
 /// Validate `table`/`output` lengths against `num_embeddings`,
@@ -212,5 +275,25 @@ mod tests {
         let err = validate_embedding_scatter_add_shape(0, usize::MAX, 2, 0, 0)
             .expect_err("dimension overflow");
         assert!(matches!(err, HephaestusError::InvalidConfiguration { .. }));
+    }
+
+    #[test]
+    fn padding_idx_validation_accepts_in_range_and_rejects_oob() {
+        assert_eq!(
+            validate_embedding_padding_idx(None, 0).expect("None valid"),
+            None
+        );
+        assert_eq!(
+            validate_embedding_padding_idx(Some(1), 4).expect("in range"),
+            Some(1)
+        );
+        assert!(matches!(
+            validate_embedding_padding_idx(Some(4), 4),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+        assert!(matches!(
+            validate_embedding_padding_idx(Some(0), 0),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
     }
 }

@@ -6,8 +6,8 @@
 //! [`hephaestus_wgpu::WgpuAxisReductionOps`] on the device's WGPU handle.
 
 use hephaestus_core::{
-    AxisReductionOps, CombineExpr, DialectScalar, IdentityToken, OpIdentity, ProdOp, Result,
-    StridedView, SumOp, Wgsl,
+    AxisReductionOps, CombineExpr, DialectScalar, IdentityToken, MaxOp, MinOp, OpIdentity, ProdOp,
+    Result, StridedView, SumOp, Wgsl,
 };
 use hephaestus_wgpu::{PreparedAxisReduction, WgpuAxisReductionOps, WgpuDevice};
 
@@ -109,6 +109,97 @@ where
             &self.inner,
             device.wgpu_device(),
             prepared,
+        )
+    }
+
+    fn reduce_axis3_into<Op>(
+        &self,
+        device: &MetalDevice,
+        input: StridedView<'_, MetalBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, MetalBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        Op: CombineExpr<Wgsl>,
+        T: OpIdentity<Op> + IdentityToken<Op, Wgsl>,
+    {
+        self.inner.reduce_axis3_into::<Op>(
+            device.wgpu_device(),
+            StridedView::new(&input.buffer.inner, input.layout),
+            axis,
+            StridedView::new(&output.buffer.inner, output.layout),
+        )
+    }
+
+    fn prod_axis3_into(
+        &self,
+        device: &MetalDevice,
+        input: StridedView<'_, MetalBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, MetalBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<ProdOp> + IdentityToken<ProdOp, Wgsl>,
+    {
+        self.inner.prod_axis3_into(
+            device.wgpu_device(),
+            StridedView::new(&input.buffer.inner, input.layout),
+            axis,
+            StridedView::new(&output.buffer.inner, output.layout),
+        )
+    }
+
+    fn mean_axis3_into(
+        &self,
+        device: &MetalDevice,
+        input: StridedView<'_, MetalBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, MetalBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<SumOp> + IdentityToken<SumOp, Wgsl>,
+    {
+        self.inner.mean_axis3_into(
+            device.wgpu_device(),
+            StridedView::new(&input.buffer.inner, input.layout),
+            axis,
+            StridedView::new(&output.buffer.inner, output.layout),
+        )
+    }
+
+    fn min_axis3_into(
+        &self,
+        device: &MetalDevice,
+        input: StridedView<'_, MetalBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, MetalBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<MinOp> + IdentityToken<MinOp, Wgsl>,
+    {
+        self.inner.min_axis3_into(
+            device.wgpu_device(),
+            StridedView::new(&input.buffer.inner, input.layout),
+            axis,
+            StridedView::new(&output.buffer.inner, output.layout),
+        )
+    }
+
+    fn max_axis3_into(
+        &self,
+        device: &MetalDevice,
+        input: StridedView<'_, MetalBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, MetalBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        T: OpIdentity<MaxOp> + IdentityToken<MaxOp, Wgsl>,
+    {
+        self.inner.max_axis3_into(
+            device.wgpu_device(),
+            StridedView::new(&input.buffer.inner, input.layout),
+            axis,
+            StridedView::new(&output.buffer.inner, output.layout),
         )
     }
 }

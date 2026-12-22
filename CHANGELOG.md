@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.40.0] - 2026-12-22
+
+### Breaking
+
+- [minor] `hephaestus-core` 0.40.0 (with `hephaestus-{wgpu,cuda,rocm,metal}` 0.38.0 and `hephaestus-host` 0.37.0) adds `pub max_storage_buffer_binding_size: Option<u64>` and `pub max_uniform_buffer_binding_size: Option<u64>` to `DeviceLimits` (with `with_max_storage_buffer_binding_size` and `with_max_uniform_buffer_binding_size` builders), lifting WGPU/Metal's 128 MiB storage-buffer binding cap when requested.
+
+### Added
+
+- [minor] `EmbeddingOps::scatter_add_into_with_padding` (defaulted) and `validate_embedding_padding_idx`, packing optional `padding_idx` into `EmbeddingMeta.offsets[3]` (`u32::MAX` sentinel) for zero-copy GPU `padding_idx` masking across all dtypes including odd-width `F16`.
+
+- [minor] Native rank-3 `[outer, r, inner]` axis reduction kernels and defaulted `AxisReductionOps::{reduce,prod,mean,min,max}_axis3_into` seam methods (`AxisReduction3Meta`, `AxisReduction3Dispatch`, `plan_axis_reduction_3d`) with 2D-grid tiled and parallel WGSL dispatch (`workgroups_2d`).
+
+### Fixed
+
+- [patch] Preserve all-`-inf` / all-`+inf` slices in rank-2 and rank-3 `min`/`max` axis reductions via valid-lane initialization across WGPU/Metal, Host, CUDA, and ROCm.
+
+- [patch] Emit `T::PRELUDE` (`enable f16;`) at byte 0 across WGPU/Metal `embedding_seam`, `strided`, `elementwise_seam`, `elementwise`, `linalg/matmul` (plus `MatmulZero for eunomia::F16`), and `cat_seam`; pad scalar uniform uploads to `>= 4` bytes for `F16`.
+
+- [patch] Upgrade `encode_strided` and `PreparedElementwise` to 2D workgroup grid dispatch (`>16.77M` elements) with `g >= max_g` / `tile_idx >= max_tiles` phantom-workgroup guards preventing `u32` wraparound near `u32::MAX`.
+
+- [patch] Enforce explicit `max_{storage,uniform}_buffer_binding_size` requests against `actual.max_buffer_size` on CUDA/ROCm, validate signed reduction offsets via `to_shader_offset_u32`, reject empty reduced axes in default `min_axis3_into`/`max_axis3_into`, drop unused `axis`/`width` fields from CUDA/ROCm `PipelineKey::AxisReduction3`/`MeanAxis3`, and remove unused `IdentityToken<SumOp, Wgsl>` bound in `hephaestus-metal/src/application/embedding_seam.rs`.
+
 ## [0.39.0] - 2026-12-21
 
 ### Breaking

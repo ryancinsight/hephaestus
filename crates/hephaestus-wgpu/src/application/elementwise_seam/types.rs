@@ -12,7 +12,8 @@ pub struct PreparedElementwise {
     pub(crate) owner: PipelineCache,
     pub(crate) pipeline: Option<wgpu::ComputePipeline>,
     pub(crate) bind_group: Option<wgpu::BindGroup>,
-    pub(crate) groups: u32,
+    pub(crate) groups_x: u32,
+    pub(crate) groups_y: u32,
     pub(crate) _meta_buffer: Option<crate::infrastructure::pool::PooledBuffer>,
     pub(crate) _scalar_buffer: Option<crate::infrastructure::pool::PooledBuffer>,
 }

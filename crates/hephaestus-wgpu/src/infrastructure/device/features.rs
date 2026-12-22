@@ -62,6 +62,8 @@ impl WgpuDevice {
             max_buffers_and_acceleration_structures_per_shader_stage: Some(
                 limits.max_buffers_and_acceleration_structures_per_shader_stage,
             ),
+            max_storage_buffer_binding_size: Some(limits.max_storage_buffer_binding_size),
+            max_uniform_buffer_binding_size: Some(limits.max_uniform_buffer_binding_size),
             max_immediate_size: limits.max_immediate_size,
         }
     }
@@ -81,8 +83,22 @@ impl WgpuDevice {
             .unwrap_or(downlevel.max_buffers_and_acceleration_structures_per_shader_stage)
             .max(max_storage_buffers);
 
+        let max_storage_buffer_binding_size = required
+            .max_storage_buffer_binding_size
+            .unwrap_or(downlevel.max_storage_buffer_binding_size);
+        let max_uniform_buffer_binding_size = required
+            .max_uniform_buffer_binding_size
+            .unwrap_or(downlevel.max_uniform_buffer_binding_size);
+        // WGPU requires `max_buffer_size >= max_storage_buffer_binding_size` and
+        // `>= max_uniform_buffer_binding_size`; lift it automatically when a
+        // caller raises a binding limit without also lifting `max_buffer_size`.
+        let max_buffer_size = required
+            .max_buffer_size
+            .max(max_storage_buffer_binding_size)
+            .max(max_uniform_buffer_binding_size);
+
         wgpu::Limits {
-            max_buffer_size: required.max_buffer_size,
+            max_buffer_size,
             max_compute_workgroup_size_x: required.max_compute_workgroup_size_x,
             max_compute_workgroup_size_y: required.max_compute_workgroup_size_y,
             max_compute_workgroup_size_z: required.max_compute_workgroup_size_z,
@@ -91,6 +107,8 @@ impl WgpuDevice {
             max_buffers_and_acceleration_structures_per_shader_stage:
                 max_buffers_and_acceleration_structures,
             max_storage_buffers_per_shader_stage: max_storage_buffers,
+            max_storage_buffer_binding_size,
+            max_uniform_buffer_binding_size,
             max_immediate_size: required.max_immediate_size,
             ..downlevel
         }

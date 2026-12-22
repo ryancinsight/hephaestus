@@ -71,8 +71,39 @@ pub struct DeviceLimits {
     /// when the backend has no equivalent combined slot limit (CUDA flat
     /// kernel arguments).
     pub max_buffers_and_acceleration_structures_per_shader_stage: Option<u32>,
+    /// Maximum storage-buffer binding size in bytes, when the backend enforces
+    /// a per-binding storage limit separate from [`Self::max_buffer_size`].
+    ///
+    /// WGPU distinguishes the maximum buffer allocation size from the maximum
+    /// bytes bindable to a single storage-buffer slot (defaulting to 128 MiB
+    /// under downlevel/default limits even when larger buffers can be
+    /// allocated). Backends without a separate per-binding limit report `None`.
+    pub max_storage_buffer_binding_size: Option<u64>,
+    /// Maximum uniform-buffer binding size in bytes, when the backend enforces
+    /// a per-binding uniform limit separate from [`Self::max_buffer_size`].
+    ///
+    /// Backends without a separate per-binding limit report `None`.
+    pub max_uniform_buffer_binding_size: Option<u64>,
     /// Maximum immediate shader-data byte count.
     pub max_immediate_size: u32,
+}
+
+impl DeviceLimits {
+    /// Return a copy of `self` with [`Self::max_storage_buffer_binding_size`]
+    /// set to `bytes`.
+    #[must_use]
+    pub const fn with_max_storage_buffer_binding_size(mut self, bytes: u64) -> Self {
+        self.max_storage_buffer_binding_size = Some(bytes);
+        self
+    }
+
+    /// Return a copy of `self` with [`Self::max_uniform_buffer_binding_size`]
+    /// set to `bytes`.
+    #[must_use]
+    pub const fn with_max_uniform_buffer_binding_size(mut self, bytes: u64) -> Self {
+        self.max_uniform_buffer_binding_size = Some(bytes);
+        self
+    }
 }
 
 #[doc(hidden)]
@@ -370,5 +401,30 @@ mod tests {
         assert!(validate_buffer_size::<u8>(3).is_ok());
         assert!(validate_buffer_size::<u16>(27).is_ok());
         assert!(validate_slice_alignment(&[0_u16; 27]).is_ok());
+    }
+
+    #[test]
+    fn device_limits_builders_set_binding_sizes() {
+        let base = DeviceLimits {
+            max_buffer_size: 256,
+            max_compute_workgroup_size_x: 64,
+            max_compute_workgroup_size_y: 64,
+            max_compute_workgroup_size_z: 64,
+            max_compute_invocations_per_workgroup: 64,
+            max_compute_workgroup_storage_size: 16384,
+            max_storage_buffers_per_shader_stage: Some(4),
+            max_buffers_and_acceleration_structures_per_shader_stage: Some(4),
+            max_storage_buffer_binding_size: None,
+            max_uniform_buffer_binding_size: None,
+            max_immediate_size: 0,
+        };
+        let updated = base
+            .with_max_storage_buffer_binding_size(512 * 1024 * 1024)
+            .with_max_uniform_buffer_binding_size(64 * 1024);
+        assert_eq!(
+            updated.max_storage_buffer_binding_size,
+            Some(512 * 1024 * 1024)
+        );
+        assert_eq!(updated.max_uniform_buffer_binding_size, Some(64 * 1024));
     }
 }

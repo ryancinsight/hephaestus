@@ -64,6 +64,10 @@ fn module_cases_share_process_state() {
             elevated_storage_limit_raises_the_aggregate_buffer_limit as fn(),
         ),
         (
+            "binding_size_limits_round_trip_and_lift_max_buffer_size",
+            binding_size_limits_round_trip_and_lift_max_buffer_size as fn(),
+        ),
+        (
             "staging_pool_serves_sustained_readback_traffic",
             staging_pool_serves_sustained_readback_traffic as fn(),
         ),
@@ -301,4 +305,41 @@ fn elevated_storage_limit_raises_the_aggregate_buffer_limit() {
         limits.max_buffers_and_acceleration_structures_per_shader_stage,
         32
     );
+}
+
+fn binding_size_limits_round_trip_and_lift_max_buffer_size() {
+    let downlevel = WgpuDevice::downlevel_device_limits();
+    let wgpu_downlevel = wgpu::Limits::downlevel_defaults();
+    assert_eq!(
+        downlevel.max_storage_buffer_binding_size,
+        Some(wgpu_downlevel.max_storage_buffer_binding_size)
+    );
+    assert_eq!(
+        downlevel.max_uniform_buffer_binding_size,
+        Some(wgpu_downlevel.max_uniform_buffer_binding_size)
+    );
+
+    let storage_binding = 512 * 1024 * 1024;
+    let uniform_binding = 64 * 1024;
+    let mut required = downlevel;
+    required.max_buffer_size = 128 * 1024 * 1024;
+    required = required
+        .with_max_storage_buffer_binding_size(storage_binding)
+        .with_max_uniform_buffer_binding_size(uniform_binding);
+
+    let mapped = WgpuDevice::wgpu_limits_from_device_limits(required);
+    assert_eq!(mapped.max_storage_buffer_binding_size, storage_binding);
+    assert_eq!(mapped.max_uniform_buffer_binding_size, uniform_binding);
+    assert_eq!(mapped.max_buffer_size, storage_binding);
+
+    let round_tripped = WgpuDevice::device_limits_from_wgpu(&mapped);
+    assert_eq!(
+        round_tripped.max_storage_buffer_binding_size,
+        Some(storage_binding)
+    );
+    assert_eq!(
+        round_tripped.max_uniform_buffer_binding_size,
+        Some(uniform_binding)
+    );
+    assert_eq!(round_tripped.max_buffer_size, storage_binding);
 }

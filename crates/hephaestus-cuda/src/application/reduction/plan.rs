@@ -1,5 +1,6 @@
 use hephaestus_core::{
-    AxisReductionDispatch, BlockWidth, DeviceBuffer, HephaestusError, Result, plan_axis_reduction,
+    AxisReduction3Dispatch, AxisReductionDispatch, BlockWidth, DeviceBuffer, HephaestusError,
+    Result, plan_axis_reduction, plan_axis_reduction_3d,
 };
 
 use crate::CudaDevice;
@@ -67,6 +68,68 @@ pub(crate) fn launch_axis_dispatch<T>(
         device,
         kernel,
         LaunchConfig::linear(dispatch.groups, width),
+        &mut args,
+    )
+}
+
+pub(crate) fn axis3_len<T>(input: StridedOperand<'_, T, 3>, axis: usize) -> Result<usize> {
+    input
+        .layout
+        .shape()
+        .get(axis)
+        .copied()
+        .ok_or_else(|| HephaestusError::DispatchFailed {
+            message: format!("axis {axis} is out of bounds for rank-3 reduction"),
+        })
+}
+
+pub(crate) fn plan_axis_reduction3_dispatch<T>(
+    input: StridedOperand<'_, T, 3>,
+    axis: usize,
+    output: StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<Option<AxisReduction3Dispatch>> {
+    plan_axis_reduction_3d(
+        input.layout,
+        input.buffer.len(),
+        output.layout,
+        output.buffer.len(),
+        axis,
+        width,
+        input.buffer.aliases(output.buffer),
+    )
+}
+
+pub(crate) fn launch_axis3_dispatch<T>(
+    device: &CudaDevice,
+    kernel: &SafeCachedKernel,
+    dispatch: AxisReduction3Dispatch,
+    input: &StridedOperand<'_, T, 3>,
+    output: &StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<()> {
+    let groups = width
+        .checked_covering_blocks(u64::from(dispatch.meta.offsets[3]))
+        .ok_or_else(|| HephaestusError::DispatchFailed {
+            message: format!(
+                "output length {} exceeds u32 workgroup range",
+                dispatch.meta.offsets[3]
+            ),
+        })?;
+    let mut meta_val = dispatch.meta;
+    let mut in_ptr = input.buffer.raw();
+    let mut out_ptr = output.buffer.raw();
+
+    let mut args: [*mut std::ffi::c_void; 3] = [
+        std::ptr::from_mut(&mut meta_val).cast(),
+        std::ptr::from_mut(&mut in_ptr).cast(),
+        std::ptr::from_mut(&mut out_ptr).cast(),
+    ];
+
+    launch_kernel(
+        device,
+        kernel,
+        LaunchConfig::linear(groups, width),
         &mut args,
     )
 }

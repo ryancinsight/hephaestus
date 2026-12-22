@@ -4,8 +4,9 @@ mod prepared;
 mod shaders;
 
 pub use api::{
-    max_axis, max_axis_into, mean_axis, mean_axis_into, min_axis, min_axis_into, prod_axis,
-    prod_axis_into, reduce_axis, reduce_axis_into, sum_axis, sum_axis_into,
+    max_axis, max_axis_into, max_axis3_into, mean_axis, mean_axis_into, mean_axis3_into, min_axis,
+    min_axis_into, min_axis3_into, prod_axis, prod_axis_into, prod_axis3_into, reduce_axis,
+    reduce_axis_into, reduce_axis3_into, sum_axis, sum_axis_into,
 };
 pub use api::{
     prepare_max_axis_into, prepare_mean_axis_into, prepare_min_axis_into, prepare_reduce_axis_into,

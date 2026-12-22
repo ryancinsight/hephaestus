@@ -12,9 +12,10 @@ use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
 use super::dispatch::{
-    PreparedAxisReduction, axis_len, axis_reduction_pipeline, dispatch_axis_reduction,
-    empty_prepared_axis_reduction, mean_axis_pipeline, plan_axis_reduction_dispatch,
-    prepared_axis_reduction,
+    PreparedAxisReduction, axis_len, axis_reduction_pipeline, axis_reduction3_pipeline, axis3_len,
+    dispatch_axis_reduction, dispatch_axis_reduction3, empty_prepared_axis_reduction,
+    mean_axis_pipeline, mean_axis3_pipeline, plan_axis_reduction_dispatch,
+    plan_axis_reduction3_dispatch, prepared_axis_reduction,
 };
 
 /// Prepare a rank-2 axis reduction over fixed input/output buffers and layouts.
@@ -368,6 +369,97 @@ where
         width,
     )?;
     Ok(output)
+}
+
+/// Reduce a rank-3 strided tensor along `axis`, preserving the reduced axis as
+/// length one.
+pub fn reduce_axis3_into<Op, T>(
+    device: &WgpuDevice,
+    input: StridedOperand<'_, T, 3>,
+    axis: usize,
+    output: StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<()>
+where
+    Op: CombineExpr<Wgsl>,
+    T: DialectScalar<Wgsl> + Pod + OpIdentity<Op> + IdentityToken<Op, Wgsl>,
+{
+    let Some(mut dispatch) = plan_axis_reduction3_dispatch(input, axis, output, width)? else {
+        return Ok(());
+    };
+    let pipeline = axis_reduction3_pipeline::<Op, T>(device, width, &mut dispatch)?;
+    dispatch_axis_reduction3(device, &pipeline, input, output, dispatch)
+}
+
+/// Product-reduce a rank-3 strided tensor along `axis`, preserving the reduced
+/// axis as length one.
+#[inline]
+pub fn prod_axis3_into<T>(
+    device: &WgpuDevice,
+    input: StridedOperand<'_, T, 3>,
+    axis: usize,
+    output: StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<()>
+where
+    T: DialectScalar<Wgsl> + Pod + OpIdentity<ProdOp> + IdentityToken<ProdOp, Wgsl>,
+{
+    reduce_axis3_into::<ProdOp, T>(device, input, axis, output, width)
+}
+
+/// Min-reduce a rank-3 strided tensor along `axis`, preserving the reduced axis
+/// as length one and rejecting empty reduced axes.
+#[inline]
+pub fn min_axis3_into<T>(
+    device: &WgpuDevice,
+    input: StridedOperand<'_, T, 3>,
+    axis: usize,
+    output: StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<()>
+where
+    T: DialectScalar<Wgsl> + Pod + OpIdentity<MinOp> + IdentityToken<MinOp, Wgsl>,
+{
+    reject_empty_axis(axis3_len(input, axis)?, "min_axis3", axis)?;
+    reduce_axis3_into::<MinOp, T>(device, input, axis, output, width)
+}
+
+/// Max-reduce a rank-3 strided tensor along `axis`, preserving the reduced axis
+/// as length one and rejecting empty reduced axes.
+#[inline]
+pub fn max_axis3_into<T>(
+    device: &WgpuDevice,
+    input: StridedOperand<'_, T, 3>,
+    axis: usize,
+    output: StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<()>
+where
+    T: DialectScalar<Wgsl> + Pod + OpIdentity<MaxOp> + IdentityToken<MaxOp, Wgsl>,
+{
+    reject_empty_axis(axis3_len(input, axis)?, "max_axis3", axis)?;
+    reduce_axis3_into::<MaxOp, T>(device, input, axis, output, width)
+}
+
+/// Mean-reduce a rank-3 strided tensor along `axis`, preserving the reduced
+/// axis as length one and rejecting empty reduced axes.
+pub fn mean_axis3_into<T>(
+    device: &WgpuDevice,
+    input: StridedOperand<'_, T, 3>,
+    axis: usize,
+    output: StridedOperand<'_, T, 3>,
+    width: BlockWidth,
+) -> Result<()>
+where
+    T: DialectScalar<Wgsl> + Pod + OpIdentity<SumOp> + IdentityToken<SumOp, Wgsl>,
+{
+    let reduced_axis_len = axis3_len(input, axis)?;
+    reject_empty_axis(reduced_axis_len, "mean_axis3", axis)?;
+    let Some(mut dispatch) = plan_axis_reduction3_dispatch(input, axis, output, width)? else {
+        return Ok(());
+    };
+    let pipeline = mean_axis3_pipeline::<T>(device, width, &mut dispatch)?;
+    dispatch_axis_reduction3(device, &pipeline, input, output, dispatch)
 }
 
 /// Run reduction on the device, returning a 1-element buffer holding the result.

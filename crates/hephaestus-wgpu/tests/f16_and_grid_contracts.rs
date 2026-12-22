@@ -1,0 +1,327 @@
+//! Live Metal/WGPU `ShaderF16` and 2D-grid (>16.77M elements) contract tests.
+
+use super::device_features::device_with_optional_features;
+use eunomia::F16;
+use hephaestus_core::{
+    AddOp, AxisReductionOps, BlockWidth, CatOps, ComputeDevice, DeviceFeature, ElementwiseOps,
+    EmbeddingOps, IdentityOp, MulOp, StridedView, SumOp,
+};
+use hephaestus_wgpu::{
+    StridedOperand, WgpuAxisReductionOps, WgpuCatOps, WgpuDevice, WgpuElementwiseOps,
+    WgpuEmbeddingOps, binary_elementwise_into, matmul_into, scalar_elementwise_into,
+    scalar_elementwise_strided_into, unary_elementwise_into, unary_elementwise_strided_into,
+};
+use leto::Layout;
+
+fn acquire_f16_device() -> Option<WgpuDevice> {
+    let device =
+        device_with_optional_features("hephaestus-f16-contracts", &[DeviceFeature::ShaderF16])?;
+    if !device.supports_device_feature(DeviceFeature::ShaderF16) {
+        return None;
+    }
+    Some(device)
+}
+
+fn bits(values: &[F16]) -> Vec<u16> {
+    values.iter().copied().map(F16::to_bits).collect()
+}
+
+pub(crate) fn f16_kernels_execute_end_to_end_on_metal() {
+    let Some(device) = acquire_f16_device() else {
+        return;
+    };
+
+    let one = F16::from_bits(0x3C00); // 1.0
+    let two = F16::from_bits(0x4000); // 2.0
+    let three = F16::from_bits(0x4200); // 3.0
+    let four = F16::from_bits(0x4400); // 4.0
+    let neg_inf = F16::from_bits(0xFC00); // -inf
+
+    // 1. Strided IdentityOp (contiguous materialization of transposed [2, 2])
+    let src_2x2 = device.upload(&[one, two, three, four]).expect("upload");
+    let transposed = Layout::try_new([2, 2], [1, 2], 0).expect("transposed");
+    let contig = Layout::c_contiguous([2, 2]).expect("contig");
+    let dst_2x2 = device.alloc_zeroed::<F16>(4).expect("alloc");
+    unary_elementwise_strided_into::<IdentityOp, F16, 2>(
+        &device,
+        StridedOperand {
+            buffer: &src_2x2,
+            layout: &transposed,
+        },
+        StridedOperand {
+            buffer: &dst_2x2,
+            layout: &contig,
+        },
+        BlockWidth::DEFAULT,
+    )
+    .expect("strided f16 IdentityOp");
+    assert_eq!(
+        bits(&device.download_owned(&dst_2x2).expect("dl")),
+        bits(&[one, three, two, four])
+    );
+
+    // 2. Strided scalar add (4-byte uniform padding for 2-byte F16)
+    let scalar_dst = device.alloc_zeroed::<F16>(4).expect("alloc scalar");
+    scalar_elementwise_strided_into::<AddOp, F16, 2>(
+        &device,
+        StridedOperand {
+            buffer: &src_2x2,
+            layout: &contig,
+        },
+        two,
+        StridedOperand {
+            buffer: &scalar_dst,
+            layout: &contig,
+        },
+        BlockWidth::DEFAULT,
+    )
+    .expect("strided f16 scalar add");
+    assert_eq!(
+        bits(&device.download_owned(&scalar_dst).expect("dl")),
+        bits(&[
+            three,
+            four,
+            F16::from_bits(0x4500), // 5.0
+            F16::from_bits(0x4600), // 6.0
+        ])
+    );
+
+    // 3. Contiguous elementwise unary / binary / scalar
+    let ew_unary = device.alloc_zeroed::<F16>(4).expect("alloc ew unary");
+    unary_elementwise_into::<IdentityOp, F16>(&device, &src_2x2, &ew_unary, BlockWidth::DEFAULT)
+        .expect("contiguous f16 unary");
+    assert_eq!(
+        bits(&device.download_owned(&ew_unary).expect("dl")),
+        bits(&[one, two, three, four])
+    );
+
+    let ew_binary = device.alloc_zeroed::<F16>(4).expect("alloc ew binary");
+    binary_elementwise_into::<AddOp, F16>(
+        &device,
+        &src_2x2,
+        &ew_unary,
+        &ew_binary,
+        BlockWidth::DEFAULT,
+    )
+    .expect("contiguous f16 binary");
+    assert_eq!(
+        bits(&device.download_owned(&ew_binary).expect("dl")),
+        bits(&[
+            two,
+            four,
+            F16::from_bits(0x4600), // 6.0
+            F16::from_bits(0x4800), // 8.0
+        ])
+    );
+
+    let ew_scalar = device.alloc_zeroed::<F16>(4).expect("alloc ew scalar");
+    scalar_elementwise_into::<MulOp, F16>(&device, &src_2x2, two, &ew_scalar, BlockWidth::DEFAULT)
+        .expect("contiguous f16 scalar");
+    assert_eq!(
+        bits(&device.download_owned(&ew_scalar).expect("dl")),
+        bits(&[
+            two,
+            four,
+            F16::from_bits(0x4600), // 6.0
+            F16::from_bits(0x4800), // 8.0
+        ])
+    );
+
+    // 4. Prepared elementwise seam unary / binary / scalar
+    let ew_ops = WgpuElementwiseOps;
+    let seam_out = device.alloc_zeroed::<F16>(4).expect("alloc seam");
+    let prep_u = ew_ops
+        .prepare_unary_into::<IdentityOp, 2>(
+            &device,
+            StridedView::new(&src_2x2, &contig),
+            StridedView::new(&seam_out, &contig),
+        )
+        .expect("seam prepare unary");
+    <WgpuElementwiseOps as ElementwiseOps<WgpuDevice, F16>>::dispatch_unary::<2>(
+        &ew_ops, &device, &prep_u,
+    )
+    .expect("seam dispatch unary");
+    assert_eq!(
+        bits(&device.download_owned(&seam_out).expect("dl")),
+        bits(&[one, two, three, four])
+    );
+
+    let prep_b = ew_ops
+        .prepare_binary_into::<AddOp, 2>(
+            &device,
+            StridedView::new(&src_2x2, &contig),
+            StridedView::new(&ew_unary, &contig),
+            StridedView::new(&seam_out, &contig),
+        )
+        .expect("seam prepare binary");
+    <WgpuElementwiseOps as ElementwiseOps<WgpuDevice, F16>>::dispatch_binary::<2>(
+        &ew_ops, &device, &prep_b,
+    )
+    .expect("seam dispatch binary");
+    assert_eq!(
+        bits(&device.download_owned(&seam_out).expect("dl")),
+        bits(&[
+            two,
+            four,
+            F16::from_bits(0x4600), // 6.0
+            F16::from_bits(0x4800), // 8.0
+        ])
+    );
+
+    let prep_s = ew_ops
+        .prepare_scalar_into::<AddOp, 2>(
+            &device,
+            StridedView::new(&src_2x2, &contig),
+            one,
+            StridedView::new(&seam_out, &contig),
+        )
+        .expect("seam prepare scalar");
+    <WgpuElementwiseOps as ElementwiseOps<WgpuDevice, F16>>::dispatch_scalar::<2>(
+        &ew_ops, &device, &prep_s,
+    )
+    .expect("seam dispatch scalar");
+    assert_eq!(
+        bits(&device.download_owned(&seam_out).expect("dl")),
+        bits(&[two, three, four, F16::from_bits(0x4500)])
+    );
+
+    // 5. Matmul f16: [[1, 2], [3, 4]] * [[1, 0], [0, 1]] = [[1, 2], [3, 4]]
+    let eye = device
+        .upload(&[one, F16::ZERO, F16::ZERO, one])
+        .expect("upload eye");
+    let mm_out = device.alloc_zeroed::<F16>(4).expect("alloc mm");
+    matmul_into(
+        &device,
+        StridedOperand {
+            buffer: &src_2x2,
+            layout: &contig,
+        },
+        StridedOperand {
+            buffer: &eye,
+            layout: &contig,
+        },
+        StridedOperand {
+            buffer: &mm_out,
+            layout: &contig,
+        },
+    )
+    .expect("f16 matmul");
+    assert_eq!(
+        bits(&device.download_owned(&mm_out).expect("dl")),
+        bits(&[one, two, three, four])
+    );
+
+    // 6. Cat f16 along axis 0
+    let cat_out = device.alloc_zeroed::<F16>(8).expect("alloc cat");
+    let cat_layout = Layout::c_contiguous([4, 2]).expect("cat layout");
+    WgpuCatOps
+        .cat_into(
+            &device,
+            &[
+                StridedView::new(&src_2x2, &contig),
+                StridedView::new(&eye, &contig),
+            ],
+            0,
+            StridedView::new(&cat_out, &cat_layout),
+        )
+        .expect("f16 cat");
+    assert_eq!(
+        bits(&device.download_owned(&cat_out).expect("dl")),
+        bits(&[one, two, three, four, one, F16::ZERO, F16::ZERO, one])
+    );
+
+    // 7. Embedding gather + scatter_add_into_with_padding f16
+    let emb_ops = WgpuEmbeddingOps;
+    let emb_idx = device.upload(&[1_u32, 0_u32, 1_u32]).expect("emb idx");
+    let emb_out = device.alloc_zeroed::<F16>(6).expect("emb out");
+    emb_ops
+        .gather_into(&device, &src_2x2, 2, 2, &emb_idx, &emb_out)
+        .expect("f16 embedding gather");
+    assert_eq!(
+        bits(&device.download_owned(&emb_out).expect("dl")),
+        bits(&[three, four, one, two, three, four])
+    );
+    let emb_grad_table = device.upload(&[F16::ZERO; 4]).expect("emb grad table");
+    let emb_grad_out = device
+        .upload(&[one, two, three, four, two, one])
+        .expect("emb grad out");
+    emb_ops
+        .scatter_add_into_with_padding(
+            &device,
+            &emb_grad_table,
+            2,
+            2,
+            &emb_idx,
+            &emb_grad_out,
+            Some(1),
+        )
+        .expect("f16 embedding scatter_add_into_with_padding");
+    assert_eq!(
+        bits(&device.download_owned(&emb_grad_table).expect("dl")),
+        bits(&[three, four, F16::ZERO, F16::ZERO])
+    );
+
+    // 8. Rank-3 reduction f16 (sum + max preserving -inf)
+    let r3_in = device.upload(&[neg_inf, neg_inf, one, two]).expect("r3 in");
+    let r3_in_layout = Layout::c_contiguous([2, 2, 1]).expect("r3 in layout");
+    let r3_out_layout = Layout::c_contiguous([2, 1, 1]).expect("r3 out layout");
+    let r3_out = device.alloc_zeroed::<F16>(2).expect("r3 out");
+    WgpuAxisReductionOps
+        .max_axis3_into(
+            &device,
+            StridedView::new(&r3_in, &r3_in_layout),
+            1,
+            StridedView::new(&r3_out, &r3_out_layout),
+        )
+        .expect("f16 max_axis3");
+    assert_eq!(
+        bits(&device.download_owned(&r3_out).expect("dl")),
+        bits(&[neg_inf, two])
+    );
+    WgpuAxisReductionOps
+        .reduce_axis3_into::<SumOp>(
+            &device,
+            StridedView::new(&r3_in, &r3_in_layout),
+            1,
+            StridedView::new(&r3_out, &r3_out_layout),
+        )
+        .expect("f16 sum_axis3");
+    assert_eq!(
+        bits(&device.download_owned(&r3_out).expect("dl")),
+        bits(&[neg_inf, three])
+    );
+}
+
+pub(crate) fn strided_identity_2d_grid_scales_past_16_7m_elements() {
+    let Some(device) = acquire_f16_device() else {
+        return;
+    };
+    // 65,535 * 256 = 16,776,960 max elements in a 1D dispatch; +512 forces groups_y = 2.
+    let len = 65_535 * 256 + 512;
+    let src = device.alloc_zeroed::<F16>(len).expect("alloc large src");
+    let dst = device.alloc_zeroed::<F16>(len).expect("alloc large dst");
+    let tail_val = F16::from_bits(0x4200); // 3.0
+    device
+        .write_sub_buffer(&src, len - 2, &[F16::ZERO, tail_val])
+        .expect("write tail sentinel");
+    let layout = Layout::c_contiguous([len]).expect("large layout");
+    unary_elementwise_strided_into::<IdentityOp, F16, 1>(
+        &device,
+        StridedOperand {
+            buffer: &src,
+            layout: &layout,
+        },
+        StridedOperand {
+            buffer: &dst,
+            layout: &layout,
+        },
+        BlockWidth::DEFAULT,
+    )
+    .expect("strided 2D grid >16.77M elements");
+
+    let mut last = [F16::ZERO; 1];
+    let got = device.download_owned(&dst).expect("download large dst");
+    last[0] = got[len - 1];
+    assert_eq!(last[0].to_bits(), tail_val.to_bits());
+    assert_eq!(got[0].to_bits(), 0);
+}

@@ -6,7 +6,7 @@ use hephaestus_core::{
 };
 
 use crate::application::canary;
-use crate::application::pipeline::{try_cached_pipeline, workgroups};
+use crate::application::pipeline::{try_cached_pipeline, workgroups, workgroups_2d};
 use crate::application::prepared::{checked_bind_group, device_owner};
 use crate::application::strided::{map_layout_err, pad_shape, pad_strides, validate_out};
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -20,21 +20,29 @@ pub(crate) fn scalar_shader<T: DialectScalar<Wgsl>, Op: BinaryExpr<Wgsl>>(
     width: BlockWidth,
 ) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> lmeta: Meta;
 @group(0) @binding(1) var<storage, read> a: array<{ty}>;
 @group(0) @binding(2) var<uniform> scalar: {ty};
 @group(0) @binding(3) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let i = gid.x;
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = lmeta.offsets.w / {wg}u + select(0u, 1u, (lmeta.offsets.w % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{ return; }}
 {decode}    let lhs = a[u32(a_off)];
     let rhs = scalar;
     out[u32(o_off)] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = crate::application::strided::WGSL_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -76,7 +84,8 @@ where
             owner: device_owner(device),
             pipeline: None,
             bind_group: None,
-            groups: 0,
+            groups_x: 0,
+            groups_y: 0,
             _meta_buffer: None,
             _scalar_buffer: None,
         });
@@ -95,7 +104,7 @@ where
         ],
     };
 
-    let groups = workgroups(len, BlockWidth::DEFAULT)?;
+    let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
     let pipeline = try_cached_pipeline(
         device,
         (
@@ -115,11 +124,12 @@ where
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
 
-    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?)?;
+    let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
+    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
 
     device
         .queue()
-        .write_buffer(&scalar_buffer, 0, eunomia::layout::bytes_of(&scalar));
+        .write_buffer(&scalar_buffer, 0, &scalar_bytes);
 
     let bind_group = checked_bind_group(
         device,
@@ -149,7 +159,8 @@ where
         owner: device_owner(device),
         pipeline: Some(pipeline),
         bind_group: Some(bind_group),
-        groups,
+        groups_x,
+        groups_y,
         _meta_buffer: Some(meta_buffer),
         _scalar_buffer: Some(scalar_buffer),
     })

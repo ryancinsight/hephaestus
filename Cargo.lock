@@ -419,9 +419,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "eunomia"
-version = "0.13.6"
+version = "0.13.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12f4f8f581d6b2b831ab7b3df301391efeab795c5436c176f13851893a1eb785"
+checksum = "42f73f01ffa03ed09c681420e662f01313c158d5241f865280765cb7fd3e9b72"
 dependencies = [
  "bytemuck",
  "eunomia-derive",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-core"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "aequitas",
  "cubecl-hip-sys",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "aequitas",
  "criterion",
@@ -796,9 +796,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leto"
-version = "0.55.0"
+version = "0.55.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c0bd51a8bb5cd7b2f561099f5632cdb4f7bd9876e04982de335ed87b31c0e9"
+checksum = "3329c2a9bcb9a9e50552ef5cf117f809bae0b4e9e5593c240dc8155258f54009"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -809,9 +809,9 @@ dependencies = [
 
 [[package]]
 name = "leto-ops"
-version = "0.56.0"
+version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e8193f247a07276a15ef00518e489adc0df4f35a7b98f727d23060d199d5d2b"
+checksum = "4ba4cba08be209439ae78688ef63da19c9050dc7aa158e1063e35a5fbffda32a"
 dependencies = [
  "aequitas",
  "eunomia",

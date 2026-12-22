@@ -30,15 +30,17 @@
 //! empty reduced axis is rejected before any division executes. A length an
 //! integer `T` cannot represent is refused, never wrapped into a wrong divisor.
 
+use std::any::TypeId;
+
 use eunomia::{NumericElement, Pod};
 use hephaestus_core::{
-    AxisReductionMeta, AxisReductionOps, BlockWidth, CombineExpr, DialectScalar, FullReductionOps,
-    HephaestusError, Host, IdentityToken, OpIdentity, Result, StridedView, SumOp,
-    plan_axis_reduction,
+    AxisReduction3Meta, AxisReductionMeta, AxisReductionOps, BlockWidth, CombineExpr,
+    DialectScalar, FullReductionOps, HephaestusError, Host, IdentityToken, MaxOp, MinOp,
+    OpIdentity, Result, StridedView, SumOp, plan_axis_reduction, plan_axis_reduction_3d,
 };
 use leto::{ArrayView, Layout};
 
-use crate::combine::{axis_len, combine_fn, offset_2d, unsupported_operator};
+use crate::combine::{axis_len, axis3_len, combine_fn, offset_2d, offset_3d, unsupported_operator};
 use crate::{HostBuffer, HostDevice, element_count, map_leto_error};
 
 /// Whole-operand reductions for the host reference device.
@@ -147,12 +149,19 @@ pub struct HostPreparedAxisReduction<'op, T> {
     combine: fn(T, T) -> Option<T>,
     identity: T,
     op_name: &'static str,
+    preserve_extremes: bool,
+}
+
+#[inline]
+fn is_extremum_op<Op: 'static>() -> bool {
+    TypeId::of::<Op>() == TypeId::of::<MinOp>() || TypeId::of::<Op>() == TypeId::of::<MaxOp>()
 }
 
 /// Fold each output position's lane under `combine`, in the sequential
 /// left-fold order this module documents, applying `finalize` to the
 /// accumulated value before it is written — identity for a plain reduction,
 /// division by the reduced length for `mean_axis_into`.
+#[allow(clippy::too_many_arguments)]
 fn fold_axis_reduction<T: Copy>(
     meta: &AxisReductionMeta,
     input: &[T],
@@ -160,6 +169,7 @@ fn fold_axis_reduction<T: Copy>(
     combine: fn(T, T) -> Option<T>,
     identity: T,
     op_name: &str,
+    preserve_extremes: bool,
     finalize: impl Fn(T) -> T,
 ) -> Result<()> {
     let axis = meta.offsets[2] as usize;
@@ -167,7 +177,11 @@ fn fold_axis_reduction<T: Copy>(
     let axis_len = meta.input_shape[axis] as usize;
     for i in 0..output_len {
         let (out_row, out_col) = if axis == 0 { (0, i) } else { (i, 0) };
-        let mut acc = identity;
+        let mut acc = if preserve_extremes {
+            None
+        } else {
+            Some(identity)
+        };
         for idx in 0..axis_len {
             let (in_row, in_col) = if axis == 0 {
                 (idx, out_col)
@@ -175,10 +189,60 @@ fn fold_axis_reduction<T: Copy>(
                 (out_row, idx)
             };
             let in_off = offset_2d(meta.offsets[0], meta.input_strides, in_row, in_col);
-            acc = combine(acc, input[in_off]).ok_or_else(|| unsupported_operator(op_name))?;
+            let value = input[in_off];
+            acc = Some(match acc {
+                None => value,
+                Some(prev) => combine(prev, value).ok_or_else(|| unsupported_operator(op_name))?,
+            });
         }
         let out_off = offset_2d(meta.offsets[1], meta.output_strides, out_row, out_col);
-        output[out_off] = finalize(acc);
+        output[out_off] = finalize(acc.unwrap_or(identity));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_axis3_reduction<T: Copy>(
+    meta: &AxisReduction3Meta,
+    input: &[T],
+    output: &mut [T],
+    combine: fn(T, T) -> Option<T>,
+    identity: T,
+    op_name: &str,
+    preserve_extremes: bool,
+    finalize: impl Fn(T) -> T,
+) -> Result<()> {
+    let axis = meta.offsets[2] as usize;
+    let output_len = meta.offsets[3] as usize;
+    let d0 = meta.input_shape[0] as usize;
+    let d1 = meta.input_shape[1] as usize;
+    let d2 = meta.input_shape[2] as usize;
+    for i in 0..output_len {
+        let (out_d0, out_d1, out_d2, axis_len) = match axis {
+            0 => (0, i / d2, i % d2, d0),
+            1 => (i / d2, 0, i % d2, d1),
+            _ => (i / d1, i % d1, 0, d2),
+        };
+        let mut acc = if preserve_extremes {
+            None
+        } else {
+            Some(identity)
+        };
+        for idx in 0..axis_len {
+            let (in_d0, in_d1, in_d2) = match axis {
+                0 => (idx, out_d1, out_d2),
+                1 => (out_d0, idx, out_d2),
+                _ => (out_d0, out_d1, idx),
+            };
+            let in_off = offset_3d(meta.offsets[0], meta.input_strides, in_d0, in_d1, in_d2);
+            let value = input[in_off];
+            acc = Some(match acc {
+                None => value,
+                Some(prev) => combine(prev, value).ok_or_else(|| unsupported_operator(op_name))?,
+            });
+        }
+        let out_off = offset_3d(meta.offsets[1], meta.output_strides, out_d0, out_d1, out_d2);
+        output[out_off] = finalize(acc.unwrap_or(identity));
     }
     Ok(())
 }
@@ -232,6 +296,7 @@ where
             combine_fn::<SumOp, T>(),
             <T as OpIdentity<SumOp>>::IDENTITY,
             core::any::type_name::<SumOp>(),
+            false,
             |sum| {
                 sum.checked_div(divisor)
                     .expect("invariant: reduced axis length is non-zero (rejected above)")
@@ -266,6 +331,7 @@ where
             combine: combine_fn::<Op, T>(),
             identity: <T as OpIdentity<Op>>::IDENTITY,
             op_name: core::any::type_name::<Op>(),
+            preserve_extremes: is_extremum_op::<Op>(),
         })
     }
 
@@ -282,7 +348,130 @@ where
             prepared.combine,
             prepared.identity,
             prepared.op_name,
+            prepared.preserve_extremes,
             |acc| acc,
         )
+    }
+
+    fn reduce_axis3_into<Op>(
+        &self,
+        _device: &HostDevice,
+        input: StridedView<'_, HostBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, HostBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        Op: CombineExpr<Host>,
+        T: OpIdentity<Op> + IdentityToken<Op, Host>,
+    {
+        let Some(dispatch) = plan_axis_reduction_3d(
+            input.layout,
+            input.buffer.read().len(),
+            output.layout,
+            output.buffer.read().len(),
+            axis,
+            BlockWidth::DEFAULT,
+            input.buffer.aliases(output.buffer),
+        )?
+        else {
+            return Ok(());
+        };
+        let input_cells = input.buffer.read();
+        let mut output_cells = output.buffer.write();
+        fold_axis3_reduction(
+            &dispatch.meta,
+            &input_cells,
+            &mut output_cells,
+            combine_fn::<Op, T>(),
+            <T as OpIdentity<Op>>::IDENTITY,
+            core::any::type_name::<Op>(),
+            is_extremum_op::<Op>(),
+            |acc| acc,
+        )
+    }
+
+    fn mean_axis3_into(
+        &self,
+        _device: &HostDevice,
+        input: StridedView<'_, HostBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, HostBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        SumOp: CombineExpr<Host>,
+        T: OpIdentity<SumOp> + IdentityToken<SumOp, Host>,
+    {
+        let reduced_len = axis3_len(input.layout.shape(), axis)?;
+        if reduced_len == 0 {
+            return Err(HephaestusError::DispatchFailed {
+                message: format!("mean_axis3 is undefined for empty axis {axis}"),
+            });
+        }
+        let Some(dispatch) = plan_axis_reduction_3d(
+            input.layout,
+            input.buffer.read().len(),
+            output.layout,
+            output.buffer.read().len(),
+            axis,
+            BlockWidth::DEFAULT,
+            input.buffer.aliases(output.buffer),
+        )?
+        else {
+            return Ok(());
+        };
+        let divisor = element_count::<T>(reduced_len)?;
+        let input_cells = input.buffer.read();
+        let mut output_cells = output.buffer.write();
+        fold_axis3_reduction(
+            &dispatch.meta,
+            &input_cells,
+            &mut output_cells,
+            combine_fn::<SumOp, T>(),
+            <T as OpIdentity<SumOp>>::IDENTITY,
+            core::any::type_name::<SumOp>(),
+            false,
+            |sum| {
+                sum.checked_div(divisor)
+                    .expect("invariant: reduced axis length is non-zero (rejected above)")
+            },
+        )
+    }
+
+    fn min_axis3_into(
+        &self,
+        device: &HostDevice,
+        input: StridedView<'_, HostBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, HostBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        MinOp: CombineExpr<Host>,
+        T: OpIdentity<MinOp> + IdentityToken<MinOp, Host>,
+    {
+        if axis3_len(input.layout.shape(), axis)? == 0 {
+            return Err(HephaestusError::DispatchFailed {
+                message: format!("min_axis3 is undefined for empty axis {axis}"),
+            });
+        }
+        self.reduce_axis3_into::<MinOp>(device, input, axis, output)
+    }
+
+    fn max_axis3_into(
+        &self,
+        device: &HostDevice,
+        input: StridedView<'_, HostBuffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, HostBuffer<T>, 3>,
+    ) -> Result<()>
+    where
+        MaxOp: CombineExpr<Host>,
+        T: OpIdentity<MaxOp> + IdentityToken<MaxOp, Host>,
+    {
+        if axis3_len(input.layout.shape(), axis)? == 0 {
+            return Err(HephaestusError::DispatchFailed {
+                message: format!("max_axis3 is undefined for empty axis {axis}"),
+            });
+        }
+        self.reduce_axis3_into::<MaxOp>(device, input, axis, output)
     }
 }

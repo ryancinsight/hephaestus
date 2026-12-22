@@ -189,4 +189,125 @@ pub trait AxisReductionOps<D: ComputeDevice, T: Pod> {
     ///
     /// Returns the backend dispatch failure.
     fn dispatch_prepared(&self, device: &D, prepared: &Self::Prepared<'_>) -> Result<()>;
+
+    /// Reduce a rank-3 `input` along `axis` (`0`, `1`, or `2`) into `output`
+    /// under the combining operator `Op`, preserving the reduced axis at length
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when the axis is out of range, the output
+    /// shape does not match the reduced shape, a layout is unsupported, the
+    /// backend does not implement rank-3 axis reductions, or dispatch fails.
+    fn reduce_axis3_into<Op>(
+        &self,
+        _device: &D,
+        _input: StridedView<'_, D::Buffer<T>, 3>,
+        _axis: usize,
+        _output: StridedView<'_, D::Buffer<T>, 3>,
+    ) -> Result<()>
+    where
+        Op: CombineExpr<Self::Dialect>,
+        T: OpIdentity<Op> + IdentityToken<Op, Self::Dialect>,
+    {
+        Err(crate::domain::error::HephaestusError::DispatchFailed {
+            message: "backend does not support rank-3 axis reduction".to_string(),
+        })
+    }
+
+    /// Product-reduce a rank-3 `input` along `axis` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when validation or dispatch fails.
+    fn prod_axis3_into(
+        &self,
+        device: &D,
+        input: StridedView<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, D::Buffer<T>, 3>,
+    ) -> Result<()>
+    where
+        ProdOp: CombineExpr<Self::Dialect>,
+        T: OpIdentity<ProdOp> + IdentityToken<ProdOp, Self::Dialect>,
+    {
+        self.reduce_axis3_into::<ProdOp>(device, input, axis, output)
+    }
+
+    /// Mean-reduce a rank-3 `input` along `axis` into `output`.
+    ///
+    /// The divisor is the reduced axis length, so the reduced axis must be
+    /// non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when the axis is out of range or empty,
+    /// the output shape does not match the reduced shape, a layout is
+    /// unsupported, the backend does not implement rank-3 mean reductions, or
+    /// dispatch fails.
+    fn mean_axis3_into(
+        &self,
+        _device: &D,
+        _input: StridedView<'_, D::Buffer<T>, 3>,
+        _axis: usize,
+        _output: StridedView<'_, D::Buffer<T>, 3>,
+    ) -> Result<()>
+    where
+        SumOp: CombineExpr<Self::Dialect>,
+        T: OpIdentity<SumOp> + IdentityToken<SumOp, Self::Dialect>,
+    {
+        Err(crate::domain::error::HephaestusError::DispatchFailed {
+            message: "backend does not support rank-3 mean axis reduction".to_string(),
+        })
+    }
+
+    /// Min-reduce a rank-3 `input` along `axis` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when the axis is out of range or empty,
+    /// or when validation or dispatch fails.
+    fn min_axis3_into(
+        &self,
+        device: &D,
+        input: StridedView<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, D::Buffer<T>, 3>,
+    ) -> Result<()>
+    where
+        MinOp: CombineExpr<Self::Dialect>,
+        T: OpIdentity<MinOp> + IdentityToken<MinOp, Self::Dialect>,
+    {
+        if input.layout.shape().get(axis) == Some(&0) {
+            return Err(crate::domain::error::HephaestusError::DispatchFailed {
+                message: format!("min_axis3 is undefined for empty axis {axis}"),
+            });
+        }
+        self.reduce_axis3_into::<MinOp>(device, input, axis, output)
+    }
+
+    /// Max-reduce a rank-3 `input` along `axis` into `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when the axis is out of range or empty,
+    /// or when validation or dispatch fails.
+    fn max_axis3_into(
+        &self,
+        device: &D,
+        input: StridedView<'_, D::Buffer<T>, 3>,
+        axis: usize,
+        output: StridedView<'_, D::Buffer<T>, 3>,
+    ) -> Result<()>
+    where
+        MaxOp: CombineExpr<Self::Dialect>,
+        T: OpIdentity<MaxOp> + IdentityToken<MaxOp, Self::Dialect>,
+    {
+        if input.layout.shape().get(axis) == Some(&0) {
+            return Err(crate::domain::error::HephaestusError::DispatchFailed {
+                message: format!("max_axis3 is undefined for empty axis {axis}"),
+            });
+        }
+        self.reduce_axis3_into::<MaxOp>(device, input, axis, output)
+    }
 }

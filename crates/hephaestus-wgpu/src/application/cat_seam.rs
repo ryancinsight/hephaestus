@@ -54,7 +54,7 @@ const WGSL_CAT_META: &str = r"struct CatMeta {
 
 fn cat_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> cmeta: CatMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
@@ -86,6 +86,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(out_off)] = input[u32(in_off)];
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_CAT_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -268,5 +269,11 @@ mod tests {
     #[test]
     fn cat_meta_matches_the_wgsl_uniform_layout() {
         assert_eq!(core::mem::size_of::<CatMeta>(), 128);
+    }
+
+    #[test]
+    fn f16_cat_shader_emits_enable_f16_prelude() {
+        let source = cat_shader::<eunomia::F16>(BlockWidth::DEFAULT);
+        assert!(source.starts_with("enable f16;"), "{source}");
     }
 }

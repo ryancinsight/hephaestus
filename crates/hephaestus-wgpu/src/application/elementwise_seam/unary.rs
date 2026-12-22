@@ -7,7 +7,7 @@ use hephaestus_core::{
 
 use crate::application::canary;
 use crate::application::elementwise::reject_unsupported_unary;
-use crate::application::pipeline::{try_cached_pipeline, workgroups};
+use crate::application::pipeline::{try_cached_pipeline, workgroups, workgroups_2d};
 use crate::application::prepared::{checked_bind_group, device_owner};
 use crate::application::strided::{map_layout_err, pad_shape, pad_strides, validate_out};
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -52,7 +52,8 @@ where
             owner: device_owner(device),
             pipeline: None,
             bind_group: None,
-            groups: 0,
+            groups_x: 0,
+            groups_y: 0,
             _meta_buffer: None,
             _scalar_buffer: None,
         });
@@ -71,7 +72,7 @@ where
         ],
     };
 
-    let groups = workgroups(len, BlockWidth::DEFAULT)?;
+    let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
     let pipeline = try_cached_pipeline(
         device,
         (
@@ -115,7 +116,8 @@ where
         owner: device_owner(device),
         pipeline: Some(pipeline),
         bind_group: Some(bind_group),
-        groups,
+        groups_x,
+        groups_y,
         _meta_buffer: Some(meta_buffer),
         _scalar_buffer: None,
     })

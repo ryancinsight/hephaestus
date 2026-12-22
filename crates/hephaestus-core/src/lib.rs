@@ -79,7 +79,8 @@ pub use domain::dialect::{CudaC, DialectScalar, HipC, Host, KernelDialect, Wgsl}
 pub use domain::dot::{DotOps, validate_dot_shape};
 pub use domain::elementwise::ElementwiseOps;
 pub use domain::embedding::{
-    EmbeddingOps, validate_embedding_gather_shape, validate_embedding_scatter_add_shape,
+    EmbeddingOps, validate_embedding_gather_shape, validate_embedding_padding_idx,
+    validate_embedding_scatter_add_shape,
 };
 pub use domain::error::{HephaestusError, Result};
 pub use domain::fdtd::{Fdtd3dOps, Fdtd3dParams, FdtdMedium, FdtdVelocity};
@@ -136,9 +137,9 @@ pub use domain::pooling::{
 };
 pub use domain::random::RandomInitOps;
 pub use domain::reduction::{
-    AxisReductionDispatch, AxisReductionMeta, AxisReductionOps, FullReductionOps,
-    StridedComputeBackend, checked_shared_bytes, plan_axis_reduction, reduction_pass_count,
-    validate_reduction_width,
+    AxisReduction3Dispatch, AxisReduction3Meta, AxisReductionDispatch, AxisReductionMeta,
+    AxisReductionOps, FullReductionOps, StridedComputeBackend, checked_shared_bytes,
+    plan_axis_reduction, plan_axis_reduction_3d, reduction_pass_count, validate_reduction_width,
 };
 pub use domain::roll::{RollOps, plan_roll_shifts, validate_roll_shape};
 pub use domain::scan::{AxisScanDispatch, AxisScanMeta, ScanDirection, ScanOps, plan_axis_scan};
