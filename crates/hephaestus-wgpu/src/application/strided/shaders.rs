@@ -34,15 +34,19 @@ pub(crate) fn binary_shader<T: DialectScalar<Wgsl>>(
     expr: &'static str,
 ) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> lmeta: Meta;
 @group(0) @binding(1) var<storage, read> a: array<{ty}>;
 @group(0) @binding(2) var<storage, read> b: array<{ty}>;
 @group(0) @binding(3) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let i = gid.x;
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{
         return;
     }}
@@ -51,6 +55,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(o_off)] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -63,14 +68,18 @@ pub(crate) fn unary_shader<Op: UnaryExpr<Wgsl>, T: DialectScalar<Wgsl>>(
     width: BlockWidth,
 ) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> lmeta: Meta;
 @group(0) @binding(1) var<storage, read> a: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let i = gid.x;
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{
         return;
     }}
@@ -78,6 +87,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(o_off)] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -95,15 +105,19 @@ pub(crate) fn scalar_shader<Op: BinaryExpr<Wgsl>, T: DialectScalar<Wgsl>>(
     width: BlockWidth,
 ) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> lmeta: Meta;
 @group(0) @binding(1) var<storage, read> a: array<{ty}>;
 @group(0) @binding(2) var<uniform> scalar: {ty};
 @group(0) @binding(3) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let i = gid.x;
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{
         return;
     }}
@@ -112,10 +126,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(o_off)] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         decode = WGSL_DECODE,
         expr = <Op as BinaryExpr<Wgsl>>::EXPR,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hephaestus_core::{AddOp, IdentityOp};
+
+    #[test]
+    fn f16_strided_shaders_emit_prelude_and_2d_grid_indexing() {
+        for source in [
+            unary_shader::<IdentityOp, eunomia::F16>(BlockWidth::DEFAULT),
+            binary_shader::<eunomia::F16>(BlockWidth::DEFAULT, "lhs + rhs"),
+            scalar_shader::<AddOp, eunomia::F16>(BlockWidth::DEFAULT),
+        ] {
+            assert!(source.starts_with("enable f16;"), "{source}");
+            assert!(source.contains("@builtin(num_workgroups)"), "{source}");
+            assert!(source.contains("wid.y * nwg.x + wid.x"), "{source}");
+        }
+    }
 }

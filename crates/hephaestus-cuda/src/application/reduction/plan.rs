@@ -126,5 +126,10 @@ pub(crate) fn launch_axis3_dispatch<T>(
         std::ptr::from_mut(&mut out_ptr).cast(),
     ];
 
-    launch_kernel(device, kernel, LaunchConfig::linear(groups, width), &mut args)
+    launch_kernel(
+        device,
+        kernel,
+        LaunchConfig::linear(groups, width),
+        &mut args,
+    )
 }

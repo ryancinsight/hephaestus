@@ -190,6 +190,8 @@ contract_cases!(
     dot_contracts::wgpu_satisfies_the_dot_contract_f64,
     elementwise_contracts::wgpu_satisfies_the_elementwise_contract,
     embedding_contracts::wgpu_satisfies_the_embedding_gather_contract,
+    f16_and_grid_contracts::f16_kernels_execute_end_to_end_on_metal,
+    f16_and_grid_contracts::strided_identity_2d_grid_scales_past_16_7m_elements,
     fusion_contracts::runtime_rank_elementwise_broadcast_matches_reference,
     fusion_contracts::runtime_rank_reduction_matches_reference,
     fusion_contracts::runtime_rank_empty_sum_uses_identity_and_mean_rejects_empty_axis,
@@ -281,13 +283,13 @@ contract_cases!(
     where_contracts::wgpu_satisfies_the_where_contract,
 );
 
-// The registration inventory partitions into disjoint sets: 158 unconditional
+// The registration inventory partitions into disjoint sets: 160 unconditional
 // cases, 44 decomposition-only cases, two sparse-only cases, and three cases
 // enabled by either optional feature. Native-precision capability/rejection
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    158 + if cfg!(feature = "decomposition") {
+    160 + if cfg!(feature = "decomposition") {
         44
     } else {
         0

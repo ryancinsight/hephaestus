@@ -26,7 +26,9 @@ fn host_embedding_scatter_add_with_padding_skips_padding_row() {
         .expect("upload grad_table");
     let indices = device.upload(&[0_u32, 1, 2, 1]).expect("upload indices");
     let grad_out = device
-        .upload(&[1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+        .upload(&[
+            1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ])
         .expect("upload grad_out");
     HostEmbeddingOps
         .scatter_add_into_with_padding(&device, &grad_table, 3, 3, &indices, &grad_out, Some(1))

@@ -14,7 +14,7 @@ struct ScalarOpWrapper<Op>(core::marker::PhantomData<Op>);
 
 fn shader_source<Op: BinaryExpr<Wgsl>, T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"@group(0) @binding(0) var<storage, read> a: array<{ty}>;
+        r#"{prelude}@group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<uniform> scalar: {ty};
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
 
@@ -29,6 +29,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[i] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         expr = <Op as BinaryExpr<Wgsl>>::EXPR,
@@ -60,11 +61,12 @@ where
     }
     let groups = workgroups(out.len, width)?;
 
-    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?)?;
+    let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
+    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
 
     device
         .queue()
-        .write_buffer(&scalar_buffer, 0, eunomia::layout::bytes_of(&scalar));
+        .write_buffer(&scalar_buffer, 0, &scalar_bytes);
 
     let key = (
         std::any::TypeId::of::<ScalarOpWrapper<Op>>(),

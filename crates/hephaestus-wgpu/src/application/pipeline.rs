@@ -13,13 +13,25 @@ pub(crate) fn encode_compute_pass(
     groups: u32,
     label: &'static str,
 ) {
+    encode_compute_pass_2d(encoder, pipeline, bind_group, groups, 1, label);
+}
+
+/// Encode one 2D bind-and-dispatch compute pass into a caller-owned command stream.
+pub(crate) fn encode_compute_pass_2d(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    groups_x: u32,
+    groups_y: u32,
+    label: &'static str,
+) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
         timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.dispatch_workgroups(groups, 1, 1);
+    pass.dispatch_workgroups(groups_x, groups_y, 1);
 }
 
 /// Fetch the cached pipeline for `key`, compiling `source` on first use.

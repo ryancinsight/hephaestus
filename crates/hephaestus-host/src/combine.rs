@@ -63,13 +63,7 @@ pub(crate) fn axis_len(shape: [usize; 2], axis: usize) -> hephaestus_core::Resul
 }
 
 /// Physical element offset into a rank-3 buffer at `(d0, d1, d2)`.
-pub(crate) fn offset_3d(
-    base: u32,
-    strides: [i32; 4],
-    d0: usize,
-    d1: usize,
-    d2: usize,
-) -> usize {
+pub(crate) fn offset_3d(base: u32, strides: [i32; 4], d0: usize, d1: usize, d2: usize) -> usize {
     let d0 = i64::try_from(d0).expect("invariant: axis index fits i64");
     let d1 = i64::try_from(d1).expect("invariant: axis index fits i64");
     let d2 = i64::try_from(d2).expect("invariant: axis index fits i64");

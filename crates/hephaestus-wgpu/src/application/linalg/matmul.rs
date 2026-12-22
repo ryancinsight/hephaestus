@@ -18,7 +18,7 @@ use std::any::TypeId;
 
 fn matmul_shader_source<T: MatmulZero>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
@@ -96,6 +96,7 @@ fn main(
     }}
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         tiles = ceiling_quotient_source("k", "16u"),
         zero = T::WGSL_ZERO
@@ -400,8 +401,25 @@ where
 }
 
 #[cfg(test)]
-#[test]
-fn tile_count_is_exact_at_u32_boundaries() {
-    let source = matmul_shader_source::<f32>();
-    crate::application::index_arithmetic::assert_tile_count_is_exact(&source, "let num_tiles", "k");
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_count_is_exact_at_u32_boundaries() {
+        let source = matmul_shader_source::<f32>();
+        crate::application::index_arithmetic::assert_tile_count_is_exact(
+            &source,
+            "let num_tiles",
+            "k",
+        );
+    }
+
+    #[test]
+    fn f16_matmul_shader_emits_enable_f16_prelude() {
+        let source = matmul_shader_source::<eunomia::F16>();
+        assert!(
+            source.starts_with("enable f16;"),
+            "f16 matmul shader missing enable f16 prelude: {source}"
+        );
+    }
 }

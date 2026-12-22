@@ -26,11 +26,9 @@ fn metal_satisfies_the_embedding_contracts() {
 
 #[test]
 fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
-    let base =
-        MetalDevice::try_default().expect("Metal embedding padding test requires a physical device");
-    let limits = base
-        .wgpu_device()
-        .device_limits();
+    let base = MetalDevice::try_default()
+        .expect("Metal embedding padding test requires a physical device");
+    let limits = base.wgpu_device().device_limits();
     let device = MetalDevice::try_acquire_device(
         "hephaestus-metal-embedding-f16",
         DevicePreference::HighPerformance,
@@ -42,7 +40,9 @@ fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
 
     // f32 scatter_add_into_with_padding with odd embedding_dim = 3 and padding_idx = Some(1)
     let grad_table = device
-        .upload(&[10.0_f32, 20.0, 30.0, 99.0, 98.0, 97.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0])
+        .upload(&[
+            10.0_f32, 20.0, 30.0, 99.0, 98.0, 97.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0,
+        ])
         .expect("upload f32 grad_table");
     let indices = device.upload(&[0_u32, 1, 2, 1, 0]).expect("upload indices");
     let grad_out = device
@@ -82,7 +82,10 @@ fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
         Err(HephaestusError::InvalidConfiguration { .. })
     ));
 
-    if !device.wgpu_device().supports_device_feature(DeviceFeature::ShaderF16) {
+    if !device
+        .wgpu_device()
+        .supports_device_feature(DeviceFeature::ShaderF16)
+    {
         return;
     }
 
@@ -99,7 +102,9 @@ fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
         eunomia::F16::from_bits(0x4880), // 9.0
     ];
     let f16_table = device.upload(&f16_table_host).expect("upload f16 table");
-    let f16_indices = device.upload(&[2_u32, 1, 0, 1]).expect("upload f16 indices");
+    let f16_indices = device
+        .upload(&[2_u32, 1, 0, 1])
+        .expect("upload f16 indices");
     let f16_gathered = device
         .alloc_zeroed::<eunomia::F16>(12)
         .expect("alloc f16 output");
@@ -112,8 +117,8 @@ fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
             .map(|v| v.to_bits())
             .collect::<Vec<_>>(),
         vec![
-            0x4700, 0x4800, 0x4880, 0x4400, 0x4500, 0x4600, 0x3C00, 0x4000, 0x4200, 0x4400,
-            0x4500, 0x4600
+            0x4700, 0x4800, 0x4880, 0x4400, 0x4500, 0x4600, 0x3C00, 0x4000, 0x4200, 0x4400, 0x4500,
+            0x4600
         ]
     );
 
@@ -150,10 +155,7 @@ fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
         .download_owned(&f16_grad_table)
         .expect("download f16 grad_table");
     assert_eq!(
-        f16_grad_got
-            .iter()
-            .map(|v| v.to_bits())
-            .collect::<Vec<_>>(),
+        f16_grad_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         vec![
             0x3800, 0x3C00, 0x3E00, // row 0: 0.5, 1.0, 1.5
             0x0000, 0x0000, 0x0000, // row 1 (padding_idx): untouched 0.0

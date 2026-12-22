@@ -177,7 +177,11 @@ fn fold_axis_reduction<T: Copy>(
     let axis_len = meta.input_shape[axis] as usize;
     for i in 0..output_len {
         let (out_row, out_col) = if axis == 0 { (0, i) } else { (i, 0) };
-        let mut acc = if preserve_extremes { None } else { Some(identity) };
+        let mut acc = if preserve_extremes {
+            None
+        } else {
+            Some(identity)
+        };
         for idx in 0..axis_len {
             let (in_row, in_col) = if axis == 0 {
                 (idx, out_col)
@@ -219,7 +223,11 @@ fn fold_axis3_reduction<T: Copy>(
             1 => (i / d2, 0, i % d2, d1),
             _ => (i / d1, i % d1, 0, d2),
         };
-        let mut acc = if preserve_extremes { None } else { Some(identity) };
+        let mut acc = if preserve_extremes {
+            None
+        } else {
+            Some(identity)
+        };
         for idx in 0..axis_len {
             let (in_d0, in_d1, in_d2) = match axis {
                 0 => (idx, out_d1, out_d2),

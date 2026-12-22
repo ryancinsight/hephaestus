@@ -1,12 +1,12 @@
 use hephaestus_core::{BlockWidth, Result, StridedMeta};
 
 use crate::application::bindings::BindGroupEntries;
-use crate::application::pipeline::workgroups;
+use crate::application::pipeline::{workgroups, workgroups_2d};
 use crate::infrastructure::device::WgpuDevice;
 
 /// Upload the meta uniform, bind `buffers` after it at consecutive slots, and
-/// dispatch `len` invocations: the single encode path shared by every strided
-/// kernel.
+/// dispatch `len` invocations across a 2D workgroup grid: the single encode path
+/// shared by every strided kernel.
 pub(crate) fn encode_strided(
     device: &WgpuDevice,
     pipeline: &wgpu::ComputePipeline,
@@ -16,7 +16,7 @@ pub(crate) fn encode_strided(
     width: BlockWidth,
     label: &str,
 ) -> Result<()> {
-    let groups = workgroups(len, width)?;
+    let (groups_x, groups_y) = workgroups_2d(workgroups(len, width)?)?;
 
     // Pooled meta uniform: queue.write_buffer is ordered on the queue
     // timeline, so recycling after submit cannot race in-flight dispatches.
@@ -55,7 +55,7 @@ pub(crate) fn encode_strided(
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     }
     device.queue().submit(Some(encoder.finish()));
     Ok(())

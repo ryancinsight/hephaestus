@@ -196,17 +196,20 @@ fn metal_acquires_512_mib_storage_buffer_binding_limit() {
     let limits = base
         .device_limits()
         .with_max_storage_buffer_binding_size(requested);
-    let acquired = WgpuDevice::try_metal_with_device_preference_and_optional_device_features_and_limits(
-        "hephaestus-native-metal-512mib-storage-binding",
-        DevicePreference::HighPerformance,
-        &[],
-        limits,
-    )
-    .expect("Metal adapter should support 512 MiB storage buffer binding");
+    let acquired =
+        WgpuDevice::try_metal_with_device_preference_and_optional_device_features_and_limits(
+            "hephaestus-native-metal-512mib-storage-binding",
+            DevicePreference::HighPerformance,
+            &[],
+            limits,
+        )
+        .expect("Metal adapter should support 512 MiB storage buffer binding");
 
     let actual = acquired.device_limits();
     assert!(
-        actual.max_storage_buffer_binding_size.is_some_and(|v| v >= requested),
+        actual
+            .max_storage_buffer_binding_size
+            .is_some_and(|v| v >= requested),
         "expected >= {requested}, got {:?}",
         actual.max_storage_buffer_binding_size
     );

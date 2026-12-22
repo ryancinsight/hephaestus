@@ -4,19 +4,24 @@ pub(crate) fn unary_shader<T: DialectScalar<Wgsl>, Op: UnaryExpr<Wgsl>>(
     width: BlockWidth,
 ) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> lmeta: Meta;
 @group(0) @binding(1) var<storage, read> a: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let i = gid.x;
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{ return; }}
 {decode}    let x = a[u32(a_off)];
     out[u32(o_off)] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = crate::application::strided::WGSL_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
@@ -27,25 +32,50 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
 pub(crate) fn binary_shader<T: DialectScalar<Wgsl>>(width: BlockWidth, expr: &str) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> lmeta: Meta;
 @group(0) @binding(1) var<storage, read> a: array<{ty}>;
 @group(0) @binding(2) var<storage, read> b: array<{ty}>;
 @group(0) @binding(3) var<storage, read_write> out: array<{ty}>;
 
 @compute @workgroup_size({wg})
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let i = gid.x;
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
     if (i >= lmeta.offsets.w) {{ return; }}
 {decode}    let lhs = a[u32(a_off)];
     let rhs = b[u32(b_off)];
     out[u32(o_off)] = {expr};
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = crate::application::strided::WGSL_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         decode = crate::application::strided::WGSL_DECODE,
         expr = expr,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::elementwise_seam::scalar::scalar_shader;
+    use hephaestus_core::{AddOp, IdentityOp};
+
+    #[test]
+    fn f16_elementwise_seam_shaders_emit_prelude_and_2d_grid_indexing() {
+        for source in [
+            unary_shader::<eunomia::F16, IdentityOp>(BlockWidth::DEFAULT),
+            binary_shader::<eunomia::F16>(BlockWidth::DEFAULT, "lhs + rhs"),
+            scalar_shader::<eunomia::F16, AddOp>(BlockWidth::DEFAULT),
+        ] {
+            assert!(source.starts_with("enable f16;"), "{source}");
+            assert!(source.contains("@builtin(num_workgroups)"), "{source}");
+            assert!(source.contains("wid.y * nwg.x + wid.x"), "{source}");
+        }
+    }
 }
