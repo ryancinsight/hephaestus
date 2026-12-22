@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use hephaestus_core::{BlockWidth, ComputeDevice};
 use hephaestus_cuda::{
     AddOp, CudaDevice, StridedOperand, binary_elementwise_into, dot, matmul_into, norm_l1, norm_l2,
-    norm_max, prepare_dot, prepare_norm_l2, sum_axis_into,
+    norm_max, prepare_dot, prepare_norm_l2, prepare_sum_axis_into, sum_axis_into,
 };
 
 const ELEMENTWISE_LEN: usize = 1 << 20;
@@ -58,6 +58,7 @@ fn main() {
 
     benchmark_elementwise(&device);
     benchmark_reduction(&device);
+    benchmark_long_axis_sum(&device);
     benchmark_map_reductions(&device);
     benchmark_prepared_map_reductions(&device);
     benchmark_matmul(&device);
@@ -123,6 +124,77 @@ fn benchmark_elementwise(device: &CudaDevice) {
         "CUDA add: {} ns/iter",
         per_iteration(start.elapsed()).as_nanos()
     );
+}
+
+fn benchmark_long_axis_sum(device: &CudaDevice) {
+    for (lanes, outputs, stride) in [
+        (127, 3, 1),
+        (1_048_579, 1, 1),
+        (262_147, 3, 1),
+        (262_147, 3, 2),
+    ] {
+        let row_stride = lanes * stride;
+        let input_layout = leto::Layout::try_new(
+            [outputs, lanes],
+            [
+                isize::try_from(row_stride).unwrap(),
+                isize::try_from(stride).unwrap(),
+            ],
+            0,
+        )
+        .unwrap();
+        let output_layout = leto::Layout::c_contiguous([outputs, 1]).unwrap();
+        let mut host = vec![0.0f32; outputs * row_stride];
+        for row in 0..outputs {
+            for column in 0..lanes {
+                host[row * row_stride + column * stride] = ((row + column) % 17) as f32 - 8.0;
+            }
+        }
+        let expected: Vec<_> = host
+            .chunks_exact(row_stride)
+            .map(|row| row.iter().step_by(stride).sum())
+            .collect();
+        let source = device.upload(&host).unwrap();
+        let destination = device.alloc_zeroed::<f32>(outputs).unwrap();
+        let input = StridedOperand {
+            buffer: &source,
+            layout: &input_layout,
+        };
+        let output = StridedOperand {
+            buffer: &destination,
+            layout: &output_layout,
+        };
+        let width = BlockWidth::DEFAULT;
+        let prepared = prepare_sum_axis_into(device, input, 1, output, width).unwrap();
+        prepared.dispatch(device).unwrap();
+        let mut actual = vec![0.0; outputs];
+        device.download(&destination, &mut actual).unwrap();
+        assert_close(&actual, &expected, 0.0);
+        sum_axis_into(device, input, 1, output, width).unwrap();
+        device.download(&destination, &mut actual).unwrap();
+        assert_close(&actual, &expected, 0.0);
+
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            black_box(&prepared).dispatch(device).unwrap();
+        }
+        device.synchronize().unwrap();
+        let prepared_time = per_iteration(start.elapsed());
+
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            sum_axis_into(device, black_box(input), 1, output, width).unwrap();
+            device
+                .download(&destination, black_box(&mut actual))
+                .unwrap();
+        }
+        let into_time = per_iteration(start.elapsed());
+        println!(
+            "CUDA axis sum lanes={lanes} outputs={outputs} stride={stride}: prepared {} ns/iter, eager + readback {} ns/iter",
+            prepared_time.as_nanos(),
+            into_time.as_nanos()
+        );
+    }
 }
 
 fn benchmark_reduction(device: &CudaDevice) {
