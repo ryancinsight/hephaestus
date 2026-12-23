@@ -16,7 +16,7 @@ use crate::application::fusion::source::{
     FusionLayoutInfo, elementwise_source, reduction_source, validate_expression_source,
 };
 use crate::application::pipeline::{try_cached_fusion_pipeline, workgroups};
-use crate::application::prepared::{checked_bind_group, checked_submit, validate_buffer_owner};
+use crate::application::prepared::{checked_bind_group, validate_buffer_owner};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::{FusionPipelineKey, WgpuDevice};
 
@@ -321,19 +321,15 @@ where
     });
     let bind_group = checked_bind_group(device, &pipeline, spec.label, &entries)?;
     let groups = workgroups(output_len, hephaestus_core::BlockWidth::DEFAULT)?;
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(spec.label),
-        });
-    crate::application::pipeline::encode_compute_pass(
-        &mut encoder,
-        &pipeline,
-        &bind_group,
-        groups,
-        spec.label,
-    );
-    checked_submit(device, spec.label, encoder)
+    device.submit_or_batch(spec.label, [], |encoder| {
+        crate::application::pipeline::encode_compute_pass(
+            encoder,
+            &pipeline,
+            &bind_group,
+            groups,
+            spec.label,
+        );
+    })
 }
 
 pub(crate) fn fused_elementwise_into<T, E>(

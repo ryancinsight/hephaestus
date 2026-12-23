@@ -101,6 +101,8 @@ mod elementwise_contracts;
 #[path = "embedding_contracts.rs"]
 mod embedding_contracts;
 
+#[path = "batch_contracts.rs"]
+mod batch_contracts;
 #[path = "f16_and_grid_contracts.rs"]
 mod f16_and_grid_contracts;
 

@@ -3,6 +3,7 @@
 mod accessors;
 mod acquisition;
 mod allocation;
+mod batch;
 mod cache;
 mod construction;
 mod constructors;
@@ -22,6 +23,7 @@ mod readback_tests;
 #[cfg(test)]
 mod tests;
 
+pub use batch::BatchGuard;
 pub(crate) use cache::{FusionPipelineKey, PipelineCache, PipelineKey};
 pub(super) use retention::StagingPoolAccounting;
 pub use state::WgpuDevice;

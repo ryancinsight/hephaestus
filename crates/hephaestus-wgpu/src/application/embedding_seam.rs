@@ -234,20 +234,17 @@ where
                 layout: &pipeline.get_bind_group_layout(0),
                 entries: &entries,
             });
+        drop(entries);
 
-        let mut encoder = device
-            .inner()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hephaestus-embedding-gather"),
-            });
-        encode_compute_pass(
-            &mut encoder,
-            &pipeline,
-            &bind_group,
-            groups,
-            "hephaestus-embedding-gather",
-        );
-        device.queue().submit(Some(encoder.finish()));
+        device.submit_or_batch("hephaestus-embedding-gather", [meta_buffer], |encoder| {
+            encode_compute_pass(
+                encoder,
+                &pipeline,
+                &bind_group,
+                groups,
+                "hephaestus-embedding-gather",
+            );
+        })?;
 
         let mut flag_host = [0u32; 1];
         device.download(&error_flag, &mut flag_host)?;
@@ -356,7 +353,9 @@ where
             &check_entries,
             check_groups,
             "hephaestus-embedding-scatter-check",
-        );
+            [],
+        )?;
+        drop(check_entries);
 
         // Pass 2: output-parallel accumulate in ascending index-position
         // order. Skipped (not zero-dispatched) when the table is empty.
@@ -389,13 +388,28 @@ where
                 binding: 3,
                 resource: grad_table.buffer.as_entire_binding(),
             });
-            submit_pass(
-                device,
-                &accumulate_pipeline,
-                &accumulate_entries,
-                accumulate_groups,
+            let accumulate_bind_group =
+                device
+                    .inner()
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hephaestus-embedding-scatter-accumulate"),
+                        layout: &accumulate_pipeline.get_bind_group_layout(0),
+                        entries: &accumulate_entries,
+                    });
+            drop(accumulate_entries);
+            device.submit_or_batch(
                 "hephaestus-embedding-scatter-accumulate",
-            );
+                [meta_buffer],
+                |encoder| {
+                    encode_compute_pass(
+                        encoder,
+                        &accumulate_pipeline,
+                        &accumulate_bind_group,
+                        accumulate_groups,
+                        "hephaestus-embedding-scatter-accumulate",
+                    );
+                },
+            )?;
         }
 
         let mut flag_host = [0u32; 1];
@@ -412,14 +426,15 @@ where
     }
 }
 
-/// Bind, encode, and submit one embedding compute pass.
+/// Bind, encode, and submit (or batch) one embedding compute pass.
 fn submit_pass(
     device: &WgpuDevice,
     pipeline: &wgpu::ComputePipeline,
     entries: &BindGroupEntries,
     groups: u32,
     label: &'static str,
-) {
+    uniforms: impl IntoIterator<Item = crate::infrastructure::pool::PooledBuffer>,
+) -> Result<()> {
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -427,11 +442,9 @@ fn submit_pass(
             layout: &pipeline.get_bind_group_layout(0),
             entries,
         });
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    encode_compute_pass(&mut encoder, pipeline, &bind_group, groups, label);
-    device.queue().submit(Some(encoder.finish()));
+    device.submit_or_batch(label, uniforms, |encoder| {
+        encode_compute_pass(encoder, pipeline, &bind_group, groups, label);
+    })
 }
 
 #[cfg(test)]

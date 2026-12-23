@@ -109,7 +109,7 @@ impl PreparedCrossEntropyBackward {
         for kernel in [&self.row_preflight, &self.arithmetic_preflight] {
             kernel.validate_device(device)?;
         }
-        reset_status(device, &self.status);
+        reset_status(device, &self.status)?;
         dispatch_kernels(device, [&self.row_preflight, &self.arithmetic_preflight])?;
         check_status(device, &self.status)?;
         dispatch_kernels(device, [&self.backward])
@@ -122,15 +122,17 @@ fn dispatch_preflight(
     status: &WgpuBuffer<u32>,
 ) -> Result<()> {
     preflight.validate_device(device)?;
-    reset_status(device, status);
+    reset_status(device, status)?;
     dispatch_kernels(device, [preflight])?;
     check_status(device, status)
 }
 
-fn reset_status(device: &WgpuDevice, status: &WgpuBuffer<u32>) {
+fn reset_status(device: &WgpuDevice, status: &WgpuBuffer<u32>) -> Result<()> {
+    device.flush_batch()?;
     device
         .queue()
         .write_buffer(status.raw(), 0, eunomia::layout::bytes_of(&u32::MAX));
+    Ok(())
 }
 
 fn check_status(device: &WgpuDevice, status: &WgpuBuffer<u32>) -> Result<()> {

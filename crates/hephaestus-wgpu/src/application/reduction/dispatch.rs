@@ -68,12 +68,7 @@ impl<T> PreparedAxisReduction<T> {
         let Some(bind_group) = self.bind_group.as_ref() else {
             return Ok(());
         };
-        let mut encoder = device
-            .inner()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hephaestus-prepared-axis-reduction"),
-            });
-        {
+        device.submit_or_batch("hephaestus-prepared-axis-reduction", [], |encoder| {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hephaestus-prepared-axis-reduction"),
                 timestamp_writes: None,
@@ -81,9 +76,7 @@ impl<T> PreparedAxisReduction<T> {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(self.groups, 1, 1);
-        }
-        device.queue().submit(Some(encoder.finish()));
-        Ok(())
+        })
     }
 }
 
@@ -179,12 +172,7 @@ where
                 },
             ],
         });
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hephaestus-axis-reduction"),
-        });
-    {
+    device.submit_or_batch("hephaestus-axis-reduction", [meta_buffer], |encoder| {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("hephaestus-axis-reduction"),
             timestamp_writes: None,
@@ -192,9 +180,7 @@ where
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(dispatch.groups, 1, 1);
-    }
-    device.queue().submit(Some(encoder.finish()));
-    Ok(())
+    })
 }
 
 pub(crate) fn prepared_axis_reduction<T>(
@@ -395,12 +381,7 @@ where
                 },
             ],
         });
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hephaestus-axis-reduction3"),
-        });
-    {
+    device.submit_or_batch("hephaestus-axis-reduction3", [meta_buffer], |encoder| {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("hephaestus-axis-reduction3"),
             timestamp_writes: None,
@@ -408,9 +389,7 @@ where
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(dispatch.groups_x, dispatch.groups_y, 1);
-    }
-    device.queue().submit(Some(encoder.finish()));
-    Ok(())
+    })
 }
 
 pub(crate) fn axis_reduction3_pipeline<Op, T>(

@@ -358,37 +358,35 @@ where
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+    drop(entries);
 
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hephaestus-arg-reduce"),
-        });
     if use_parallel {
         let total_groups = u32::try_from(lanes).map_err(|_| HephaestusError::DispatchFailed {
             message: format!("arg-reduce lane count {lanes} exceeds u32 workgroup range"),
         })?;
         let (groups_x, groups_y) = workgroups_2d(total_groups)?;
-        encode_compute_pass_2d(
-            &mut encoder,
-            &pipeline,
-            &bind_group,
-            groups_x,
-            groups_y,
-            "hephaestus-arg-reduce-parallel",
-        );
+        device.submit_or_batch("hephaestus-arg-reduce-parallel", [meta_buffer], |encoder| {
+            encode_compute_pass_2d(
+                encoder,
+                &pipeline,
+                &bind_group,
+                groups_x,
+                groups_y,
+                "hephaestus-arg-reduce-parallel",
+            );
+        })
     } else {
         let groups = workgroups(lanes, block_width)?;
-        encode_compute_pass(
-            &mut encoder,
-            &pipeline,
-            &bind_group,
-            groups,
-            "hephaestus-arg-reduce",
-        );
+        device.submit_or_batch("hephaestus-arg-reduce", [meta_buffer], |encoder| {
+            encode_compute_pass(
+                encoder,
+                &pipeline,
+                &bind_group,
+                groups,
+                "hephaestus-arg-reduce",
+            );
+        })
     }
-    device.queue().submit(Some(encoder.finish()));
-    Ok(())
 }
 
 #[cfg(test)]

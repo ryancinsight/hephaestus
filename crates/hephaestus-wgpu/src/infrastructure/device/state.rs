@@ -1,5 +1,6 @@
 //! Acquired device state with shared caches and provider-owned transient pools.
 
+use super::batch::BatchState;
 use super::cache::{FusionPipelineCache, PipelineCache};
 use super::retention::StagingPoolAccounting;
 use crate::infrastructure::pool::{MapCompletionPool, PoolBuffer};
@@ -25,4 +26,5 @@ pub struct WgpuDevice {
     pub(super) uniform_pool: Arc<ShardedResourcePool<PoolBuffer>>,
     pub(super) map_completion_pool: Arc<MapCompletionPool>,
     pub(super) staging_accounting: Arc<StagingPoolAccounting>,
+    pub(super) batch_state: Arc<BatchState>,
 }

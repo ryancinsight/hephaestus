@@ -77,26 +77,35 @@ where
         shader_source::<Op, T>(width)
     });
 
-    super::encode_elementwise(
-        device,
-        &pipeline,
-        "hephaestus-scalar",
-        &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: a.buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: scalar_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: out.buffer.as_entire_binding(),
-            },
-        ],
-        groups,
-    )
+    let bind_group = device
+        .inner()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hephaestus-scalar"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: a.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: scalar_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out.buffer.as_entire_binding(),
+                },
+            ],
+        });
+    device.submit_or_batch("hephaestus-scalar", [scalar_buffer], |encoder| {
+        crate::application::pipeline::encode_compute_pass(
+            encoder,
+            &pipeline,
+            &bind_group,
+            groups,
+            "hephaestus-scalar",
+        );
+    })
 }
 
 /// Run `out[i] = op(a[i], scalar)` on the device, allocating the output buffer.

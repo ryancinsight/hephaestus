@@ -579,22 +579,16 @@ where
         &layout_uniforms,
     );
 
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-
-    encode_dispatch_2d(
-        &mut encoder,
-        &pipeline,
-        &bind_group,
-        label,
-        workgroups_x,
-        workgroups_y,
-    );
-
-    device.queue().submit(Some(encoder.finish()));
-
-    Ok(())
+    device.submit_or_batch(label, layout_uniforms, |encoder| {
+        encode_dispatch_2d(
+            encoder,
+            &pipeline,
+            &bind_group,
+            label,
+            workgroups_x,
+            workgroups_y,
+        );
+    })
 }
 
 /// Allocate and compute matrix multiplication `lhs * rhs` on the GPU.
@@ -802,29 +796,18 @@ where
         &layout_uniforms,
     );
 
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hephaestus-batched-matmul"),
-        });
-    {
+    let groups_x = to_u32(n.div_ceil(16), "batched_matmul workgroup_x")?;
+    let groups_y = to_u32(m.div_ceil(16), "batched_matmul workgroup_y")?;
+    let groups_z = to_u32(batch, "batched_matmul workgroup_z")?;
+    device.submit_or_batch("hephaestus-batched-matmul", layout_uniforms, |encoder| {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("hephaestus-batched-matmul"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(
-            to_u32(n.div_ceil(16), "batched_matmul workgroup_x")?,
-            to_u32(m.div_ceil(16), "batched_matmul workgroup_y")?,
-            to_u32(batch, "batched_matmul workgroup_z")?,
-        );
-    }
-
-    device.queue().submit(Some(encoder.finish()));
-    drop(layout_uniforms);
-
-    Ok(())
+        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+    })
 }
 
 /// Allocate and compute batched matrix multiplication on the GPU.

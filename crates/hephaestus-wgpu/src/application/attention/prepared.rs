@@ -1,7 +1,7 @@
 use hephaestus_core::{AttentionSemanticStatus, ComputeDevice, Result};
 
 use crate::application::pipeline::encode_compute_pass;
-use crate::application::prepared::{checked_submit, device_owner, validate_device_owner};
+use crate::application::prepared::{device_owner, validate_device_owner};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::{PipelineCache, WgpuDevice};
 use crate::infrastructure::pool::PooledBuffer;
@@ -170,6 +170,7 @@ fn dispatch_preflight_then_kernels<'a>(
     for kernel in preflight.iter().chain(kernels.iter().copied()) {
         kernel.validate_device(device)?;
     }
+    device.flush_batch()?;
     device
         .queue()
         .write_buffer(status.raw(), 0, eunomia::layout::bytes_of(&u32::MAX));
@@ -188,11 +189,9 @@ fn dispatch_kernels<'a>(
     let Some(label) = kernels.iter().find_map(|kernel| kernel.label()) else {
         return Ok(());
     };
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    for kernel in kernels {
-        kernel.encode(&mut encoder);
-    }
-    checked_submit(device, label, encoder)
+    device.submit_or_batch(label, [], |encoder| {
+        for kernel in kernels {
+            kernel.encode(encoder);
+        }
+    })
 }

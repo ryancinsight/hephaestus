@@ -1,0 +1,231 @@
+//! Thread-safe deferred command-encoder batching for [`WgpuDevice`].
+//!
+//! While one or more [`BatchGuard`] scopes are active on a device (or any
+//! clone sharing its queue), compute passes routed through
+//! [`WgpuDevice::submit_or_batch`] accumulate into a single
+//! `wgpu::CommandEncoder` and submit together when the outermost guard ends,
+//! when the batch hits [`BATCH_AUTO_FLUSH_OPS`], or whenever a host-visible
+//! barrier (`download`, `write_buffer`, `synchronize`, raw status reset, or
+//! `WgpuCommandStream::submit_indexed`) calls [`WgpuDevice::flush_batch`].
+//!
+//! Pooled uniform buffers bound by recorded passes are retained inside the
+//! batch and dropped strictly *after* `queue.submit()` returns, preventing
+//! later ops in the same batch from recycling and overwriting uniform bytes
+//! before the encoder is submitted. The batch mutex is never held across
+//! `queue.submit()`.
+
+use super::WgpuDevice;
+use crate::infrastructure::pool::PooledBuffer;
+use hephaestus_core::Result;
+use std::sync::Mutex;
+
+/// Maximum recorded ops before an open batch automatically flushes.
+pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 256;
+
+#[derive(Debug, Default)]
+pub(super) struct BatchInner {
+    depth: usize,
+    encoder: Option<wgpu::CommandEncoder>,
+    op_count: usize,
+    uniforms: Vec<PooledBuffer>,
+}
+
+/// Shared deferred command-encoder batching state for a [`WgpuDevice`].
+#[derive(Debug, Default)]
+pub(super) struct BatchState {
+    pub(super) inner: Mutex<BatchInner>,
+}
+
+/// Scoped guard keeping a deferred command-encoder batch open on a [`WgpuDevice`].
+///
+/// Nesting is supported: only closing the outermost guard flushes the
+/// accumulated command encoder. Call [`Self::finish`] to observe any flush
+/// error; dropping the guard also ends the batch scope and flushes if it was
+/// outermost.
+#[must_use = "batch guard closes the batch scope when dropped"]
+pub struct BatchGuard<'a> {
+    device: &'a WgpuDevice,
+    closed: bool,
+}
+
+impl BatchGuard<'_> {
+    /// End this batch scope, flushing the accumulated encoder if this was the
+    /// outermost active guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by the flush.
+    pub fn finish(mut self) -> Result<()> {
+        self.closed = true;
+        self.device.end_batch()
+    }
+}
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _result = self.device.end_batch();
+        }
+    }
+}
+
+impl WgpuDevice {
+    /// Open a deferred command-encoder batching scope on this device.
+    ///
+    /// Dispatches routed through internal batching while the guard is alive
+    /// share a single `wgpu::CommandEncoder` and submit together when the
+    /// outermost guard ends (or on auto-flush / explicit flush / readback /
+    /// host write barriers).
+    #[inline]
+    pub fn begin_batch(&self) -> BatchGuard<'_> {
+        let mut state = self
+            .batch_state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.depth = state.depth.saturating_add(1);
+        BatchGuard {
+            device: self,
+            closed: false,
+        }
+    }
+
+    /// Flush any pending deferred command-encoder batch without closing active
+    /// [`BatchGuard`] scopes.
+    ///
+    /// Safe and cheap when no batch is open or no commands are buffered.
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported when flushing
+    /// the accumulated encoder.
+    pub fn flush_batch(&self) -> Result<()> {
+        let (encoder, uniforms) = {
+            let mut state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.encoder.is_none() {
+                return Ok(());
+            }
+            let encoder = state.encoder.take();
+            let uniforms = std::mem::take(&mut state.uniforms);
+            state.op_count = 0;
+            (encoder, uniforms)
+        };
+        if let Some(encoder) = encoder {
+            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        }
+        Ok(())
+    }
+
+    /// Execute `f` inside a deferred command-encoder batching scope and flush
+    /// when `f` completes (if this is the outermost batch scope).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `f`, or the flush error if `f` succeeded
+    /// and flushing the outermost batch failed.
+    pub fn with_batch<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+        let guard = self.begin_batch();
+        let result = f(self);
+        let end_result = guard.finish();
+        let value = result?;
+        end_result?;
+        Ok(value)
+    }
+
+    pub(super) fn end_batch(&self) -> Result<()> {
+        let (encoder, uniforms) = {
+            let mut state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth > 0 || state.encoder.is_none() {
+                return Ok(());
+            }
+            let encoder = state.encoder.take();
+            let uniforms = std::mem::take(&mut state.uniforms);
+            state.op_count = 0;
+            (encoder, uniforms)
+        };
+        if let Some(encoder) = encoder {
+            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        }
+        Ok(())
+    }
+
+    fn submit_encoder_with_uniforms(
+        &self,
+        label: &'static str,
+        encoder: wgpu::CommandEncoder,
+        uniforms: Vec<PooledBuffer>,
+    ) -> Result<()> {
+        let submit_result = self.scoped_operation(label, || {
+            let _index = self.queue.submit(Some(encoder.finish()));
+            Ok(())
+        });
+        // Drop pooled uniforms only strictly *after* `queue.submit()` returns.
+        drop(uniforms);
+        submit_result
+    }
+
+    /// Encode `encode` into the active deferred batch encoder when a batch
+    /// scope is open, or submit immediately when unbatched.
+    ///
+    /// `uniforms` are retained until *after* `queue.submit()` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by immediate
+    /// submission or auto-flush.
+    pub(crate) fn submit_or_batch(
+        &self,
+        label: &'static str,
+        uniforms: impl IntoIterator<Item = PooledBuffer>,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> Result<()> {
+        let flush_pair = {
+            let mut state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.depth == 0 {
+                drop(state);
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some(label),
+                        });
+                encode(&mut encoder);
+                let uniforms_vec: Vec<PooledBuffer> = uniforms.into_iter().collect();
+                return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);
+            }
+            let encoder = state.encoder.get_or_insert_with(|| {
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("hephaestus-batch"),
+                    })
+            });
+            encode(encoder);
+            state.op_count = state.op_count.saturating_add(1);
+            state.uniforms.extend(uniforms);
+            if state.op_count >= BATCH_AUTO_FLUSH_OPS {
+                let encoder = state.encoder.take();
+                let uniforms = std::mem::take(&mut state.uniforms);
+                state.op_count = 0;
+                encoder.map(|enc| (enc, uniforms))
+            } else {
+                None
+            }
+        };
+        if let Some((encoder, uniforms)) = flush_pair {
+            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        }
+        Ok(())
+    }
+}

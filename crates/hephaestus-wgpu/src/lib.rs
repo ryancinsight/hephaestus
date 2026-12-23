@@ -145,7 +145,7 @@ pub use application::window::{
 pub use wgpu;
 
 pub use infrastructure::buffer::WgpuBuffer;
-pub use infrastructure::device::WgpuDevice;
+pub use infrastructure::device::{BatchGuard, WgpuDevice};
 
 #[cfg(feature = "decomposition")]
 pub use application::decomposition::{
