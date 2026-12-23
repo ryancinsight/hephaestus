@@ -71,7 +71,7 @@ fn is_nan_f32(x: f32) -> bool {
 fn quest_max_nan_prop(a: f32, b: f32) -> f32 {
     let a_nan = is_nan_f32(a);
     let b_nan = is_nan_f32(b);
-    let m = select(b, a, a >= b);
+    let m = select(select(b, a, a >= b), 0.0, a == 0.0 && b == 0.0);
     return select(m, bitcast<f32>(0x7fc00000u), a_nan || b_nan);
 }
 
@@ -551,13 +551,13 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
 ) -> Result<()> {
     let blocks_per_head =
         validate_quest_select_config(q.len(), k_min.len(), k_max.len(), out_indices.len(), cfg)?;
-    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 || blocks_per_head == 0 {
-        return Ok(());
-    }
     if out_indices.aliases(q) || out_indices.aliases(k_min) || out_indices.aliases(k_max) {
         return Err(HephaestusError::InvalidConfiguration {
             message: "quest_select out_indices must not alias q, k_min, or k_max".to_string(),
         });
+    }
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 || blocks_per_head == 0 {
+        return Ok(());
     }
 
     let sink_end = cfg.num_sink_blocks.min(cfg.num_blocks);
@@ -651,6 +651,19 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
             message: "quest_select scores scratch size overflows usize".to_string(),
         })?;
     let _ = to_u32(scores_len, "quest_select scores.len")?;
+    let scores_bytes = scores_len
+        .checked_mul(core::mem::size_of::<f32>())
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select scores scratch byte size overflows usize".to_string(),
+        })?;
+    let max_binding = device.limits().max_storage_buffer_binding_size;
+    if u64::try_from(scores_bytes).unwrap_or(u64::MAX) > max_binding {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quest_select scores scratch size ({scores_bytes} bytes) exceeds max_storage_buffer_binding_size ({max_binding})"
+            ),
+        });
+    }
     let scores = device.alloc_uninitialized::<f32>(scores_len)?;
 
     let p1 = stage1_pipeline::<T>(device, d_cap);

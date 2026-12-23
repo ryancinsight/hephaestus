@@ -8,8 +8,8 @@
 //! `wgpu::BindGroup` eliminates per-dispatch `create_bind_group` driver calls
 //! while keeping zero `wgpu::Buffer::clone()` overhead on cache hits.
 //!
-//! Lock discipline: the cache mutex is never held across
-//! `wgpu::Device::create_bind_group` or across dropping evicted/racing entries.
+//! Lock discipline: shard mutexes are never held across
+//! `wgpu::Device::create_bind_group` or across dropping evicted/racing/drained entries.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -19,6 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use super::device::WgpuDevice;
 
 const NUM_SHARDS: usize = 8;
+const SHARD_SHIFT: u32 = NUM_SHARDS.trailing_zeros();
 const SETS_PER_SHARD: usize = 128;
 const NUM_WAYS: usize = 8;
 const MAX_SLOTS: usize = 8;
@@ -315,7 +316,7 @@ fn hash_to_shard_and_set(h: u64) -> (usize, usize) {
     #[allow(clippy::cast_possible_truncation)]
     let folded = (h ^ (h >> 32)) as usize;
     let shard_idx = folded & (NUM_SHARDS - 1);
-    let set_idx = (folded >> 3) & (SETS_PER_SHARD - 1);
+    let set_idx = (folded >> SHARD_SHIFT) & (SETS_PER_SHARD - 1);
     (shard_idx, set_idx)
 }
 
@@ -418,26 +419,27 @@ impl BindGroupCache {
     }
 
     pub(crate) fn clear(&self) {
-        let mut drained = Vec::new();
         for shard in &self.shards {
-            let mut inner = shard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drained.reserve(inner.entries);
-            for set in &mut inner.sets {
-                for slot in set {
-                    if let Some(entry) = slot.take() {
-                        drained.push(entry);
+            let drained = {
+                let mut inner = shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut local = Vec::with_capacity(inner.entries);
+                for set in &mut inner.sets {
+                    for slot in set {
+                        if let Some(entry) = slot.take() {
+                            local.push(entry);
+                        }
                     }
                 }
-            }
-            inner.cursors = [0; SETS_PER_SHARD];
-            inner.ref_bits = [0; SETS_PER_SHARD];
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.entries = 0;
-            drop(inner);
+                inner.cursors = [0; SETS_PER_SHARD];
+                inner.ref_bits = [0; SETS_PER_SHARD];
+                inner.generation = inner.generation.wrapping_add(1);
+                inner.entries = 0;
+                local
+            };
+            drop(drained);
         }
-        drop(drained);
     }
 
     pub(crate) fn get_or_create(
@@ -829,7 +831,36 @@ mod tests {
             );
         }
 
-        // Verify clear() resets all 8 shards & increments every shard's generation.
+        // Populate at least one entry in EVERY shard (all 8) before testing clear().
+        let mut shard_seen = [false; NUM_SHARDS];
+        let mut probe_shard_sz = 16_u64;
+        while !shard_seen.iter().all(|&s| s) && probe_shard_sz <= 65_536 {
+            let (si, _) = hash_to_shard_and_set(hash_key(
+                canonical,
+                &[(&uniform, 256), (&ro_buf, probe_shard_sz), (&rw_buf, 0)],
+            ));
+            if !shard_seen[si] {
+                let _ = cache.get_or_create(
+                    device.inner(),
+                    DynamicLayoutKind::ElemUnary,
+                    "shard-fill",
+                    &[
+                        (&uniform, u_size),
+                        (&ro_buf, NonZeroU64::new(probe_shard_sz)),
+                        (&rw_buf, None),
+                    ],
+                    true,
+                );
+                shard_seen[si] = true;
+            }
+            probe_shard_sz += 4;
+        }
+        assert!(
+            shard_seen.iter().all(|&s| s),
+            "every shard populated before clear()"
+        );
+
+        // Verify clear() resets all 8 shards, leaves every slot None, and increments generation.
         let gens_before: Vec<u64> = cache
             .shards
             .iter()
@@ -844,6 +875,7 @@ mod tests {
             assert_eq!(guard.entries, 0);
             assert!(guard.cursors.iter().all(|&c| c == 0));
             assert!(guard.ref_bits.iter().all(|&r| r == 0));
+            assert!(guard.sets.iter().all(|set| set.iter().all(Option::is_none)));
         }
 
         // Verify canonical entry sharing: SwiGluUp and ElemUnary share DynRoRw.

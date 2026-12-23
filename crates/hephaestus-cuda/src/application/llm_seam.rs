@@ -626,6 +626,8 @@ fn quest_score_cmp(a_score: f64, a_idx: usize, b_score: f64, b_idx: usize) -> co
 fn quest_max_nan_prop(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        0.0
     } else if a >= b {
         a
     } else {
@@ -647,21 +649,6 @@ fn quest_select_blocks_fallback<T: Pod>(
     if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 || blocks_per_head == 0 {
         return Ok(());
     }
-    let q_vals: Vec<f64> = device
-        .download_owned(q)?
-        .into_iter()
-        .map(|v| f64::from(to_f32(v)))
-        .collect();
-    let k_min_vals: Vec<f64> = device
-        .download_owned(k_min)?
-        .into_iter()
-        .map(|v| f64::from(to_f32(v)))
-        .collect();
-    let k_max_vals: Vec<f64> = device
-        .download_owned(k_max)?
-        .into_iter()
-        .map(|v| f64::from(to_f32(v)))
-        .collect();
 
     let sink_end = cfg.num_sink_blocks.min(cfg.num_blocks);
     let recent_start = cfg
@@ -691,6 +678,22 @@ fn quest_select_blocks_fallback<T: Pod>(
         }
         return device.write_buffer(out_indices, &results);
     }
+
+    let q_vals: Vec<f64> = device
+        .download_owned(q)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let k_min_vals: Vec<f64> = device
+        .download_owned(k_min)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let k_max_vals: Vec<f64> = device
+        .download_owned(k_max)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
 
     let score_block_head = |g: usize, blk: usize| -> f64 {
         let b = g / cfg.n_kv;

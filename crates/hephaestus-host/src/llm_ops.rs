@@ -56,6 +56,11 @@ pub struct HostRotaryEmbeddingOps;
 pub struct HostSwiGluOps;
 
 /// Host reference implementation of [`hephaestus_core::FlashAttentionDecodeOps`].
+///
+/// Implements all decode and Quest block-selection methods for `f32` and
+/// `eunomia::F16`. The `f64` impl currently provides only
+/// [`FlashAttentionDecodeOps::quest_select_blocks_into`] and returns
+/// [`hephaestus_core::HephaestusError::Unsupported`] for `flash_decode_*`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostFlashAttentionDecodeOps;
 
@@ -546,6 +551,8 @@ fn quest_score_cmp(a_score: f64, a_idx: usize, b_score: f64, b_idx: usize) -> co
 fn quest_max_nan_prop(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        0.0
     } else if a >= b {
         a
     } else {
@@ -560,14 +567,11 @@ fn quest_select_blocks_host<T: HostQuestFloat>(
     out_indices: &HostBuffer<u32>,
     cfg: QuestSelectConfig,
 ) -> Result<()> {
-    let q_vals: Vec<f64> = q.read().iter().copied().map(T::to_f64_val).collect();
-    let k_min_vals: Vec<f64> = k_min.read().iter().copied().map(T::to_f64_val).collect();
-    let k_max_vals: Vec<f64> = k_max.read().iter().copied().map(T::to_f64_val).collect();
     let out_len = out_indices.read().len();
     let blocks_per_head = validate_quest_select_config(
-        q_vals.len(),
-        k_min_vals.len(),
-        k_max_vals.len(),
+        q.read().len(),
+        k_min.read().len(),
+        k_max.read().len(),
         out_len,
         cfg,
     )?;
@@ -608,6 +612,10 @@ fn quest_select_blocks_host<T: HostQuestFloat>(
         out_indices.write().copy_from_slice(&results);
         return Ok(());
     }
+
+    let q_vals: Vec<f64> = q.read().iter().copied().map(T::to_f64_val).collect();
+    let k_min_vals: Vec<f64> = k_min.read().iter().copied().map(T::to_f64_val).collect();
+    let k_max_vals: Vec<f64> = k_max.read().iter().copied().map(T::to_f64_val).collect();
 
     let score_block_head = |g: usize, blk: usize| -> f64 {
         let b = g / cfg.n_kv;
@@ -1132,8 +1140,6 @@ mod tests {
         }
         // Make per-head order differ on g=1 (block 3 > 2, 4).
         set_blk(&mut k_min, &mut k_max, 1, 3, 10.0, 0.0);
-        // Tie breaker: make g=0 blocks 1 and 3 equal, g=0 block 4=2.0, g=0 block 2=3.0
-        // Note: wait — setting g=1 blk=3 to 10.0 beats blk=4 globally; adjust test cleanly:
         let k_min_buf = dev.upload(&k_min).expect("k_min");
         let k_max_buf = dev.upload(&k_max).expect("k_max");
         let cfg_shared = QuestSelectConfig {
