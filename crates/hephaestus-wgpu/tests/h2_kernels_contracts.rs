@@ -25,6 +25,7 @@ fn hash_f32(seed: usize) -> f32 {
     ((x % 2001) as f32 - 1000.0) / 1000.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_flash_decode_ref(
     q: &[f32],
     k: &[f32],
@@ -975,8 +976,8 @@ pub(super) fn h2_review_edge_regressions() {
     }
 
     // 4. rms_norm_offset_into aliasing rejection & out-of-bounds error.
-    let x = device.upload(&vec![1.0_f32; 32]).expect("x");
-    let w = device.upload(&vec![1.0_f32; 16]).expect("w");
+    let x = device.upload(&[1.0_f32; 32]).expect("x");
+    let w = device.upload(&[1.0_f32; 16]).expect("w");
     let out = device.alloc_uninitialized::<f32>(16).expect("out");
     assert!(matches!(
         WgpuRmsNormOps.rms_norm_offset_into(&device, &x, 1, &w, &x, 1, 16, 1e-5),

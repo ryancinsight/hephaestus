@@ -164,7 +164,7 @@ pub(super) fn slab_pool_safety_odd_f16_reduction_and_copy() {
     assert_eq!(big.len(), 40);
     assert_eq!(big.raw().size(), 160);
     device
-        .write_buffer(&big, &vec![1000.0_f32; 40])
+        .write_buffer(&big, &[1000.0_f32; 40])
         .expect("poison big");
     device.recycle_storage_buffer(big);
     let mid = device.storage_pool_stats();
@@ -184,7 +184,7 @@ pub(super) fn slab_pool_safety_odd_f16_reduction_and_copy() {
 
     // Overwrite only the 33 logical elements with 1.0; tail 7 f32 slots still hold 1000.0!
     device
-        .write_buffer(&reused, &vec![1.0_f32; 33])
+        .write_buffer(&reused, &[1.0_f32; 33])
         .expect("write logical 33");
     let sum_buf = reduction::<SumOp, f32>(&device, &reused).expect("reduce f32 slab");
     let sum_val = device.download_owned(&sum_buf).expect("dl f32 sum");
@@ -205,7 +205,7 @@ pub(super) fn slab_pool_safety_odd_f16_reduction_and_copy() {
         vec![1.0_f32; 33]
     );
 
-    let exact_src = device.upload(&vec![2.5_f32; 33]).expect("upload exact_src");
+    let exact_src = device.upload(&[2.5_f32; 33]).expect("upload exact_src");
     let mut stream2 = device.stream().expect("stream2");
     stream2
         .copy(&exact_src, &reused)

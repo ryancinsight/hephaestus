@@ -484,9 +484,9 @@ mod tests {
             window_size: None,
             num_sink_tokens: 0,
         };
-        let q = dev.upload(&vec![1.0_f32; 8]).expect("q");
-        let k = dev.upload(&vec![1.0_f32; 16]).expect("k");
-        let v = dev.upload(&vec![1.0_f32; 16]).expect("v");
+        let q = dev.upload(&[1.0_f32; 8]).expect("q");
+        let k = dev.upload(&[1.0_f32; 16]).expect("k");
+        let v = dev.upload(&[1.0_f32; 16]).expect("v");
         let out = dev.alloc_zeroed::<f32>(8).expect("out");
         let bad_bt = dev.upload(&[99_u32, 0]).expect("bad_bt");
         assert!(matches!(
@@ -501,8 +501,8 @@ mod tests {
             Err(HephaestusError::InvalidConfiguration { .. })
         ));
 
-        let x = dev.upload(&vec![1.0_f32; 8]).expect("x");
-        let w = dev.upload(&vec![1.0_f32; 4]).expect("w");
+        let x = dev.upload(&[1.0_f32; 8]).expect("x");
+        let w = dev.upload(&[1.0_f32; 4]).expect("w");
         let r_out = dev.alloc_zeroed::<f32>(4).expect("r_out");
         assert!(matches!(
             HostRmsNormOps.rms_norm_offset_into(&dev, &x, 1, &w, &x, 1, 4, 1e-5),
