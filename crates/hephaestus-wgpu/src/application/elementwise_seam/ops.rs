@@ -10,6 +10,7 @@ use hephaestus_core::{
 use crate::application::canary;
 use crate::application::elementwise::reject_unsupported_unary;
 use crate::application::pipeline::{try_cached_pipeline, workgroups, workgroups_2d};
+use crate::application::prepared::validate_buffer_owner;
 use crate::application::strided::{map_layout_err, pad_shape, pad_strides, to_u32, validate_out};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -48,6 +49,8 @@ where
     reject_unsupported_unary::<Op, T>()?;
     canary::require_template_safe::<T>(device, Op::EXPR, "unary elementwise")?;
     validate_rank::<N>()?;
+    validate_buffer_owner(input.buffer, device, "unary elementwise input")?;
+    validate_buffer_owner(output.buffer, device, "unary elementwise output")?;
 
     let out_layout = output.layout;
     if output.buffer.aliases(input.buffer) {
@@ -197,6 +200,9 @@ where
 {
     canary::require_template_safe::<T>(device, expr, "binary elementwise")?;
     validate_rank::<N>()?;
+    validate_buffer_owner(lhs.buffer, device, "binary elementwise lhs")?;
+    validate_buffer_owner(rhs.buffer, device, "binary elementwise rhs")?;
+    validate_buffer_owner(output.buffer, device, "binary elementwise output")?;
 
     let out_layout = output.layout;
     if output.buffer.aliases(lhs.buffer) || output.buffer.aliases(rhs.buffer) {
@@ -364,6 +370,8 @@ where
 {
     canary::require_template_safe::<T>(device, Op::EXPR, "scalar elementwise")?;
     validate_rank::<N>()?;
+    validate_buffer_owner(input.buffer, device, "scalar elementwise input")?;
+    validate_buffer_owner(output.buffer, device, "scalar elementwise output")?;
 
     let out_layout = output.layout;
     if output.buffer.aliases(input.buffer) {

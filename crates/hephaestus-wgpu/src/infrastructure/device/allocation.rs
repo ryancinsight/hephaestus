@@ -34,9 +34,10 @@ impl WgpuDevice {
         match self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor))) {
             Ok(buffer) => Ok(buffer),
             Err(HephaestusError::AllocationFailed { .. }) => {
-                // Reclaim idle slab and staging memory on GPU OOM and retry once.
+                // Reclaim idle slab, staging, and uniform memory on GPU OOM and retry once.
                 self.drain_storage_pool();
                 self.clear_staging_pool();
+                self.uniform_pool.clear();
                 self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor)))
             }
             Err(error) => Err(error),

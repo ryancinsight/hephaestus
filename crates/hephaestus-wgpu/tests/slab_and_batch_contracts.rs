@@ -244,3 +244,107 @@ pub(super) fn slab_pool_safety_odd_f16_reduction_and_copy() {
     device.drain_storage_pool();
     assert_eq!(device.storage_pool_stats().pooled_bytes, 0);
 }
+
+/// Direct `WgpuElementwiseOps` rejects foreign-device buffers without error scopes,
+/// double-recycling a cloned slab handle never hands out aliasing allocations,
+/// and batching past `BATCH_AUTO_FLUSH_OPS` (2048 -> 2049) rolls over cleanly.
+pub(super) fn direct_elementwise_owner_double_recycle_and_2049_batch() {
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+    let foreign = hephaestus_wgpu::WgpuDevice::try_default("hephaestus-foreign-owner-test")
+        .expect("acquire foreign device");
+
+    let n = 16_usize;
+    let layout = Layout::c_contiguous([n]).expect("1d");
+    let local_a = device.upload(&vec![1.0_f32; n]).expect("local_a");
+    let local_b = device.upload(&vec![2.0_f32; n]).expect("local_b");
+    let local_out = device.alloc_uninitialized::<f32>(n).expect("local_out");
+    let foreign_a = foreign.upload(&vec![3.0_f32; n]).expect("foreign_a");
+
+    assert!(matches!(
+        WgpuElementwiseOps.unary_into::<NegOp, 1>(
+            &device,
+            StridedView::new(&foreign_a, &layout),
+            StridedView::new(&local_out, &layout),
+        ),
+        Err(hephaestus_core::HephaestusError::DispatchFailed { .. })
+    ));
+    assert!(matches!(
+        WgpuElementwiseOps.binary_into::<AddOp, 1>(
+            &device,
+            StridedView::new(&local_a, &layout),
+            StridedView::new(&foreign_a, &layout),
+            StridedView::new(&local_out, &layout),
+        ),
+        Err(hephaestus_core::HephaestusError::DispatchFailed { .. })
+    ));
+    assert!(matches!(
+        WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+            &device,
+            StridedView::new(&foreign_a, &layout),
+            5.0,
+            StridedView::new(&local_out, &layout),
+        ),
+        Err(hephaestus_core::HephaestusError::DispatchFailed { .. })
+    ));
+    assert!(matches!(
+        WgpuElementwiseOps.typed_binary_into::<GtOp, 1>(
+            &device,
+            StridedView::new(&foreign_a, &layout),
+            StridedView::new(&local_b, &layout),
+            StridedView::new(&local_out, &layout),
+        ),
+        Err(hephaestus_core::HephaestusError::DispatchFailed { .. })
+    ));
+
+    // Double-recycle regression test.
+    device.drain_storage_pool();
+    let s1 = device
+        .allocate_uninitialized_slab::<f32>(16)
+        .expect("alloc s1");
+    let s1_clone = s1.clone();
+    device.recycle_storage_buffer(s1_clone);
+    device.recycle_storage_buffer(s1);
+    assert_eq!(
+        device.storage_pool_stats().pooled_bytes,
+        64,
+        "double-recycle must ignore duplicate handle"
+    );
+    let r1 = device
+        .allocate_uninitialized_slab::<f32>(16)
+        .expect("alloc r1");
+    let r2 = device
+        .allocate_uninitialized_slab::<f32>(16)
+        .expect("alloc r2");
+    assert_ne!(
+        r1.raw(),
+        r2.raw(),
+        "pool must never hand out aliasing handles"
+    );
+    device.recycle_storage_buffer(r1);
+    device.recycle_storage_buffer(r2);
+    device.drain_storage_pool();
+
+    // BATCH_AUTO_FLUSH_OPS rollover (2048 -> 2049 ops) inside one `with_batch`.
+    let dst_a = device.alloc_uninitialized::<f32>(n).expect("dst_a");
+    let dst_b = device.alloc_uninitialized::<f32>(n).expect("dst_b");
+    let mut current_in = local_a;
+    device
+        .with_batch(|dev| {
+            for step in 0..2049_usize {
+                let target = if step % 2 == 0 { &dst_a } else { &dst_b };
+                WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                    dev,
+                    StridedView::new(&current_in, &layout),
+                    1.0,
+                    StridedView::new(target, &layout),
+                )?;
+                current_in = target.clone();
+            }
+            Ok(())
+        })
+        .expect("2049-op batch rollover");
+    let got = device.download_owned(&current_in).expect("dl 2049");
+    assert_eq!(got, vec![2050.0_f32; n]);
+}

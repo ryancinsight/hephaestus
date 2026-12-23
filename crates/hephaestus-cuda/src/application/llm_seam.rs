@@ -6,10 +6,10 @@ use std::any::TypeId;
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
-    BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, Result,
-    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32, validate_flash_decode_config,
-    validate_flash_decode_paged_config, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape,
+    BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
+    HephaestusError, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
+    validate_flash_decode_config, validate_flash_decode_paged_config, validate_rms_norm_shape,
+    validate_rope_shape, validate_swiglu_shape,
 };
 
 use crate::application::pipeline::{
@@ -370,11 +370,58 @@ fn flash_decode_fallback<T: Pod>(
                 let phys_pos = if let Some(ref bt) = bt_vals {
                     let block_slot = pos / block_size;
                     let off_in_block = pos % block_size;
-                    bt[bt_base + block_slot] as usize * block_size + off_in_block
+                    let bt_idx = bt_base.checked_add(block_slot).ok_or_else(|| {
+                        HephaestusError::InvalidConfiguration {
+                            message: "flash_decode_paged block table index overflow".to_string(),
+                        }
+                    })?;
+                    let phys_block =
+                        *bt.get(bt_idx)
+                            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                                message: format!(
+                                    "flash_decode_paged block table index {bt_idx} out of bounds (len {})",
+                                    bt.len()
+                                ),
+                            })? as usize;
+                    let p = phys_block
+                        .checked_mul(block_size)
+                        .and_then(|v| v.checked_add(off_in_block))
+                        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                            message: "flash_decode_paged physical token offset overflow"
+                                .to_string(),
+                        })?;
+                    if p >= cfg.kv_stride {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: format!(
+                                "flash_decode_paged physical block {phys_block} produces token offset {p} >= kv_stride {}",
+                                cfg.kv_stride
+                            ),
+                        });
+                    }
+                    p
                 } else {
                     pos
                 };
-                let kv_row = kv_base + phys_pos * cfg.d_head;
+                let kv_row = phys_pos
+                    .checked_mul(cfg.d_head)
+                    .and_then(|v| kv_base.checked_add(v))
+                    .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                        message: "flash_decode kv row offset overflow".to_string(),
+                    })?;
+                let kv_end = kv_row.checked_add(cfg.d_head).ok_or_else(|| {
+                    HephaestusError::InvalidConfiguration {
+                        message: "flash_decode kv row end overflow".to_string(),
+                    }
+                })?;
+                if kv_end > k_vals.len() || kv_end > v_vals.len() {
+                    return Err(HephaestusError::InvalidConfiguration {
+                        message: format!(
+                            "flash_decode kv row range {kv_row}..{kv_end} out of bounds (k_len={}, v_len={})",
+                            k_vals.len(),
+                            v_vals.len()
+                        ),
+                    });
+                }
                 let mut dot = 0.0_f32;
                 for d in 0..cfg.d_head {
                     dot += q_vals[qo_base + d] * k_vals[kv_row + d];

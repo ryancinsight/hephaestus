@@ -523,6 +523,13 @@ fn dispatch_rms_norm_offset_unchecked<T: DialectScalar<Wgsl> + Pod>(
         && x.buffer.size().is_multiple_of(vec4_bytes)
         && weight.buffer.size().is_multiple_of(vec4_bytes)
         && out.buffer.size().is_multiple_of(vec4_bytes);
+    let x_end = rows
+        .checked_mul(hidden)
+        .and_then(|n| x_offset.checked_add(n))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "rms_norm x_offset + rows * hidden overflows usize".to_string(),
+        })?;
+    let _ = to_u32(x_end, "rms_norm x end")?;
     let meta = RmsNormMeta {
         rows: to_u32(rows, "rms_norm rows")?,
         hidden: to_u32(hidden, "rms_norm hidden")?,

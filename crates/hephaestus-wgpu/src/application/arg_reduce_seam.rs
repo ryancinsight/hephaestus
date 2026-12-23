@@ -123,6 +123,8 @@ fn main(
     let lane_base = i32(ameta.offsets.x) + i32(lane) * ameta.in_strides[{other}];
     let step = num_tiles * 256u;
 
+    // Invariant: `two_stage_tile_count` guarantees `num_tiles * 256 <= axis_len`,
+    // so every thread's initial `start` index is strictly in bounds.
     let start = tile_id * 256u + tid;
     var best_val: {ty} = input[u32(lane_base + i32(start) * axis_stride)];
     var best_idx: u32 = start;

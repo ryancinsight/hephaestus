@@ -294,6 +294,8 @@ contract_cases!(
     h2_kernels_contracts::attention_backward_row_dot_parity,
     h2_kernels_contracts::rms_norm_offset_parity,
     h2_kernels_contracts::flash_decode_parity_splitk_window_sink_and_paged,
+    slab_and_batch_contracts::direct_elementwise_owner_double_recycle_and_2049_batch,
+    h2_kernels_contracts::h2_review_edge_regressions,
 );
 
 // The registration inventory partitions into disjoint sets: 166 unconditional
@@ -302,7 +304,7 @@ contract_cases!(
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    173 + if cfg!(feature = "decomposition") {
+    175 + if cfg!(feature = "decomposition") {
         44
     } else {
         0

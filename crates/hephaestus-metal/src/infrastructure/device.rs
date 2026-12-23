@@ -100,6 +100,10 @@ impl MetalDevice {
     }
 
     /// Return a uniquely owned storage buffer to the size-class slab pool for reuse.
+    ///
+    /// Callers must ensure no other clone of `buffer` is still referenced or
+    /// queued for future mutations. Duplicate recycles of a handle already
+    /// sitting in the pool are ignored.
     #[inline]
     pub fn recycle_storage_buffer<T: Pod>(&self, buffer: MetalBuffer<T>) {
         self.inner.recycle_storage_buffer(buffer.inner);

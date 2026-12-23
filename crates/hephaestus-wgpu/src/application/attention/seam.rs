@@ -139,6 +139,12 @@ impl<T: WgslAttentionScalar> AttentionOps<WgpuDevice, T> for WgpuAttentionOps {
                 let workspace_len = plan.score_elements.checked_add(rows).ok_or_else(|| {
                     super::resources::invalid("attention backward workspace length overflows")
                 })?;
+                if workspace_len > address_limit() {
+                    return Err(super::resources::invalid(format!(
+                        "attention backward workspace length {workspace_len} exceeds shader address limit {}",
+                        address_limit()
+                    )));
+                }
                 device.alloc_zeroed::<T>(workspace_len)
             })
             .transpose()?;

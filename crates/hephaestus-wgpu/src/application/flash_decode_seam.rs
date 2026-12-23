@@ -246,7 +246,11 @@ fn main(
     var o_acc: array<f32, {d_cap}>;
     for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
         let d = tid + j * 32u;
-        q_reg[j] = select(0.0, f32(q[qo_base + d]), d < params.d_head);
+        if (d < params.d_head) {{
+            q_reg[j] = f32(q[qo_base + d]);
+        }} else {{
+            q_reg[j] = 0.0;
+        }}
         o_acc[j] = 0.0;
     }}
 
@@ -270,9 +274,10 @@ fn main(
         }}
 {reduce_expr}
         let score = full_dot * params.scale;
-        let m_new = select(max(m_i, score), score, l_i == 0.0);
-        let alpha = select(exp(m_i - m_new), 0.0, l_i == 0.0);
-        let beta = exp(score - m_new);
+        let is_first = l_i == 0.0;
+        let m_new = select(max(m_i, score), score, is_first);
+        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+        let beta = select(exp(score - m_new), 1.0, score == m_new);
         m_i = m_new;
         l_i = l_i * alpha + beta;
 
@@ -406,9 +411,14 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
         return Ok(());
     }
-    if out.aliases(q) || out.aliases(k) || out.aliases(v) {
+    if out.aliases(q)
+        || out.aliases(k)
+        || out.aliases(v)
+        || block_indices.is_some_and(|bt| out.aliases(bt))
+    {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "flash_decode output buffer must not alias q, k, or v".to_string(),
+            message: "flash_decode output buffer must not alias q, k, v, or block_indices"
+                .to_string(),
         });
     }
     let (sink_end, win_start, total_visible) =
@@ -431,6 +441,19 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     let split_len = total_visible.div_ceil(num_splits);
     let d_cap = d_cap_for_head_dim(cfg.d_head);
 
+    let max_wg = device.limits().max_compute_workgroups_per_dimension as usize;
+    if cfg.batch > max_wg || cfg.n_q > max_wg || num_splits > max_wg {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode dispatch grid (splits={num_splits}, n_q={}, batch={}) exceeds max_compute_workgroups_per_dimension={max_wg}",
+                cfg.n_q, cfg.batch
+            ),
+        });
+    }
+    let _ = to_u32(q.len(), "flash_decode q.len")?;
+    let _ = to_u32(k.len(), "flash_decode k.len")?;
+    let _ = to_u32(v.len(), "flash_decode v.len")?;
+    let _ = to_u32(out.len(), "flash_decode out.len")?;
     let meta = FlashDecodeMeta {
         n_q: to_u32(cfg.n_q, "flash_decode n_q")?,
         n_kv: to_u32(cfg.n_kv, "flash_decode n_kv")?,
@@ -675,6 +698,42 @@ impl_wgpu_flash_decode!(f32, F16);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flash_decode_rejects_output_aliasing_block_indices() {
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-flash-decode-alias-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let q = device.upload(&[1.0_f32; 2]).expect("q");
+        let k = device.upload(&[1.0_f32; 4]).expect("k");
+        let v = device.upload(&[1.0_f32; 4]).expect("v");
+        let bt = device.upload(&[0_u32, 0]).expect("bt");
+        let out_aliasing_bt: WgpuBuffer<f32> = WgpuBuffer {
+            buffer: bt.buffer.clone(),
+            len: 2,
+            tier: bt.tier,
+            owner: bt.owner.clone(),
+            marker: core::marker::PhantomData,
+        };
+        let cfg = FlashDecodeConfig {
+            batch: 1,
+            n_q: 1,
+            n_kv: 1,
+            d_head: 2,
+            kv_stride: 2,
+            kv_len: 2,
+            scale: 1.0,
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        let err = WgpuFlashAttentionDecodeOps
+            .flash_decode_paged_into(&device, &q, &k, &v, &bt, &out_aliasing_bt, cfg, 2, 1, 2)
+            .expect_err("out aliasing block_indices must be rejected");
+        assert!(matches!(err, HephaestusError::InvalidConfiguration { .. }));
+    }
 
     #[test]
     fn flash_decode_shaders_emit_prelude_and_no_enable_subgroups() {

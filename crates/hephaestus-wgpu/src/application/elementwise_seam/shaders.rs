@@ -31,7 +31,10 @@ fn main(
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {{
-    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = cmeta.len / {wg}u + select(0u, 1u, (cmeta.len % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
     if (i >= cmeta.len) {{ return; }}
     let x = a[i];
     out[i] = {expr};
@@ -62,7 +65,10 @@ fn main(
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {{
-    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = cmeta.len / {wg}u + select(0u, 1u, (cmeta.len % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
     if (i >= cmeta.len) {{ return; }}
     let lhs = a[i];
     let rhs = b[i];
@@ -96,7 +102,10 @@ fn main(
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {{
-    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = cmeta.len / {wg}u + select(0u, 1u, (cmeta.len % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
     if (i >= cmeta.len) {{ return; }}
     let lhs = a[i];
     let rhs = scalar;

@@ -22,7 +22,8 @@ pub struct StoragePoolStats {
     pub hits: u64,
     /// Number of slab allocations that required creating a fresh `wgpu::Buffer`.
     pub misses: u64,
-    /// Number of buffers dropped because of byte-cap eviction, oversize, or drain.
+    /// Number of buffers dropped because of byte-cap eviction, oversize,
+    /// non-size-class rejection, or drain.
     pub evictions: u64,
     /// Total physical bytes currently retained in the pool.
     pub pooled_bytes: u64,
@@ -125,6 +126,15 @@ impl StorageSlabPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if size > inner.max_bytes {
                 inner.stats.evictions = inner.stats.evictions.saturating_add(1);
+                return;
+            }
+            // Guard against double-recycle on cloneable `WgpuBuffer` handles so
+            // the same GPU allocation can never be handed out twice and alias.
+            if inner
+                .buckets
+                .get(class_index)
+                .is_some_and(|bucket| bucket.iter().any(|existing| existing == &buffer))
+            {
                 return;
             }
             let mut evicted = Vec::new();

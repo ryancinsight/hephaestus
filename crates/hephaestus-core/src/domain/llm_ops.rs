@@ -47,7 +47,8 @@ pub trait RmsNormOps<D: ComputeDevice, T: Pod> {
     /// Returns [`HephaestusError::InvalidConfiguration`] when `x_offset` plus
     /// `rows * hidden` exceeds `x.len()`, when `weight`/`out` lengths disagree,
     /// or when `eps` is negative or non-finite. Backends that do not override
-    /// this method return [`HephaestusError::Unsupported`] for `x_offset > 0`.
+    /// this method delegate `x_offset == 0` to [`Self::rms_norm_into`] and
+    /// return [`HephaestusError::Unsupported`] for `x_offset > 0`.
     #[allow(clippy::too_many_arguments)]
     fn rms_norm_offset_into(
         &self,
@@ -349,13 +350,7 @@ pub fn validate_rms_norm_offset_shape(
     Ok(())
 }
 
-/// Validate [`FlashAttentionDecodeOps::flash_decode_into`] buffer lengths and config.
-///
-/// # Errors
-///
-/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
-/// head dimension, non-finite scale, `kv_len > kv_stride`, or buffer mismatch.
-pub fn validate_flash_decode_config(
+fn validate_flash_decode_common(
     q_len: usize,
     k_len: usize,
     v_len: usize,
@@ -367,13 +362,16 @@ pub fn validate_flash_decode_config(
             message: format!("flash_decode scale must be finite, got {}", cfg.scale),
         });
     }
-    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+    if cfg.batch == 0 || cfg.d_head == 0 {
         return Ok(());
     }
-    if !cfg.n_q.is_multiple_of(cfg.n_kv) {
+    if cfg.n_q == 0 && cfg.n_kv == 0 {
+        return Ok(());
+    }
+    if cfg.n_kv == 0 || cfg.n_q == 0 || !cfg.n_q.is_multiple_of(cfg.n_kv) {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
-                "flash_decode n_q ({}) must be divisible by n_kv ({})",
+                "flash_decode requires positive n_q ({}) divisible by positive n_kv ({})",
                 cfg.n_q, cfg.n_kv
             ),
         });
@@ -381,14 +379,6 @@ pub fn validate_flash_decode_config(
     if cfg.d_head > 256 {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!("flash_decode d_head ({}) exceeds maximum 256", cfg.d_head),
-        });
-    }
-    if cfg.kv_len > cfg.kv_stride {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "flash_decode kv_len ({}) exceeds kv_stride ({})",
-                cfg.kv_len, cfg.kv_stride
-            ),
         });
     }
     let expected_qo = cfg
@@ -423,7 +413,38 @@ pub fn validate_flash_decode_config(
     Ok(())
 }
 
+/// Validate [`FlashAttentionDecodeOps::flash_decode_into`] buffer lengths and config.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
+/// head dimension, non-finite scale, `kv_len > kv_stride`, or buffer mismatch.
+pub fn validate_flash_decode_config(
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+) -> Result<()> {
+    validate_flash_decode_common(q_len, k_len, v_len, out_len, cfg)?;
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    if cfg.kv_len > cfg.kv_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode kv_len ({}) exceeds kv_stride ({})",
+                cfg.kv_len, cfg.kv_stride
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Validate [`FlashAttentionDecodeOps::flash_decode_paged_into`] buffer lengths and config.
+///
+/// Uses `total_valid_tokens` (rather than `cfg.kv_len`) to bound the logical
+/// prefix addressed through `block_indices`.
 ///
 /// # Errors
 ///
@@ -441,7 +462,7 @@ pub fn validate_flash_decode_paged_config(
     block_size: usize,
     total_valid_tokens: usize,
 ) -> Result<()> {
-    validate_flash_decode_config(q_len, k_len, v_len, out_len, cfg)?;
+    validate_flash_decode_common(q_len, k_len, v_len, out_len, cfg)?;
     if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
         return Ok(());
     }

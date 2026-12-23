@@ -187,8 +187,11 @@ impl WgpuDevice {
     ///
     /// # Aliasing Safety
     ///
-    /// Only call this once no other clone of `buffer` will be read or written;
-    /// `WgpuBuffer::clone` shares the underlying GPU handle.
+    /// Only call this once no other clone of `buffer` will be read or written,
+    /// and no other owner retains or has queued future mutations on it;
+    /// `WgpuBuffer::clone` shares the underlying GPU handle. Duplicate recycles
+    /// of a handle already sitting in the pool are ignored rather than
+    /// double-inserted.
     pub fn recycle_storage_buffer<T: Pod>(&self, buffer: WgpuBuffer<T>) {
         if !buffer.belongs_to(&self.pipeline_cache) || buffer.buffer.usage() != STORAGE_USAGES {
             return;

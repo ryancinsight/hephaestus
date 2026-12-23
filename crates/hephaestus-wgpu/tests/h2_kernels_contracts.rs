@@ -696,5 +696,294 @@ pub(super) fn flash_decode_parity_splitk_window_sink_and_paged() {
         for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
             assert!((g - e).abs() < 1e-4, "paged f32 [{i}]: {g} vs {e}");
         }
+
+        // Paged F16 + out.aliases(block_indices) rejection on the default-limits device.
+        if paged_dev.supports_device_feature(DeviceFeature::ShaderF16) {
+            let pq16 = paged_dev
+                .upload(&q_h.iter().copied().map(F16::from_f32).collect::<Vec<_>>())
+                .expect("pq16");
+            let pk16 = paged_dev
+                .upload(&k_h.iter().copied().map(F16::from_f32).collect::<Vec<_>>())
+                .expect("pk16");
+            let pv16 = paged_dev
+                .upload(&v_h.iter().copied().map(F16::from_f32).collect::<Vec<_>>())
+                .expect("pv16");
+            let pout16 = paged_dev
+                .alloc_uninitialized::<F16>(expected.len())
+                .expect("pout16");
+            WgpuFlashAttentionDecodeOps
+                .flash_decode_paged_into(
+                    &paged_dev,
+                    &pq16,
+                    &pk16,
+                    &pv16,
+                    &pbt,
+                    &pout16,
+                    cfg,
+                    blocks_per_head,
+                    block_size,
+                    total_valid_tokens,
+                )
+                .expect("flash_decode_paged f16");
+            let got16 = paged_dev.download_owned(&pout16).expect("dl paged f16");
+            for (i, (&g, &e)) in got16.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g.to_f32() - e).abs() < 5e-3,
+                    "paged f16 [{i}]: {} vs {e}",
+                    g.to_f32()
+                );
+            }
+        }
     }
+
+    // 4. Split-K + SlidingWindow + Sink (kv_len=1200, window_size=600, sink=4 => total_visible=604 > 512),
+    //    sink >= kv_len, and d_head=48 (% 32 != 0).
+    for &(d_head, kv_len, window_size, num_sink_tokens) in &[
+        (64_usize, 1200_usize, Some(600_usize), 4_usize),
+        (48, 64, None, 100), // sink >= kv_len and d_head % 32 != 0
+    ] {
+        let (batch, n_q, n_kv) = (1, 4, 2);
+        let cfg = FlashDecodeConfig {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride: kv_len,
+            kv_len,
+            scale: 1.0 / (d_head as f32).sqrt(),
+            window_size,
+            num_sink_tokens,
+        };
+        let q_h: Vec<f32> = (0..batch * n_q * d_head)
+            .map(|i| hash_f32(i + 31))
+            .collect();
+        let k_h: Vec<f32> = (0..batch * n_kv * kv_len * d_head)
+            .map(|i| hash_f32(i + 311))
+            .collect();
+        let v_h: Vec<f32> = (0..batch * n_kv * kv_len * d_head)
+            .map(|i| hash_f32(i + 611))
+            .collect();
+        let expected = cpu_flash_decode_ref(&q_h, &k_h, &v_h, None, cfg, 0, 1, kv_len);
+        let q = device.upload(&q_h).expect("q");
+        let k = device.upload(&k_h).expect("k");
+        let v = device.upload(&v_h).expect("v");
+        let out = device
+            .alloc_uninitialized::<f32>(expected.len())
+            .expect("out");
+        WgpuFlashAttentionDecodeOps
+            .flash_decode_into(&device, &q, &k, &v, &out, cfg)
+            .expect("flash_decode edge");
+        let got = device.download_owned(&out).expect("dl edge");
+        for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+            assert!(
+                (g - e).abs() < 1e-4,
+                "edge d={d_head} len={kv_len} win={window_size:?} sink={num_sink_tokens} [{i}]: {g} vs {e}"
+            );
+        }
+    }
+}
+
+/// Edge-case regressions for H2 review items:
+/// - `arg_reduce` 2-stage with `axis_len = 4097`, `lanes = 3`, `axis = 0`
+/// - `attention_backward` with `d_k != d_v` and `seq_q != seq_k`
+/// - `gemv_f16_vec8` misaligned offset fallback (`offset = 2`)
+/// - `rms_norm_offset_into` aliasing rejection & out-of-bounds error
+pub(super) fn h2_review_edge_regressions() {
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+
+    // 1. 2-stage arg_reduce: axis = 0, lanes = 3, axis_len = 4097.
+    let (axis_len, lanes) = (4097_usize, 3_usize);
+    let mut mat = vec![0.0_f32; axis_len * lanes];
+    mat[1000 * lanes] = 5.0;
+    mat[4096 * lanes] = 5.0; // tie -> row 1000 wins
+    mat[250 * lanes + 1] = 9.0;
+    mat[4096 * lanes + 2] = 3.0;
+    let mat_buf = device.upload(&mat).expect("upload mat");
+    let out_idx = device.alloc_uninitialized::<u32>(lanes).expect("out_idx");
+    let li = Layout::c_contiguous([axis_len, lanes]).expect("li");
+    let lo = Layout::c_contiguous([1, lanes]).expect("lo");
+    WgpuArgReduceOps
+        .argmax_axis_into(
+            &device,
+            StridedView::new(&mat_buf, &li),
+            0,
+            StridedView::new(&out_idx, &lo),
+        )
+        .expect("2-stage axis=0 argmax");
+    assert_eq!(
+        device.download_owned(&out_idx).expect("dl axis=0"),
+        vec![1000, 250, 4096]
+    );
+
+    // 2. attention_backward with seq_q != seq_k and d_k != d_v.
+    let (b, sq, sk, dk, dv) = (2_usize, 13_usize, 29_usize, 16_usize, 24_usize);
+    let scale = 1.0_f32 / (dk as f32).sqrt();
+    let q_h: Vec<f32> = (0..b * sq * dk).map(|i| hash_f32(i + 7) * 0.4).collect();
+    let k_h: Vec<f32> = (0..b * sk * dk).map(|i| hash_f32(i + 70) * 0.4).collect();
+    let v_h: Vec<f32> = (0..b * sk * dv).map(|i| hash_f32(i + 700) * 0.4).collect();
+    let go_h: Vec<f32> = (0..b * sq * dv).map(|i| hash_f32(i + 1700) * 0.4).collect();
+    let q = device.upload(&q_h).expect("q");
+    let k = device.upload(&k_h).expect("k");
+    let v = device.upload(&v_h).expect("v");
+    let go = device.upload(&go_h).expect("go");
+    let out = device.alloc_zeroed::<f32>(b * sq * dv).expect("out");
+    let w = device.alloc_zeroed::<f32>(b * sq * sk).expect("w");
+    let dq = device.alloc_zeroed::<f32>(b * sq * dk).expect("dq");
+    let dk_buf = device.alloc_zeroed::<f32>(b * sk * dk).expect("dk");
+    let dv_buf = device.alloc_zeroed::<f32>(b * sk * dv).expect("dv");
+    let lq = Layout::c_contiguous([b, sq, dk]).expect("lq");
+    let lk = Layout::c_contiguous([b, sk, dk]).expect("lk");
+    let lv = Layout::c_contiguous([b, sk, dv]).expect("lv");
+    let lgo = Layout::c_contiguous([b, sq, dv]).expect("lgo");
+    let lw = Layout::c_contiguous([b, sq, sk]).expect("lw");
+    let pf = WgpuAttentionOps
+        .prepare_attention_forward(
+            &device,
+            AttentionForwardOperands {
+                query: StridedView::new(&q, &lq),
+                key: StridedView::new(&k, &lk),
+                value: StridedView::new(&v, &lv),
+                mask: AttentionMask::unrestricted(),
+                scale,
+                output: StridedView::new(&out, &lgo),
+                weights: StridedView::new(&w, &lw),
+            },
+        )
+        .expect("prep rect fwd");
+    WgpuAttentionOps
+        .dispatch_attention_forward(&device, &pf)
+        .expect("disp rect fwd");
+    let pb = WgpuAttentionOps
+        .prepare_attention_backward(
+            &device,
+            AttentionBackwardOperands {
+                grad_output: StridedView::new(&go, &lgo),
+                query: StridedView::new(&q, &lq),
+                key: StridedView::new(&k, &lk),
+                value: StridedView::new(&v, &lv),
+                weights: StridedView::new(&w, &lw),
+                scale,
+                gradients: AttentionGradientViews {
+                    query: Some(StridedView::new(&dq, &lq)),
+                    key: Some(StridedView::new(&dk_buf, &lk)),
+                    value: Some(StridedView::new(&dv_buf, &lv)),
+                },
+            },
+        )
+        .expect("prep rect bwd");
+    WgpuAttentionOps
+        .dispatch_attention_backward(&device, &pb)
+        .expect("disp rect bwd");
+    let w_h = device.download_owned(&w).expect("dl w");
+    let o_h = device.download_owned(&out).expect("dl out");
+    let dq_got = device.download_owned(&dq).expect("dl dq");
+    let dk_got = device.download_owned(&dk_buf).expect("dl dk");
+    let mut ds = vec![0.0_f32; b * sq * sk];
+    for bi in 0..b {
+        for qi in 0..sq {
+            let mut rd = 0.0_f32;
+            for f in 0..dv {
+                rd += go_h[(bi * sq + qi) * dv + f] * o_h[(bi * sq + qi) * dv + f];
+            }
+            for ki in 0..sk {
+                let mut cur = 0.0_f32;
+                for f in 0..dv {
+                    cur += go_h[(bi * sq + qi) * dv + f] * v_h[(bi * sk + ki) * dv + f];
+                }
+                ds[(bi * sq + qi) * sk + ki] = w_h[(bi * sq + qi) * sk + ki] * (cur - rd);
+            }
+        }
+    }
+    for bi in 0..b {
+        for qi in 0..sq {
+            for f in 0..dk {
+                let mut ref_dq = 0.0_f32;
+                for ki in 0..sk {
+                    ref_dq += ds[(bi * sq + qi) * sk + ki] * k_h[(bi * sk + ki) * dk + f];
+                }
+                ref_dq *= scale;
+                let g = dq_got[(bi * sq + qi) * dk + f];
+                assert!(
+                    (g - ref_dq).abs() < 1e-4,
+                    "rect dQ[{bi},{qi},{f}]: {g} vs {ref_dq}"
+                );
+            }
+        }
+        for ki in 0..sk {
+            for f in 0..dk {
+                let mut ref_dk = 0.0_f32;
+                for qi in 0..sq {
+                    ref_dk += ds[(bi * sq + qi) * sk + ki] * q_h[(bi * sq + qi) * dk + f];
+                }
+                ref_dk *= scale;
+                let g = dk_got[(bi * sk + ki) * dk + f];
+                assert!(
+                    (g - ref_dk).abs() < 1e-4,
+                    "rect dK[{bi},{ki},{f}]: {g} vs {ref_dk}"
+                );
+            }
+        }
+    }
+
+    // 3. gemv_f16 misaligned offset fallback (offset = 2).
+    if device.supports_device_feature(DeviceFeature::ShaderF16) {
+        let k_len = 128_usize;
+        let n_len = 16_usize;
+        let off = 2_usize;
+        let a_h: Vec<F16> = (0..k_len + off)
+            .map(|i| F16::from_f32(hash_f32(i + 1) * 0.25))
+            .collect();
+        let b_h: Vec<F16> = (0..n_len * k_len + off)
+            .map(|i| F16::from_f32(hash_f32(i + 500) * 0.25))
+            .collect();
+        let a = device.upload(&a_h).expect("a");
+        let b = device.upload(&b_h).expect("b");
+        let out = device.alloc_uninitialized::<F16>(n_len).expect("out");
+        let la = Layout::try_new([1, k_len], [k_len as isize, 1], off).expect("la");
+        let lb = Layout::try_new([k_len, n_len], [1, k_len as isize], off).expect("lb");
+        let lo = Layout::c_contiguous([1, n_len]).expect("lo");
+        matmul_into(
+            &device,
+            StridedOperand {
+                buffer: &a,
+                layout: &la,
+            },
+            StridedOperand {
+                buffer: &b,
+                layout: &lb,
+            },
+            StridedOperand {
+                buffer: &out,
+                layout: &lo,
+            },
+        )
+        .expect("misaligned offset f16 gemv");
+        let got = device.download_owned(&out).expect("dl");
+        for col in 0..n_len {
+            let mut ref_sum = 0.0_f32;
+            for kk in 0..k_len {
+                ref_sum += a_h[off + kk].to_f32() * b_h[off + col * k_len + kk].to_f32();
+            }
+            assert!(
+                (got[col].to_f32() - ref_sum).abs() < 0.02,
+                "offset gemv col={col}: {} vs {ref_sum}",
+                got[col].to_f32()
+            );
+        }
+    }
+
+    // 4. rms_norm_offset_into aliasing rejection & out-of-bounds error.
+    let x = device.upload(&vec![1.0_f32; 32]).expect("x");
+    let w = device.upload(&vec![1.0_f32; 16]).expect("w");
+    let out = device.alloc_uninitialized::<f32>(16).expect("out");
+    assert!(matches!(
+        WgpuRmsNormOps.rms_norm_offset_into(&device, &x, 1, &w, &x, 1, 16, 1e-5),
+        Err(hephaestus_core::HephaestusError::InvalidConfiguration { .. })
+    ));
+    assert!(matches!(
+        WgpuRmsNormOps.rms_norm_offset_into(&device, &x, 20, &w, &out, 1, 16, 1e-5),
+        Err(hephaestus_core::HephaestusError::InvalidConfiguration { .. })
+    ));
 }
