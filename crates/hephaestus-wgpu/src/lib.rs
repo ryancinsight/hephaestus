@@ -147,6 +147,7 @@ pub use wgpu;
 
 pub use infrastructure::buffer::WgpuBuffer;
 pub use infrastructure::device::{BatchGuard, WgpuDevice};
+pub use infrastructure::storage_pool::StoragePoolStats;
 
 #[cfg(feature = "decomposition")]
 pub use application::decomposition::{

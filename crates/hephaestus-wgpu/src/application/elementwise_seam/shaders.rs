@@ -1,5 +1,116 @@
 use hephaestus_core::{BlockWidth, DialectScalar, UnaryExpr, Wgsl};
 
+/// 16-byte uniform for contiguous 1D elementwise fast-path kernels.
+#[repr(C)]
+#[derive(Clone, Copy, eunomia::Pod, eunomia::Zeroable)]
+pub(crate) struct ContigMeta {
+    pub(crate) len: u32,
+    pub(crate) _pad: [u32; 3],
+}
+
+const WGSL_CONTIG_META: &str = r"struct ContigMeta {
+    len: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+";
+
+pub(crate) fn contig_unary_shader<T: DialectScalar<Wgsl>, Op: UnaryExpr<Wgsl>>(
+    width: BlockWidth,
+) -> String {
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> cmeta: ContigMeta;
+@group(0) @binding(1) var<storage, read> a: array<{ty}>;
+@group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    if (i >= cmeta.len) {{ return; }}
+    let x = a[i];
+    out[i] = {expr};
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_CONTIG_META,
+        ty = T::TYPE_TOKEN,
+        wg = width.get(),
+        expr = <Op as UnaryExpr<Wgsl>>::EXPR,
+    )
+}
+
+pub(crate) fn contig_binary_shader<T: DialectScalar<Wgsl>>(
+    width: BlockWidth,
+    expr: &str,
+) -> String {
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> cmeta: ContigMeta;
+@group(0) @binding(1) var<storage, read> a: array<{ty}>;
+@group(0) @binding(2) var<storage, read> b: array<{ty}>;
+@group(0) @binding(3) var<storage, read_write> out: array<{ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    if (i >= cmeta.len) {{ return; }}
+    let lhs = a[i];
+    let rhs = b[i];
+    out[i] = {expr};
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_CONTIG_META,
+        ty = T::TYPE_TOKEN,
+        wg = width.get(),
+        expr = expr,
+    )
+}
+
+pub(crate) fn contig_scalar_shader<
+    T: DialectScalar<Wgsl>,
+    Op: hephaestus_core::BinaryExpr<Wgsl>,
+>(
+    width: BlockWidth,
+) -> String {
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> cmeta: ContigMeta;
+@group(0) @binding(1) var<storage, read> a: array<{ty}>;
+@group(0) @binding(2) var<uniform> scalar: {ty};
+@group(0) @binding(3) var<storage, read_write> out: array<{ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let i = (wid.y * nwg.x + wid.x) * {wg}u + lid.x;
+    if (i >= cmeta.len) {{ return; }}
+    let lhs = a[i];
+    let rhs = scalar;
+    out[i] = {expr};
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_CONTIG_META,
+        ty = T::TYPE_TOKEN,
+        wg = width.get(),
+        expr = <Op as hephaestus_core::BinaryExpr<Wgsl>>::EXPR,
+    )
+}
+
 pub(crate) fn unary_shader<T: DialectScalar<Wgsl>, Op: UnaryExpr<Wgsl>>(
     width: BlockWidth,
 ) -> String {

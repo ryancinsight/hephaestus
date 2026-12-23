@@ -31,7 +31,16 @@ impl WgpuDevice {
     ) -> Result<wgpu::Buffer> {
         let label = descriptor.label.unwrap_or("WGPU buffer");
         self.validate_buffer_size(descriptor.size, label)?;
-        self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor)))
+        match self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor))) {
+            Ok(buffer) => Ok(buffer),
+            Err(HephaestusError::AllocationFailed { .. }) => {
+                // Reclaim idle slab and staging memory on GPU OOM and retry once.
+                self.drain_storage_pool();
+                self.clear_staging_pool();
+                self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor)))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn allocate_storage(

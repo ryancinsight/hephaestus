@@ -37,6 +37,28 @@ impl<T> WgpuBuffer<T> {
         &self.buffer
     }
 
+    /// Borrow the copy-aligned logical prefix of this buffer as a bind-group resource.
+    ///
+    /// When a buffer is backed by an oversized recycled size-class slab, this
+    /// bounds `arrayLength(&...)` in WGSL shaders to `padded_size(self.len)`
+    /// rather than exposing the full physical slab capacity. Falls back to an
+    /// entire-buffer binding when `self.len == 0` because WebGPU requires a
+    /// non-zero explicit binding size.
+    #[must_use]
+    #[inline]
+    pub fn logical_binding(&self) -> wgpu::BindingResource<'_> {
+        let logical_bytes =
+            u64::try_from(self.len.saturating_mul(core::mem::size_of::<T>())).unwrap_or(u64::MAX);
+        let padded_bytes = logical_bytes.saturating_add(wgpu::COPY_BUFFER_ALIGNMENT - 1)
+            & !(wgpu::COPY_BUFFER_ALIGNMENT - 1);
+        let size = core::num::NonZeroU64::new(padded_bytes.min(self.buffer.size()));
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: 0,
+            size,
+        })
+    }
+
     #[must_use]
     #[inline]
     pub(crate) fn aliases<U>(&self, other: &WgpuBuffer<U>) -> bool {

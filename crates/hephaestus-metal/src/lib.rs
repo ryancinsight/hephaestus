@@ -120,7 +120,7 @@ pub use hephaestus_core::{
     CeluGradOp, CeluOp, HardshrinkGradOp, HardshrinkOp, HardtanhGradOp, HardtanhOp,
     LeakyReluGradOp, LeakyReluOp, SoftshrinkGradOp, SoftshrinkOp, ThresholdGradOp, ThresholdOp,
 };
-pub use hephaestus_wgpu::BatchGuard;
+pub use hephaestus_wgpu::{BatchGuard, StoragePoolStats};
 pub use infrastructure::buffer::MetalBuffer;
 pub use infrastructure::device::MetalDevice;
 

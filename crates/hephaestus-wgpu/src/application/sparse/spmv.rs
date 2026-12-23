@@ -174,7 +174,7 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: y.buffer.as_entire_binding(),
+                    resource: y.logical_binding(),
                 },
             ],
         });

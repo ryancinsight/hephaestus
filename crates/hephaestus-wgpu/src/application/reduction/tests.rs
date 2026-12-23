@@ -57,9 +57,9 @@ fn f16_reduction_shaders_carry_the_enable_prelude() {
             .contains("if (tile_idx >= max_tiles)")
     );
     assert!(mean_axis3_tiled_shader_source::<f32>(width).contains("if (tile_idx >= max_tiles)"));
-    // Empty prelude for f32: shaders are byte-identical to before.
+    // Empty prelude for f32: shader begins directly with the metadata struct, no enable directive.
     assert!(
-        shader_source::<SumOp, f32>(width).starts_with("@group"),
+        shader_source::<SumOp, f32>(width).starts_with("struct ReductionMeta"),
         "f32 shader must not gain a prelude"
     );
 }

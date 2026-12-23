@@ -73,11 +73,12 @@ impl<'d> CommandStream<'d, WgpuDevice> for WgpuCommandStream<'d> {
                 device_len: dst.len(),
             });
         }
-        // Whole-buffer copies may include the allocation's physical padding:
-        // it contains no logical values belonging to another view.
-        if !src.aliases(dst) && src.raw().size() != 0 {
+        // Copy only the logical copy-aligned prefix so copies between buffers
+        // backed by different-sized slab allocations never overrun the shorter slab.
+        let copy_bytes = WgpuDevice::padded_size::<T>(src.len())?;
+        if !src.aliases(dst) && copy_bytes != 0 {
             self.encoder
-                .copy_buffer_to_buffer(src.raw(), 0, dst.raw(), 0, src.raw().size());
+                .copy_buffer_to_buffer(src.raw(), 0, dst.raw(), 0, copy_bytes);
         }
         Ok(())
     }
@@ -100,10 +101,11 @@ impl<'d> CommandStream<'d, WgpuDevice> for WgpuCommandStream<'d> {
     }
 
     fn fill_zero<T: Pod>(&mut self, dst: &WgpuBuffer<T>) -> Result<()> {
-        // The whole physical allocation is private to this logical buffer.
-        // Clearing its padding makes sub-word scalar lengths valid as well.
-        if dst.raw().size() != 0 {
-            self.encoder.clear_buffer(dst.raw(), 0, None);
+        // Clear the logical copy-aligned prefix (including any sub-word tail
+        // bytes for `F16` / sub-4B scalars) without touching unused slab capacity.
+        let clear_bytes = WgpuDevice::padded_size::<T>(dst.len)?;
+        if clear_bytes != 0 {
+            self.encoder.clear_buffer(dst.raw(), 0, Some(clear_bytes));
         }
         Ok(())
     }

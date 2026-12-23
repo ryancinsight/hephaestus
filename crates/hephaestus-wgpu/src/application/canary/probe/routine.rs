@@ -121,11 +121,11 @@ pub(super) fn evaluate(device: &WgpuDevice, inputs: &[f64]) -> Result<Vec<f64>> 
     let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
-            resource: input.buffer.as_entire_binding(),
+            resource: input.logical_binding(),
         },
         wgpu::BindGroupEntry {
             binding: 1,
-            resource: output.buffer.as_entire_binding(),
+            resource: output.logical_binding(),
         },
     ];
     let pipeline = try_cached_pipeline(

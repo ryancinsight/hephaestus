@@ -176,11 +176,7 @@ where
                 },
             ],
         });
-    device.submit_or_batch("hephaestus-axis-reduction", [meta_buffer], |encoder| {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hephaestus-axis-reduction"),
-            timestamp_writes: None,
-        });
+    device.submit_pass_or_batch("hephaestus-axis-reduction", [meta_buffer], |pass| {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(dispatch.groups, 1, 1);
@@ -385,11 +381,7 @@ where
                 },
             ],
         });
-    device.submit_or_batch("hephaestus-axis-reduction3", [meta_buffer], |encoder| {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hephaestus-axis-reduction3"),
-            timestamp_writes: None,
-        });
+    device.submit_pass_or_batch("hephaestus-axis-reduction3", [meta_buffer], |pass| {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(dispatch.groups_x, dispatch.groups_y, 1);

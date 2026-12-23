@@ -13,7 +13,7 @@ use hephaestus_core::{
 
 use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{
-    cached_pipeline, encode_compute_pass_2d, try_cached_pipeline, workgroups, workgroups_2d,
+    cached_pipeline, try_cached_pipeline, workgroups, workgroups_2d,
 };
 use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -520,8 +520,10 @@ fn dispatch_rms_norm<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_or_batch(label, [meta_buffer], |encoder| {
-        encode_compute_pass_2d(encoder, &pipeline, &bind_group, groups_x, groups_y, label);
+    device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
 
@@ -635,15 +637,10 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_or_batch("hephaestus-rope", [meta_buffer], |encoder| {
-        encode_compute_pass_2d(
-            encoder,
-            &pipeline,
-            &bind_group,
-            groups_x,
-            groups_y,
-            "hephaestus-rope",
-        );
+    device.submit_pass_or_batch("hephaestus-rope", [meta_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
 
@@ -756,8 +753,10 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_or_batch(label, [meta_buffer], |encoder| {
-        encode_compute_pass_2d(encoder, &pipeline, &bind_group, groups_x, groups_y, label);
+    device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
 

@@ -24,7 +24,30 @@ pub(crate) struct GpuBatchedMatrixLayout {
     pub(crate) _pad: [u32; 2], // pad to 32 bytes (multiple of 16)
 }
 
+const _: () = assert!(core::mem::size_of::<GpuMatrixLayout>() == 32);
 const _: () = assert!(core::mem::size_of::<GpuBatchedMatrixLayout>() == 32);
+
+/// Packed trio of matrix layouts matching the WGSL `MatrixLayouts` uniform.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuMatrixLayouts {
+    pub(crate) a: GpuMatrixLayout,
+    pub(crate) b: GpuMatrixLayout,
+    pub(crate) c: GpuMatrixLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<GpuMatrixLayouts>() == 96);
+
+/// Packed trio of batched matrix layouts matching the WGSL `BatchedMatrixLayouts` uniform.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuBatchedMatrixLayouts {
+    pub(crate) a: GpuBatchedMatrixLayout,
+    pub(crate) b: GpuBatchedMatrixLayout,
+    pub(crate) c: GpuBatchedMatrixLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<GpuBatchedMatrixLayouts>() == 96);
 
 pub(crate) struct MatmulKernel<T>(PhantomData<T>);
 

@@ -1,18 +1,17 @@
 //! Matrix-multiplication dispatch, `M <= 4` GEMV fast paths, and 3D batched matmul.
 
 use super::dispatch::{
-    binary_op_bind_group, encode_dispatch_2d, upload_binary_op_layouts, validate_binary_op_operands,
+    binary_op_bind_group, upload_binary_op_layouts, validate_binary_op_operands,
 };
 use super::layout::{
     BatchedMatmulKernel, GemvRowMajorKernel, GemvTransposedScalarKernel, GemvTransposedVec4Kernel,
-    GpuBatchedMatrixLayout, MatmulKernel,
+    GpuBatchedMatrixLayout, GpuBatchedMatrixLayouts, MatmulKernel,
 };
 use super::scalars::MatmulZero;
 use crate::application::pipeline::{MAX_WORKGROUPS_PER_DIM, cached_pipeline, try_cached_pipeline};
 use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
-use crate::infrastructure::pool::PooledBuffer;
 use eunomia::Pod;
 use hephaestus_core::{
     ComputeDevice, DeviceFeature, DialectScalar, HephaestusError, Result, Wgsl,
@@ -31,14 +30,21 @@ struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
     offset: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}}
+
+struct MatrixLayouts {{
+    a: MatrixLayout,
+    b: MatrixLayout,
+    c: MatrixLayout,
 }}
 
 @group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read> b: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: MatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: MatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: MatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: MatrixLayouts;
 
 var<workgroup> A_shared: array<array<{ty}, 16>, 16>;
 var<workgroup> B_shared: array<array<{ty}, 16>, 16>;
@@ -48,6 +54,9 @@ fn main(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let row = global_id.y;
     let col = global_id.x;
     let local_row = local_id.y;
@@ -120,14 +129,20 @@ struct BatchedMatrixLayout {{
     strides: vec2<i32>,
     offset: u32,
     batch_stride: i32,
+    _pad0: u32,
+    _pad1: u32,
+}}
+
+struct BatchedMatrixLayouts {{
+    a: BatchedMatrixLayout,
+    b: BatchedMatrixLayout,
+    c: BatchedMatrixLayout,
 }}
 
 @group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read> b: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: BatchedMatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: BatchedMatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: BatchedMatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: BatchedMatrixLayouts;
 
 var<workgroup> A_shared: array<array<{ty}, 16>, 16>;
 var<workgroup> B_shared: array<array<{ty}, 16>, 16>;
@@ -137,6 +152,9 @@ fn main(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let row = global_id.y;
     let col = global_id.x;
     let batch_idx = i32(global_id.z);
@@ -311,14 +329,21 @@ struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
     offset: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}}
+
+struct MatrixLayouts {{
+    a: MatrixLayout,
+    b: MatrixLayout,
+    c: MatrixLayout,
 }}
 
 {a_decl}
 {b_decl}
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: MatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: MatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: MatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: MatrixLayouts;
 
 {smem_decl}
 
@@ -327,6 +352,9 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let tid = lid.x;
     let lane_col = lid.y;
     let col = wid.x * 4u + lane_col;
@@ -356,14 +384,21 @@ struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
     offset: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}}
+
+struct MatrixLayouts {{
+    a: MatrixLayout,
+    b: MatrixLayout,
+    c: MatrixLayout,
 }}
 
 @group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read> b: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: MatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: MatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: MatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: MatrixLayouts;
 
 var<workgroup> a_tile: array<array<f32, 256>, 4>;
 
@@ -372,6 +407,9 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let col = gid.x;
     let tid = lid.x;
     let m = a_layout.shape.x;
@@ -523,7 +561,7 @@ where
         return Ok(());
     }
 
-    let layout_uniforms = upload_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
+    let layout_uniform = upload_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
 
     let (pipeline, workgroups_x, workgroups_y, label) =
         if T::IS_F32_OR_F16 && rows <= GEMV_MAX_ROWS && lhs_shared >= GEMV_MIN_K {
@@ -592,18 +630,13 @@ where
         &lhs.buffer.buffer,
         &rhs.buffer.buffer,
         &out.buffer.buffer,
-        &layout_uniforms,
+        &layout_uniform,
     );
 
-    device.submit_or_batch(label, layout_uniforms, |encoder| {
-        encode_dispatch_2d(
-            encoder,
-            &pipeline,
-            &bind_group,
-            label,
-            workgroups_x,
-            workgroups_y,
-        );
+    device.submit_pass_or_batch(label, [layout_uniform], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     })
 }
 
@@ -790,21 +823,18 @@ where
         _pad: [0; 2],
     };
 
-    let layout_size = WgpuDevice::byte_size::<GpuBatchedMatrixLayout>(1)?;
-    let layout_uniforms: [PooledBuffer; 3] = [
-        device.get_uniform_buffer(layout_size)?,
-        device.get_uniform_buffer(layout_size)?,
-        device.get_uniform_buffer(layout_size)?,
-    ];
-    device
-        .queue()
-        .write_buffer(&layout_uniforms[0], 0, eunomia::layout::bytes_of(&lhs_meta));
-    device
-        .queue()
-        .write_buffer(&layout_uniforms[1], 0, eunomia::layout::bytes_of(&rhs_meta));
-    device
-        .queue()
-        .write_buffer(&layout_uniforms[2], 0, eunomia::layout::bytes_of(&out_meta));
+    let packed_layouts = GpuBatchedMatrixLayouts {
+        a: lhs_meta,
+        b: rhs_meta,
+        c: out_meta,
+    };
+    let layout_size = WgpuDevice::byte_size::<GpuBatchedMatrixLayouts>(1)?;
+    let layout_uniform = device.get_uniform_buffer(layout_size)?;
+    device.queue().write_buffer(
+        &layout_uniform,
+        0,
+        eunomia::layout::bytes_of(&packed_layouts),
+    );
 
     let key = (
         TypeId::of::<BatchedMatmulKernel<T>>(),
@@ -822,14 +852,10 @@ where
         &lhs.buffer.buffer,
         &rhs.buffer.buffer,
         &out.buffer.buffer,
-        &layout_uniforms,
+        &layout_uniform,
     );
 
-    device.submit_or_batch("hephaestus-batched-matmul", layout_uniforms, |encoder| {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hephaestus-batched-matmul"),
-            timestamp_writes: None,
-        });
+    device.submit_pass_or_batch("hephaestus-batched-matmul", [layout_uniform], |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, groups_z);

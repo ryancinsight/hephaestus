@@ -287,6 +287,8 @@ contract_cases!(
     volume_ray_integral::oblique_ray_matches_cpu_reference,
     wgpu_reexport::provider_exports_wgpu_abi_types,
     where_contracts::wgpu_satisfies_the_where_contract,
+    slab_and_batch_contracts::coalesced_batch_raw_chain_and_clear_zero,
+    slab_and_batch_contracts::slab_pool_safety_odd_f16_reduction_and_copy,
 );
 
 // The registration inventory partitions into disjoint sets: 166 unconditional
@@ -295,7 +297,7 @@ contract_cases!(
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    166 + if cfg!(feature = "decomposition") {
+    168 + if cfg!(feature = "decomposition") {
         44
     } else {
         0
