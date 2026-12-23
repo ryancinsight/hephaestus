@@ -167,6 +167,7 @@ contract_cases!(
     attention_contracts::wgpu_satisfies_the_attention_contract,
     attention_contracts::prepared_dispatch_resets_semantic_status_after_failure,
     attention_contracts::zero_probability_prefix_preserves_stable_convex_output,
+    attention_contracts::flash_decode_two_tier_and_paged_tail_parity,
     axis_reduction_contracts::wgpu_satisfies_the_axis_reduction_contract,
     convolution_contracts::wgpu_satisfies_the_convolution_contract,
     cross_product_contracts::wgpu_satisfies_the_cross_product_contract,
@@ -298,6 +299,7 @@ contract_cases!(
     slab_and_batch_contracts::batch_uniform_arena_multi_op_parity_vs_unbatched,
     slab_and_batch_contracts::batch_uniform_arena_overflow_auto_flushes_without_corruption,
     slab_and_batch_contracts::batch_uniform_arena_consecutive_batches_no_clobbering,
+    slab_and_batch_contracts::bind_group_cache_hits_invalidation_and_prepared_isolation,
     h2_kernels_contracts::h2_review_edge_regressions,
 );
 
@@ -307,7 +309,7 @@ contract_cases!(
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    178 + if cfg!(feature = "decomposition") {
+    180 + if cfg!(feature = "decomposition") {
         44
     } else {
         0

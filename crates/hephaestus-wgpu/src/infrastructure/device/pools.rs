@@ -122,6 +122,9 @@ impl WgpuDevice {
     /// ```
     #[inline]
     pub fn clear_transient_pools(&self) {
+        // Release cached bind groups before dropping pooled uniform/arena buffers
+        // so secondary references do not keep evicted allocations alive.
+        self.bind_group_cache.clear();
         self.staging_pool.clear();
         self.uniform_pool.clear();
         self.clear_uniform_arena_pool();
@@ -197,7 +200,9 @@ impl WgpuDevice {
         if !buffer.belongs_to(&self.pipeline_cache) || buffer.buffer.usage() != STORAGE_USAGES {
             return;
         }
-        self.storage_pool.recycle(buffer.buffer);
+        if self.storage_pool.recycle(buffer.buffer) {
+            self.bind_group_cache.clear();
+        }
     }
 
     /// Snapshot current telemetry counters for the size-class storage slab pool.
@@ -207,9 +212,11 @@ impl WgpuDevice {
         self.storage_pool.stats()
     }
 
-    /// Drop every idle buffer currently retained in the size-class storage slab pool.
+    /// Drop every idle buffer currently retained in the size-class storage slab pool
+    /// and clear cached dynamic-offset bind groups that may reference drained slabs.
     #[inline]
     pub fn drain_storage_pool(&self) {
+        self.bind_group_cache.clear();
         self.storage_pool.drain();
     }
 }

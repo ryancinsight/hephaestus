@@ -5,6 +5,7 @@ use super::{
     STAGING_POOL_MAX_BUFFERS, STAGING_POOL_MAX_BYTES, StagingPoolAccounting,
     UNIFORM_POOL_MAX_BUFFERS, UNIFORM_POOL_MAX_BYTES, WgpuDevice,
 };
+use crate::infrastructure::bind_group_cache::BindGroupCache;
 use crate::infrastructure::pool::MapCompletionPool;
 use crate::infrastructure::storage_pool::StorageSlabPool;
 use hephaestus_core::{HephaestusError, Result};
@@ -32,6 +33,7 @@ impl WgpuDevice {
             topology: None,
             pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
             fusion_pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
+            bind_group_cache: Arc::new(BindGroupCache::new()),
             staging_pool: Arc::new(ShardedResourcePool::new(
                 STAGING_POOL_MAX_BUFFERS,
                 STAGING_POOL_MAX_BYTES,

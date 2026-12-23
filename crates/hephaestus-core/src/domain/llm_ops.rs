@@ -155,6 +155,94 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
         block_size: usize,
         total_valid_tokens: usize,
     ) -> Result<()>;
+
+    /// Compute single-token decode attention over two contiguous KV cache tiers:
+    /// Tier 1 (`k1`, `v1`, layout `[B, n_kv, cfg.kv_stride, d_head]`, valid
+    /// prefix `[0..cfg.kv_len)`) followed by Tier 2 (`k2`, `v2`, layout
+    /// `[B, n_kv, kv2_stride, d_head]`, valid prefix `[0..kv2_len)`).
+    ///
+    /// `cfg.window_size` and `cfg.num_sink_tokens` are evaluated over the
+    /// unified logical timeline `[0..cfg.kv_len + kv2_len)`.
+    ///
+    /// # Aliasing
+    ///
+    /// GPU backends (`wgpu`, `metal`) reject `out` aliasing any input buffer
+    /// with [`HephaestusError::InvalidConfiguration`]. Snapshot fallbacks
+    /// (`host`, `cuda`, `rocm`) copy inputs before writing `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes,
+    /// overflow, or output aliasing; [`HephaestusError::Unsupported`] when a
+    /// backend does not override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_two_tier_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _k1: &D::Buffer<T>,
+        _v1: &D::Buffer<T>,
+        _k2: &D::Buffer<T>,
+        _v2: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _cfg: FlashDecodeConfig,
+        _kv2_stride: usize,
+        _kv2_len: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_two_tier_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute single-token decode attention over a block-table paged Tier 1 KV
+    /// cache (`k_blocks`, `v_blocks`, `block_indices`, logical length
+    /// `total_paged_tokens`) followed by a contiguous Tier 2 tail KV cache
+    /// (`k_tail`, `v_tail`, layout `[B, n_kv, tail_stride, d_head]`, valid
+    /// prefix `tail_len`).
+    ///
+    /// `cfg.window_size` and `cfg.num_sink_tokens` are evaluated over the
+    /// unified logical timeline `[0..total_paged_tokens + tail_len)`.
+    ///
+    /// # Aliasing
+    ///
+    /// GPU backends (`wgpu`, `metal`) reject `out` aliasing any input buffer
+    /// (including `block_indices`) with
+    /// [`HephaestusError::InvalidConfiguration`]. Snapshot fallbacks
+    /// (`host`, `cuda`, `rocm`) copy inputs before writing `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes,
+    /// overflow, or output aliasing; [`HephaestusError::Unsupported`] when a
+    /// backend does not override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_paged_two_tier_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _k_blocks: &D::Buffer<T>,
+        _v_blocks: &D::Buffer<T>,
+        _block_indices: &D::Buffer<u32>,
+        _k_tail: &D::Buffer<T>,
+        _v_tail: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _cfg: FlashDecodeConfig,
+        _blocks_per_head: usize,
+        _block_size: usize,
+        _total_paged_tokens: usize,
+        _tail_stride: usize,
+        _tail_len: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_paged_two_tier_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Device-neutral NeoX half-rotated rotary positional embedding seam.
@@ -500,6 +588,130 @@ pub fn validate_flash_decode_paged_config(
     Ok(())
 }
 
+/// Validate [`FlashAttentionDecodeOps::flash_decode_two_tier_into`] buffer
+/// lengths and config.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
+/// head dimension, non-finite scale, `kv_len > kv_stride`, `kv2_len > kv2_stride`,
+/// combined length overflow, or buffer length mismatch.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_flash_decode_two_tier_config(
+    q_len: usize,
+    k1_len: usize,
+    v1_len: usize,
+    k2_len: usize,
+    v2_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+    kv2_stride: usize,
+    kv2_len: usize,
+) -> Result<()> {
+    validate_flash_decode_config(q_len, k1_len, v1_len, out_len, cfg)?;
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    if kv2_len > kv2_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_two_tier kv2_len ({kv2_len}) exceeds kv2_stride ({kv2_stride})"
+            ),
+        });
+    }
+    let expected_k2 = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(kv2_stride))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_two_tier k2/v2 element count overflows usize".to_string(),
+        })?;
+    if k2_len != expected_k2 || v2_len != expected_k2 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_two_tier k2/v2 mismatch: expected {expected_k2}, got k2={k2_len}, v2={v2_len}"
+            ),
+        });
+    }
+    let _total =
+        cfg.kv_len
+            .checked_add(kv2_len)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "flash_decode_two_tier kv1_len + kv2_len overflows usize".to_string(),
+            })?;
+    Ok(())
+}
+
+/// Validate [`FlashAttentionDecodeOps::flash_decode_paged_two_tier_into`]
+/// buffer lengths and config.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when Tier 1 paged bounds,
+/// Tier 2 tail bounds, combined token count, or buffer lengths are invalid.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_flash_decode_paged_two_tier_config(
+    q_len: usize,
+    k_blocks_len: usize,
+    v_blocks_len: usize,
+    block_indices_len: usize,
+    k_tail_len: usize,
+    v_tail_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    total_paged_tokens: usize,
+    tail_stride: usize,
+    tail_len: usize,
+) -> Result<()> {
+    validate_flash_decode_paged_config(
+        q_len,
+        k_blocks_len,
+        v_blocks_len,
+        block_indices_len,
+        out_len,
+        cfg,
+        blocks_per_head,
+        block_size,
+        total_paged_tokens,
+    )?;
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    if tail_len > tail_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_paged_two_tier tail_len ({tail_len}) exceeds tail_stride ({tail_stride})"
+            ),
+        });
+    }
+    let expected_tail = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(tail_stride))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged_two_tier k_tail/v_tail element count overflows usize"
+                .to_string(),
+        })?;
+    if k_tail_len != expected_tail || v_tail_len != expected_tail {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_paged_two_tier k_tail/v_tail mismatch: expected {expected_tail}, got k_tail={k_tail_len}, v_tail={v_tail_len}"
+            ),
+        });
+    }
+    let _total = total_paged_tokens.checked_add(tail_len).ok_or_else(|| {
+        HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged_two_tier total_paged_tokens + tail_len overflows usize"
+                .to_string(),
+        }
+    })?;
+    Ok(())
+}
+
 /// Validate [`SwiGluOps::swiglu_into`] buffer lengths.
 ///
 /// # Errors
@@ -543,5 +755,38 @@ mod tests {
 
         assert!(validate_swiglu_shape(12, 12, 12, 12).is_ok());
         assert!(validate_swiglu_shape(12, 11, 12, 12).is_err());
+
+        let cfg = FlashDecodeConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 4,
+            kv_stride: 8,
+            kv_len: 5,
+            scale: 0.5,
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        assert!(validate_flash_decode_two_tier_config(8, 32, 32, 24, 24, 8, cfg, 6, 4).is_ok());
+        assert!(validate_flash_decode_two_tier_config(8, 32, 32, 24, 24, 8, cfg, 6, 7).is_err());
+        assert!(validate_flash_decode_two_tier_config(8, 32, 32, 20, 24, 8, cfg, 6, 4).is_err());
+        assert!(
+            validate_flash_decode_paged_two_tier_config(
+                8, 32, 32, 2, 24, 24, 8, cfg, 2, 4, 7, 6, 4
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_flash_decode_paged_two_tier_config(
+                8, 32, 32, 2, 24, 24, 8, cfg, 2, 4, 9, 6, 4
+            )
+            .is_err()
+        );
+        assert!(
+            validate_flash_decode_paged_two_tier_config(
+                8, 32, 32, 2, 24, 24, 8, cfg, 2, 4, 7, 6, 7
+            )
+            .is_err()
+        );
     }
 }

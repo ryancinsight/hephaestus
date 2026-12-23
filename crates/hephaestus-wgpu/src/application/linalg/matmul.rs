@@ -1,15 +1,16 @@
 //! Matrix-multiplication dispatch, `M <= 4` GEMV fast paths, and 3D batched matmul.
 
-use super::dispatch::{
-    binary_op_bind_group_resource, stage_binary_op_layouts, validate_binary_op_operands,
-};
+use super::dispatch::{stage_binary_op_layouts, validate_binary_op_operands};
 use super::layout::{
     BatchedMatmulKernel, GemvRowMajorKernel, GemvTransposedScalarKernel, GemvTransposedVec4Kernel,
     GemvTransposedVec8Kernel, GpuBatchedMatrixLayout, GpuBatchedMatrixLayouts, MatmulKernel,
 };
 use super::scalars::MatmulZero;
-use crate::application::pipeline::{MAX_WORKGROUPS_PER_DIM, cached_pipeline, try_cached_pipeline};
+use crate::application::pipeline::{
+    MAX_WORKGROUPS_PER_DIM, cached_pipeline_with_layout, try_cached_pipeline_with_layout,
+};
 use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32};
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 use eunomia::Pod;
@@ -555,16 +556,19 @@ fn gemv_transposed_pipeline<T: MatmulZero>(
         4 => TypeId::of::<GemvTransposedVec4Kernel<T>>(),
         _ => TypeId::of::<GemvTransposedScalarKernel<T>>(),
     };
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
     if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_key = (type_marker, TypeId::of::<T>(), 1);
-        if let Ok(pipeline) = try_cached_pipeline(device, sg_key, "hephaestus-gemv-t-sg", || {
-            gemv_transposed_shader_source::<T>(vec_width, true)
-        }) {
+        if let Ok(pipeline) =
+            try_cached_pipeline_with_layout(device, sg_key, "hephaestus-gemv-t-sg", bgl, || {
+                gemv_transposed_shader_source::<T>(vec_width, true)
+            })
+        {
             return pipeline;
         }
     }
     let fallback_key = (type_marker, TypeId::of::<T>(), 0);
-    cached_pipeline(device, fallback_key, "hephaestus-gemv-t", || {
+    cached_pipeline_with_layout(device, fallback_key, "hephaestus-gemv-t", bgl, || {
         gemv_transposed_shader_source::<T>(vec_width, false)
     })
 }
@@ -635,9 +639,11 @@ where
                     TypeId::of::<T>(),
                     256,
                 );
-                let pipeline = cached_pipeline(device, key, "hephaestus-gemv-rm", || {
-                    gemv_row_major_shader_source::<T>()
-                });
+                let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
+                let pipeline =
+                    cached_pipeline_with_layout(device, key, "hephaestus-gemv-rm", bgl, || {
+                        gemv_row_major_shader_source::<T>()
+                    });
                 (
                     pipeline,
                     to_u32(cols.div_ceil(256), "gemv workgroup_x")?,
@@ -646,9 +652,11 @@ where
                 )
             } else {
                 let key = (TypeId::of::<MatmulKernel<T>>(), TypeId::of::<T>(), 16);
-                let pipeline = cached_pipeline(device, key, "hephaestus-matmul", || {
-                    matmul_shader_source::<T>()
-                });
+                let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
+                let pipeline =
+                    cached_pipeline_with_layout(device, key, "hephaestus-matmul", bgl, || {
+                        matmul_shader_source::<T>()
+                    });
                 (
                     pipeline,
                     to_u32(cols.div_ceil(16), "matmul workgroup_x")?,
@@ -658,9 +666,11 @@ where
             }
         } else {
             let key = (TypeId::of::<MatmulKernel<T>>(), TypeId::of::<T>(), 16);
-            let pipeline = cached_pipeline(device, key, "hephaestus-matmul", || {
-                matmul_shader_source::<T>()
-            });
+            let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
+            let pipeline =
+                cached_pipeline_with_layout(device, key, "hephaestus-matmul", bgl, || {
+                    matmul_shader_source::<T>()
+                });
             (
                 pipeline,
                 to_u32(cols.div_ceil(16), "matmul workgroup_x")?,
@@ -670,19 +680,22 @@ where
         };
 
     let layout_binding = stage_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
-    let bind_group = binary_op_bind_group_resource(
-        device,
-        &pipeline,
+    let (u_buf, u_size, u_off, cacheable) = layout_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::Matmul,
         label,
-        &lhs.buffer.buffer,
-        &rhs.buffer.buffer,
-        &out.buffer.buffer,
-        layout_binding.as_binding(),
+        &[
+            (&lhs.buffer.buffer, None),
+            (&rhs.buffer.buffer, None),
+            (&out.buffer.buffer, None),
+            (u_buf, u_size),
+        ],
+        cacheable,
     );
 
     device.submit_pass_or_batch_retained(label, layout_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &bind_group, &[u_off]);
         pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     })
 }
@@ -880,19 +893,24 @@ where
         TypeId::of::<T>(),
         16,
     );
-    let pipeline = cached_pipeline(device, key, "hephaestus-batched-matmul", || {
-        batched_matmul_shader_source::<T>()
-    });
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
+    let pipeline =
+        cached_pipeline_with_layout(device, key, "hephaestus-batched-matmul", bgl, || {
+            batched_matmul_shader_source::<T>()
+        });
 
     let layout_binding = device.stage_uniform(eunomia::layout::bytes_of(&packed_layouts))?;
-    let bind_group = binary_op_bind_group_resource(
-        device,
-        &pipeline,
+    let (u_buf, u_size, u_off, cacheable) = layout_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::Matmul,
         "hephaestus-batched-matmul",
-        &lhs.buffer.buffer,
-        &rhs.buffer.buffer,
-        &out.buffer.buffer,
-        layout_binding.as_binding(),
+        &[
+            (&lhs.buffer.buffer, None),
+            (&rhs.buffer.buffer, None),
+            (&out.buffer.buffer, None),
+            (u_buf, u_size),
+        ],
+        cacheable,
     );
 
     device.submit_pass_or_batch_retained(
@@ -900,7 +918,7 @@ where
         layout_binding.into_retained(),
         |pass| {
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
             pass.dispatch_workgroups(groups_x, groups_y, groups_z);
         },
     )
@@ -1001,7 +1019,8 @@ mod tests {
         if !has_sg {
             return;
         }
-        let sg_f32 = try_cached_pipeline(
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
+        let sg_f32 = try_cached_pipeline_with_layout(
             &device,
             (
                 TypeId::of::<GemvTransposedVec4Kernel<f32>>(),
@@ -1009,11 +1028,12 @@ mod tests {
                 1,
             ),
             "hephaestus-gemv-t-sg-f32",
+            bgl,
             || gemv_transposed_shader_source::<f32>(4, true),
         );
         sg_f32.expect("enable subgroups f32 gemv shader compiles");
         if has_f16 {
-            let sg_f16 = try_cached_pipeline(
+            let sg_f16 = try_cached_pipeline_with_layout(
                 &device,
                 (
                     TypeId::of::<GemvTransposedVec4Kernel<eunomia::F16>>(),
@@ -1021,10 +1041,11 @@ mod tests {
                     1,
                 ),
                 "hephaestus-gemv-t-sg-f16",
+                bgl,
                 || gemv_transposed_shader_source::<eunomia::F16>(4, true),
             );
             sg_f16.expect("enable subgroups f16 gemv shader compiles");
-            let sg_f16_v8 = try_cached_pipeline(
+            let sg_f16_v8 = try_cached_pipeline_with_layout(
                 &device,
                 (
                     TypeId::of::<GemvTransposedVec8Kernel<eunomia::F16>>(),
@@ -1032,6 +1053,7 @@ mod tests {
                     1,
                 ),
                 "hephaestus-gemv-t-sg-f16-v8",
+                bgl,
                 || gemv_transposed_shader_source::<eunomia::F16>(8, true),
             );
             sg_f16_v8.expect("enable subgroups f16 vec8 gemv shader compiles");

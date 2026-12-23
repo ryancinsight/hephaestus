@@ -119,14 +119,107 @@ where
         .clone())
 }
 
+/// Fetch the cached pipeline for `key` with an explicit single
+/// `BindGroupLayout`, compiling `source` on first use.
+#[must_use]
+pub(crate) fn cached_pipeline_with_layout(
+    device: &WgpuDevice,
+    key: PipelineKey,
+    label: &'static str,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    source: impl FnOnce() -> String,
+) -> wgpu::ComputePipeline {
+    let cell = device
+        .pipeline_cache
+        .get_or_insert_with(key, || std::sync::Arc::new(std::sync::OnceLock::new()))
+        .expect("invariant: pipeline cache is not poisoned");
+
+    cell.get_or_init(|| {
+        let pipeline_layout =
+            device
+                .inner()
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[Some(bind_group_layout)],
+                    immediate_size: 0,
+                });
+        let module = device
+            .inner()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source().into()),
+            });
+        device
+            .inner()
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+    })
+    .clone()
+}
+
+/// Fetch a cached pipeline with an explicit single `BindGroupLayout` while
+/// surfacing first-compilation validation errors.
+pub(crate) fn try_cached_pipeline_with_layout(
+    device: &WgpuDevice,
+    key: PipelineKey,
+    label: &'static str,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    source: impl FnOnce() -> String,
+) -> Result<wgpu::ComputePipeline> {
+    let cell = device
+        .pipeline_cache
+        .get_or_insert_with(key, || std::sync::Arc::new(std::sync::OnceLock::new()))
+        .map_err(|error| HephaestusError::DispatchFailed {
+            message: format!("pipeline cache rejected {label}: {error:?}"),
+        })?;
+    if let Some(pipeline) = cell.get() {
+        return Ok(pipeline.clone());
+    }
+
+    let pipeline = compile_pipeline_with_layout(device, label, Some(bind_group_layout), source)?;
+
+    match cell.set(pipeline) {
+        Ok(()) => {}
+        Err(concurrent_pipeline) => drop(concurrent_pipeline),
+    }
+    Ok(cell
+        .get()
+        .expect("invariant: successful or raced OnceLock initialization stores a pipeline")
+        .clone())
+}
+
 fn compile_pipeline(
     device: &WgpuDevice,
     label: &'static str,
     source: impl FnOnce() -> String,
 ) -> Result<wgpu::ComputePipeline> {
+    compile_pipeline_with_layout(device, label, None, source)
+}
+
+fn compile_pipeline_with_layout(
+    device: &WgpuDevice,
+    label: &'static str,
+    bind_group_layout: Option<&wgpu::BindGroupLayout>,
+    source: impl FnOnce() -> String,
+) -> Result<wgpu::ComputePipeline> {
     let error_scope = device
         .inner()
         .push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline_layout = bind_group_layout.map(|layout| {
+        device
+            .inner()
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            })
+    });
     let module = device
         .inner()
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -137,7 +230,7 @@ fn compile_pipeline(
         .inner()
         .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
-            layout: None,
+            layout: pipeline_layout.as_ref(),
             module: &module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),

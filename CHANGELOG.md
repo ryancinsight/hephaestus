@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.43.0] - 2026-12-23
+
+`hephaestus-core` 0.43.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.41.0, `hephaestus-host` 0.40.0.
+
+### Added
+
+- [minor] Add defaulted `FlashAttentionDecodeOps::{flash_decode_two_tier_into, flash_decode_paged_two_tier_into}` plus `validate_flash_decode_two_tier_config` and `validate_flash_decode_paged_two_tier_config` in `hephaestus-core`, exact `f64` references in `hephaestus-host`, fused 2-tier (`>= 6` storage buffers) and paged+tail (`>= 7` storage buffers) Split-K WGSL kernels with downlevel 2-pass Stage 1 + Merge fallback on `hephaestus-wgpu`/`hephaestus-metal`, and `f64` snapshot fallbacks on `hephaestus-cuda`/`hephaestus-rocm`.
+- [minor] Add `BindGroupCacheStats`, `WgpuDevice::bind_group_cache_stats`, and `WgpuDevice::clear_bind_group_cache` backed by a 512-set × 4-way dynamic-uniform `BindGroupCache` with 17 explicit `DynamicLayoutKind` layouts cached via `OnceLock`, true CLOCK replacement (`ref_bits`), clear-generation race guards, folded 64-bit hashing, and zero `wgpu::Buffer::clone()` on cache hits.
+
+### Performance
+
+- [patch] Route hot compute paths (`matmul`/`batched_matmul`/GEMV, `rms_norm`, `rope`, `swiglu`, non-split `flash_decode`, and direct contiguous/strided elementwise) through explicit dynamic-uniform `PipelineLayout`s and `BindGroupCache` with dedicated `DirectStrided*Kernel` markers so `PreparedElementwise` static layouts never collide.
+
+### Fixed
+
+- [patch] Bypass `BindGroupCache` for all Split-K dispatches binding ephemeral `partials` buffers, return eviction status from `StorageSlabPool::recycle` to clear `bind_group_cache` on byte-cap eviction, clear `bind_group_cache` before releasing uniform/arena pools in `clear_transient_pools()`, and bind exact padded payload sizes for `UniformBinding::Pooled`.
+- [patch] Harden `flash_decode_two_tier` (`to_u32` bounds checks on `block_indices` and `partial_len`, `max_storage < 5` checked after empty-Tier-1 contiguous delegation, `# Aliasing` docs, and validating all visible `phys_block` bounds before mutating `out` in `hephaestus-host`).
+
 ## [hephaestus-wgpu 0.40.1] - 2026-12-23
 
 ### Performance

@@ -658,3 +658,402 @@ pub(super) fn batch_uniform_arena_consecutive_batches_no_clobbering() {
         }
     }
 }
+
+/// Dynamic-offset `BindGroupCache` hits on repeated batched dispatches with
+/// varying uniform metadata, isolates `ContigMeta` vs `StridedMeta` sizes,
+/// bypasses caching for unbatched `Pooled` uniforms, clears on pool drains,
+/// and avoids `PipelineKey` collisions with `PreparedElementwise`.
+pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
+    use hephaestus_core::{RmsNormOps, RotaryEmbeddingOps, SwiGluOps};
+    use hephaestus_wgpu::{WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps};
+
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+
+    device.clear_transient_pools();
+    device.drain_storage_pool();
+    assert_eq!(device.bind_group_cache_stats().entries, 0);
+
+    let n = 64_usize;
+    let layout_1d = Layout::c_contiguous([n]).expect("1d");
+    let mm_lhs_l = Layout::c_contiguous([1, 16]).expect("mm lhs");
+    let mm_rhs_l = Layout::c_contiguous([16, 16]).expect("mm rhs");
+    let mm_out_l = Layout::c_contiguous([1, 16]).expect("mm out");
+    let mm_lhs_l2 = Layout::c_contiguous([2, 16]).expect("mm lhs2");
+    let mm_out_l2 = Layout::c_contiguous([2, 16]).expect("mm out2");
+
+    let mm_lhs_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let mm_rhs_h: Vec<f32> = (0..256).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+    let mm_lhs = device.upload(&mm_lhs_h).expect("mm_lhs");
+    let mm_rhs = device.upload(&mm_rhs_h).expect("mm_rhs");
+    let mm_out = device.alloc_uninitialized::<f32>(32).expect("mm_out");
+
+    let rn_x_h: Vec<f32> = (0..64).map(|i| (i as f32) * 0.05 - 1.2).collect();
+    let rn_w_h: Vec<f32> = (0..16).map(|i| 0.5 + (i as f32) * 0.03).collect();
+    let rn_x = device.upload(&rn_x_h).expect("rn_x");
+    let rn_w = device.upload(&rn_w_h).expect("rn_w");
+    let rn_out = device.alloc_uninitialized::<f32>(64).expect("rn_out");
+
+    let rope_x_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.07 - 2.0).collect();
+    let rope_cos_h: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.1).cos()).collect();
+    let rope_sin_h: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.1).sin()).collect();
+    let rope_x = device.upload(&rope_x_h).expect("rope_x");
+    let rope_cos = device.upload(&rope_cos_h).expect("rope_cos");
+    let rope_sin = device.upload(&rope_sin_h).expect("rope_sin");
+    let rope_out = device.alloc_uninitialized::<f32>(32).expect("rope_out");
+
+    let gate = device
+        .upload(&(0..n).map(|i| (i as f32) * 0.03 - 0.9).collect::<Vec<_>>())
+        .expect("gate");
+    let up = device
+        .upload(&(0..n).map(|i| 1.0 - (i as f32) * 0.02).collect::<Vec<_>>())
+        .expect("up");
+    let sg_out = device.alloc_uninitialized::<f32>(n).expect("sg_out");
+
+    let ew_a_h: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 + 1.0).collect();
+    let ew_b_h: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 2.0).collect();
+    let ew_a = device.upload(&ew_a_h).expect("ew_a");
+    let ew_b = device.upload(&ew_b_h).expect("ew_b");
+    let ew_u = device.alloc_uninitialized::<f32>(n).expect("ew_u");
+    let ew_bin = device.alloc_uninitialized::<f32>(n).expect("ew_bin");
+    let ew_s = device.alloc_uninitialized::<f32>(n).expect("ew_s");
+    let ew_strided = device.alloc_uninitialized::<f32>(n).expect("ew_strided");
+    let strided_in_l = Layout::try_new([32], [1], 8).expect("strided in");
+    let strided_out_l = Layout::try_new([32], [1], 4).expect("strided out");
+
+    // 1. Unbatched dispatches (UniformBinding::Pooled) must succeed and must NOT
+    // populate or hit BindGroupCache.
+    let before_unbatched = device.bind_group_cache_stats();
+    matmul_into(
+        &device,
+        StridedOperand {
+            buffer: &mm_lhs,
+            layout: &mm_lhs_l,
+        },
+        StridedOperand {
+            buffer: &mm_rhs,
+            layout: &mm_rhs_l,
+        },
+        StridedOperand {
+            buffer: &mm_out,
+            layout: &mm_out_l,
+        },
+    )
+    .expect("unbatched matmul");
+    WgpuRmsNormOps
+        .rms_norm_into(&device, &rn_x, &rn_w, &rn_out, 4, 16, 1e-5)
+        .expect("unbatched rms");
+    WgpuRotaryEmbeddingOps
+        .rope_into(
+            &device, &rope_x, &rope_cos, &rope_sin, &rope_out, 1, 2, 2, 8, 1,
+        )
+        .expect("unbatched rope");
+    WgpuSwiGluOps
+        .swiglu_into(&device, &gate, &up, &sg_out, n)
+        .expect("unbatched swiglu");
+    WgpuElementwiseOps
+        .scalar_into::<AddOp, 1>(
+            &device,
+            StridedView::new(&ew_a, &strided_in_l),
+            7.0,
+            StridedView::new(&ew_strided, &strided_out_l),
+        )
+        .expect("unbatched strided scalar");
+    let after_unbatched = device.bind_group_cache_stats();
+    assert_eq!(after_unbatched.entries, before_unbatched.entries);
+    assert_eq!(after_unbatched.hits, before_unbatched.hits);
+    assert_eq!(after_unbatched.misses, before_unbatched.misses);
+
+    // 2. Repeated batched dispatches reusing the same buffers with varying
+    // uniform metadata must record cache hits and produce exact results.
+    let mut snap_mm1 = Vec::new();
+    let mut snap_mm2 = Vec::new();
+    let mut snap_rn1 = Vec::new();
+    let mut snap_rn2 = Vec::new();
+    let mut snap_rope1 = Vec::new();
+    let mut snap_rope2 = Vec::new();
+    let mut snap_s1 = Vec::new();
+    let mut snap_s2 = Vec::new();
+
+    device
+        .with_batch(|dev| {
+            // Pass 1 (misses -> inserts into BindGroupCache)
+            matmul_into(
+                dev,
+                StridedOperand {
+                    buffer: &mm_lhs,
+                    layout: &mm_lhs_l,
+                },
+                StridedOperand {
+                    buffer: &mm_rhs,
+                    layout: &mm_rhs_l,
+                },
+                StridedOperand {
+                    buffer: &mm_out,
+                    layout: &mm_out_l,
+                },
+            )?;
+            WgpuRmsNormOps.rms_norm_into(dev, &rn_x, &rn_w, &rn_out, 4, 16, 1e-5)?;
+            WgpuRotaryEmbeddingOps
+                .rope_into(dev, &rope_x, &rope_cos, &rope_sin, &rope_out, 1, 2, 2, 8, 0)?;
+            WgpuSwiGluOps.swiglu_into(dev, &gate, &up, &sg_out, n)?;
+            WgpuElementwiseOps.unary_into::<NegOp, 1>(
+                dev,
+                StridedView::new(&ew_a, &layout_1d),
+                StridedView::new(&ew_u, &layout_1d),
+            )?;
+            WgpuElementwiseOps.binary_into::<AddOp, 1>(
+                dev,
+                StridedView::new(&ew_a, &layout_1d),
+                StridedView::new(&ew_b, &layout_1d),
+                StridedView::new(&ew_bin, &layout_1d),
+            )?;
+            WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                dev,
+                StridedView::new(&ew_a, &layout_1d),
+                2.5,
+                StridedView::new(&ew_s, &layout_1d),
+            )?;
+            // Strided variant on the same buffers (144B StridedMeta vs 16B ContigMeta)
+            WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                dev,
+                StridedView::new(&ew_a, &strided_in_l),
+                9.5,
+                StridedView::new(&ew_strided, &strided_out_l),
+            )?;
+            Ok(())
+        })
+        .expect("cache warmup batch");
+
+    let after_warmup = device.bind_group_cache_stats();
+    assert!(
+        after_warmup.entries >= 8,
+        "expected >= 8 cached bind groups, got {after_warmup:?}"
+    );
+    assert!(after_warmup.misses > before_unbatched.misses);
+
+    // Repeat with different uniform metadata inside a fresh batch (same arena buffer).
+    let run_variant = |second: bool| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        device
+            .with_batch(|dev| {
+                if second {
+                    matmul_into(
+                        dev,
+                        StridedOperand {
+                            buffer: &mm_lhs,
+                            layout: &mm_lhs_l2,
+                        },
+                        StridedOperand {
+                            buffer: &mm_rhs,
+                            layout: &mm_rhs_l,
+                        },
+                        StridedOperand {
+                            buffer: &mm_out,
+                            layout: &mm_out_l2,
+                        },
+                    )?;
+                    WgpuRmsNormOps.rms_norm_into(dev, &rn_x, &rn_w, &rn_out, 4, 16, 1e-2)?;
+                    WgpuRotaryEmbeddingOps
+                        .rope_into(dev, &rope_x, &rope_cos, &rope_sin, &rope_out, 1, 2, 2, 8, 3)?;
+                    WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                        dev,
+                        StridedView::new(&ew_a, &layout_1d),
+                        100.0,
+                        StridedView::new(&ew_s, &layout_1d),
+                    )?;
+                } else {
+                    matmul_into(
+                        dev,
+                        StridedOperand {
+                            buffer: &mm_lhs,
+                            layout: &mm_lhs_l,
+                        },
+                        StridedOperand {
+                            buffer: &mm_rhs,
+                            layout: &mm_rhs_l,
+                        },
+                        StridedOperand {
+                            buffer: &mm_out,
+                            layout: &mm_out_l,
+                        },
+                    )?;
+                    WgpuRmsNormOps.rms_norm_into(dev, &rn_x, &rn_w, &rn_out, 4, 16, 1e-5)?;
+                    WgpuRotaryEmbeddingOps
+                        .rope_into(dev, &rope_x, &rope_cos, &rope_sin, &rope_out, 1, 2, 2, 8, 0)?;
+                    WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                        dev,
+                        StridedView::new(&ew_a, &layout_1d),
+                        2.5,
+                        StridedView::new(&ew_s, &layout_1d),
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("variant batch");
+        (
+            device.download_owned(&mm_out).expect("dl mm"),
+            device.download_owned(&rn_out).expect("dl rn"),
+            device.download_owned(&rope_out).expect("dl rope"),
+            device.download_owned(&ew_s).expect("dl ew_s"),
+        )
+    };
+
+    let (m1, r1, p1, s1) = run_variant(false);
+    snap_mm1.extend_from_slice(&m1[..16]);
+    snap_rn1.extend_from_slice(&r1[..32]);
+    snap_rope1.extend_from_slice(&p1[..32]);
+    snap_s1.extend_from_slice(&s1);
+
+    let (m2, r2, p2, s2) = run_variant(true);
+    snap_mm2.extend_from_slice(&m2[..32]);
+    snap_rn2.extend_from_slice(&r2);
+    snap_rope2.extend_from_slice(&p2[..32]);
+    snap_s2.extend_from_slice(&s2);
+
+    let after_hits = device.bind_group_cache_stats();
+    assert!(
+        after_hits.hits > after_warmup.hits,
+        "expected bind group cache hits across recycled arena dispatches: before={after_warmup:?} after={after_hits:?}"
+    );
+
+    // Varying dynamic-offset metadata must produce distinct, exact outputs.
+    assert_eq!(&snap_mm2[..16], &snap_mm1[..]);
+    for col in 0..16 {
+        let mut expected = 0.0_f32;
+        for k in 0..16 {
+            expected += mm_lhs_h[16 + k] * mm_rhs_h[k * 16 + col];
+        }
+        assert!((snap_mm2[16 + col] - expected).abs() < 1e-4);
+    }
+    assert_ne!(snap_rn1[..16], snap_rn2[..16], "rms eps must take effect");
+    assert_ne!(snap_rope1, snap_rope2, "rope pos_offset must take effect");
+    for i in 0..n {
+        assert_eq!(snap_s1[i], ew_a_h[i] + 2.5);
+        assert_eq!(snap_s2[i], ew_a_h[i] + 100.0);
+    }
+
+    // 3. PreparedElementwise must coexist with direct strided dispatches without
+    // PipelineKey collision (auto-derived static layout vs explicit dynamic layout).
+    let prep_out = device.alloc_uninitialized::<f32>(n).expect("prep_out");
+    let prep_u = WgpuElementwiseOps
+        .prepare_unary_into::<NegOp, 1>(
+            &device,
+            StridedView::new(&ew_a, &strided_in_l),
+            StridedView::new(&prep_out, &strided_out_l),
+        )
+        .expect("prepare_unary_into");
+    <WgpuElementwiseOps as ElementwiseOps<_, f32>>::dispatch_unary::<1>(
+        &WgpuElementwiseOps,
+        &device,
+        &prep_u,
+    )
+    .expect("dispatch_unary");
+    let got_prep_u = device.download_owned(&prep_out).expect("dl prep_u");
+    for i in 0..32 {
+        assert_eq!(got_prep_u[4 + i], -ew_a_h[8 + i]);
+    }
+
+    let prep_b = WgpuElementwiseOps
+        .prepare_binary_into::<AddOp, 1>(
+            &device,
+            StridedView::new(&ew_a, &strided_in_l),
+            StridedView::new(&ew_b, &strided_in_l),
+            StridedView::new(&prep_out, &strided_out_l),
+        )
+        .expect("prepare_binary_into");
+    <WgpuElementwiseOps as ElementwiseOps<_, f32>>::dispatch_binary::<1>(
+        &WgpuElementwiseOps,
+        &device,
+        &prep_b,
+    )
+    .expect("dispatch_binary");
+    let got_prep_b = device.download_owned(&prep_out).expect("dl prep_b");
+    for i in 0..32 {
+        assert_eq!(got_prep_b[4 + i], ew_a_h[8 + i] + ew_b_h[8 + i]);
+    }
+
+    let prep_s = WgpuElementwiseOps
+        .prepare_scalar_into::<AddOp, 1>(
+            &device,
+            StridedView::new(&ew_a, &strided_in_l),
+            -4.0,
+            StridedView::new(&prep_out, &strided_out_l),
+        )
+        .expect("prepare_scalar_into");
+    <WgpuElementwiseOps as ElementwiseOps<_, f32>>::dispatch_scalar::<1>(
+        &WgpuElementwiseOps,
+        &device,
+        &prep_s,
+    )
+    .expect("dispatch_scalar");
+    let got_prep_s = device.download_owned(&prep_out).expect("dl prep_s");
+    for i in 0..32 {
+        assert_eq!(got_prep_s[4 + i], ew_a_h[8 + i] - 4.0);
+    }
+
+    // Also run direct strided unary/binary right after PreparedElementwise.
+    WgpuElementwiseOps
+        .unary_into::<NegOp, 1>(
+            &device,
+            StridedView::new(&ew_a, &strided_in_l),
+            StridedView::new(&ew_strided, &strided_out_l),
+        )
+        .expect("direct strided unary");
+    WgpuElementwiseOps
+        .binary_into::<AddOp, 1>(
+            &device,
+            StridedView::new(&ew_a, &strided_in_l),
+            StridedView::new(&ew_b, &strided_in_l),
+            StridedView::new(&ew_strided, &strided_out_l),
+        )
+        .expect("direct strided binary");
+
+    // 4. Batched Split-K flash_decode must bypass BindGroupCache because
+    // `partials` is freshly allocated per dispatch.
+    {
+        use hephaestus_core::{FlashAttentionDecodeOps, FlashDecodeConfig};
+        use hephaestus_wgpu::WgpuFlashAttentionDecodeOps;
+
+        let fd_cfg = FlashDecodeConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 32,
+            kv_stride: 600,
+            kv_len: 600,
+            scale: 1.0 / (32.0_f32).sqrt(),
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        let q = device.upload(&vec![0.1_f32; 2 * 32]).expect("fd q");
+        let k = device.upload(&vec![0.05_f32; 600 * 32]).expect("fd k");
+        let v = device.upload(&vec![0.2_f32; 600 * 32]).expect("fd v");
+        let out = device.alloc_uninitialized::<f32>(2 * 32).expect("fd out");
+        let before_splitk = device.bind_group_cache_stats();
+        device
+            .with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps.flash_decode_into(dev, &q, &k, &v, &out, fd_cfg)
+            })
+            .expect("batched splitk flash_decode");
+        let after_splitk = device.bind_group_cache_stats();
+        assert_eq!(after_splitk.entries, before_splitk.entries);
+        assert_eq!(after_splitk.hits, before_splitk.hits);
+        assert_eq!(after_splitk.misses, before_splitk.misses);
+    }
+
+    // 5. Both drain_storage_pool() and clear_transient_pools() clear the cache.
+    assert!(device.bind_group_cache_stats().entries > 0);
+    device.drain_storage_pool();
+    assert_eq!(device.bind_group_cache_stats().entries, 0);
+
+    device
+        .with_batch(|dev| {
+            WgpuSwiGluOps.swiglu_into(dev, &gate, &up, &sg_out, n)?;
+            Ok(())
+        })
+        .expect("repopulate cache");
+    assert!(device.bind_group_cache_stats().entries > 0);
+    device.clear_transient_pools();
+    assert_eq!(device.bind_group_cache_stats().entries, 0);
+}

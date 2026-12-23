@@ -179,6 +179,68 @@ macro_rules! impl_metal_llm_ops {
                         total_valid_tokens,
                     )
                 }
+
+                fn flash_decode_two_tier_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k1: &MetalBuffer<$ty>,
+                    v1: &MetalBuffer<$ty>,
+                    k2: &MetalBuffer<$ty>,
+                    v2: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    kv2_stride: usize,
+                    kv2_len: usize,
+                ) -> Result<()> {
+                    self.inner.flash_decode_two_tier_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &k1.inner,
+                        &v1.inner,
+                        &k2.inner,
+                        &v2.inner,
+                        &out.inner,
+                        cfg,
+                        kv2_stride,
+                        kv2_len,
+                    )
+                }
+
+                fn flash_decode_paged_two_tier_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k_blocks: &MetalBuffer<$ty>,
+                    v_blocks: &MetalBuffer<$ty>,
+                    block_indices: &MetalBuffer<u32>,
+                    k_tail: &MetalBuffer<$ty>,
+                    v_tail: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_paged_tokens: usize,
+                    tail_stride: usize,
+                    tail_len: usize,
+                ) -> Result<()> {
+                    self.inner.flash_decode_paged_two_tier_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &k_blocks.inner,
+                        &v_blocks.inner,
+                        &block_indices.inner,
+                        &k_tail.inner,
+                        &v_tail.inner,
+                        &out.inner,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_paged_tokens,
+                        tail_stride,
+                        tail_len,
+                    )
+                }
             }
         )+
     };
