@@ -348,3 +348,313 @@ pub(super) fn direct_elementwise_owner_double_recycle_and_2049_batch() {
     let got = device.download_owned(&current_in).expect("dl 2049");
     assert_eq!(got, vec![2050.0_f32; n]);
 }
+
+/// Multi-op batched sequence (matmul, rms_norm, rope, swiglu, elementwise,
+/// flash_decode, arg_reduce, cat, embedding gather) with distinct uniforms
+/// produces exact parity against unbatched execution.
+pub(super) fn batch_uniform_arena_multi_op_parity_vs_unbatched() {
+    use hephaestus_core::{
+        ArgReduceOps, CatOps, EmbeddingOps, FlashAttentionDecodeOps, FlashDecodeConfig, RmsNormOps,
+        RotaryEmbeddingOps, SwiGluOps,
+    };
+    use hephaestus_wgpu::{
+        WgpuArgReduceOps, WgpuCatOps, WgpuEmbeddingOps, WgpuFlashAttentionDecodeOps,
+        WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps,
+    };
+
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+
+    let mm_lhs_h: Vec<f32> = (0..16).map(|i| (i as f32) * 0.1 - 0.5).collect();
+    let mm_rhs_h: Vec<f32> = (0..16 * 16)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
+        .collect();
+    let mm_lhs = device.upload(&mm_lhs_h).expect("mm_lhs");
+    let mm_rhs = device.upload(&mm_rhs_h).expect("mm_rhs");
+    let ml_lhs = Layout::c_contiguous([1, 16]).expect("ml_lhs");
+    let ml_rhs = Layout::c_contiguous([16, 16]).expect("ml_rhs");
+    let ml_out = Layout::c_contiguous([1, 16]).expect("ml_out");
+
+    let rn_x_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.125 - 1.5).collect();
+    let rn_w_h: Vec<f32> = (0..16).map(|i| 0.5 + (i as f32) * 0.05).collect();
+    let rn_x = device.upload(&rn_x_h).expect("rn_x");
+    let rn_w = device.upload(&rn_w_h).expect("rn_w");
+
+    let rope_x_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let rope_cos_h: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.1).cos()).collect();
+    let rope_sin_h: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.1).sin()).collect();
+    let rope_x = device.upload(&rope_x_h).expect("rope_x");
+    let rope_cos = device.upload(&rope_cos_h).expect("rope_cos");
+    let rope_sin = device.upload(&rope_sin_h).expect("rope_sin");
+
+    let gate_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.05 - 0.8).collect();
+    let up_h: Vec<f32> = (0..32).map(|i| 1.0 - (i as f32) * 0.04).collect();
+    let gate = device.upload(&gate_h).expect("gate");
+    let up = device.upload(&up_h).expect("up");
+
+    let ew_a_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.25).collect();
+    let ew_b_h: Vec<f32> = (0..32).map(|i| (i as f32) * 0.5 - 3.0).collect();
+    let ew_a = device.upload(&ew_a_h).expect("ew_a");
+    let ew_b = device.upload(&ew_b_h).expect("ew_b");
+    let ew_layout = Layout::c_contiguous([32]).expect("ew_layout");
+
+    // Flash decode: batch=1, n_q=2, n_kv=1, d_head=16, seq_len=16
+    let q_h: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+    let k_h: Vec<f32> = (0..16 * 16)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.08)
+        .collect();
+    let v_h: Vec<f32> = (0..16 * 16)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.12)
+        .collect();
+    let q_buf = device.upload(&q_h).expect("q");
+    let k_buf = device.upload(&k_h).expect("k");
+    let v_buf = device.upload(&v_h).expect("v");
+
+    let arg_h: Vec<f32> = (0..64)
+        .map(|i| ((i * 17) % 64) as f32 * 0.1 - 3.0)
+        .collect();
+    let arg_buf = device.upload(&arg_h).expect("arg");
+    let arg_in_layout = Layout::c_contiguous([2, 32]).expect("arg_in_layout");
+    let arg_out_layout = Layout::c_contiguous([2, 1]).expect("arg_out_layout");
+
+    let cat_a = device.upload(&[1.0_f32, 2.0, 3.0]).expect("cat_a");
+    let cat_b = device.upload(&[4.0_f32, 5.0]).expect("cat_b");
+    let cat_a_l = Layout::c_contiguous([3]).expect("cat_a_l");
+    let cat_b_l = Layout::c_contiguous([2]).expect("cat_b_l");
+    let cat_out_l = Layout::c_contiguous([5]).expect("cat_out_l");
+
+    let emb_tbl_h: Vec<f32> = (0..8 * 4).map(|i| i as f32 * 0.5).collect();
+    let emb_tbl = device.upload(&emb_tbl_h).expect("emb_tbl");
+    let emb_idx = device.upload(&[3_u32, 0, 7, 2]).expect("emb_idx");
+
+    let run_seq = |batched: bool| {
+        let mm_out = device.alloc_uninitialized::<f32>(16).expect("mm_out");
+        let rn_out1 = device.alloc_uninitialized::<f32>(32).expect("rn_out1");
+        let rn_out2 = device.alloc_uninitialized::<f32>(16).expect("rn_out2");
+        let rope_out1 = device.alloc_uninitialized::<f32>(32).expect("rope_out1");
+        let rope_out2 = device.alloc_uninitialized::<f32>(32).expect("rope_out2");
+        let swiglu_out = device.alloc_uninitialized::<f32>(32).expect("swiglu_out");
+        let ew_u = device.alloc_uninitialized::<f32>(32).expect("ew_u");
+        let ew_bin = device.alloc_uninitialized::<f32>(32).expect("ew_bin");
+        let ew_s1 = device.alloc_uninitialized::<f32>(32).expect("ew_s1");
+        let ew_s2 = device.alloc_uninitialized::<f32>(32).expect("ew_s2");
+        let fd_out1 = device.alloc_uninitialized::<f32>(32).expect("fd_out1");
+        let fd_out2 = device.alloc_uninitialized::<f32>(32).expect("fd_out2");
+        let arg_out = device.alloc_uninitialized::<u32>(2).expect("arg_out");
+        let cat_out = device.alloc_uninitialized::<f32>(5).expect("cat_out");
+        let emb_out = device.alloc_uninitialized::<f32>(16).expect("emb_out");
+
+        let body = |dev: &hephaestus_wgpu::WgpuDevice| -> hephaestus_core::Result<()> {
+            matmul_into(
+                dev,
+                StridedOperand {
+                    buffer: &mm_lhs,
+                    layout: &ml_lhs,
+                },
+                StridedOperand {
+                    buffer: &mm_rhs,
+                    layout: &ml_rhs,
+                },
+                StridedOperand {
+                    buffer: &mm_out,
+                    layout: &ml_out,
+                },
+            )?;
+            WgpuRmsNormOps.rms_norm_into(dev, &rn_x, &rn_w, &rn_out1, 2, 16, 1e-5)?;
+            WgpuRmsNormOps.rms_norm_offset_into(dev, &rn_x, 16, &rn_w, &rn_out2, 1, 16, 1e-3)?;
+            WgpuRotaryEmbeddingOps.rope_into(
+                dev, &rope_x, &rope_cos, &rope_sin, &rope_out1, 1, 2, 2, 8, 0,
+            )?;
+            WgpuRotaryEmbeddingOps.rope_into(
+                dev, &rope_x, &rope_cos, &rope_sin, &rope_out2, 1, 2, 2, 8, 2,
+            )?;
+            WgpuSwiGluOps.swiglu_into(dev, &gate, &up, &swiglu_out, 32)?;
+            WgpuElementwiseOps.unary_into::<NegOp, 1>(
+                dev,
+                StridedView::new(&ew_a, &ew_layout),
+                StridedView::new(&ew_u, &ew_layout),
+            )?;
+            WgpuElementwiseOps.binary_into::<AddOp, 1>(
+                dev,
+                StridedView::new(&ew_u, &ew_layout),
+                StridedView::new(&ew_b, &ew_layout),
+                StridedView::new(&ew_bin, &ew_layout),
+            )?;
+            WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                dev,
+                StridedView::new(&ew_bin, &ew_layout),
+                3.25,
+                StridedView::new(&ew_s1, &ew_layout),
+            )?;
+            WgpuElementwiseOps.scalar_into::<MulOp, 1>(
+                dev,
+                StridedView::new(&ew_s1, &ew_layout),
+                -2.0,
+                StridedView::new(&ew_s2, &ew_layout),
+            )?;
+            let fd_cfg1 = FlashDecodeConfig {
+                batch: 1,
+                n_q: 2,
+                n_kv: 1,
+                d_head: 16,
+                kv_stride: 16,
+                kv_len: 16,
+                scale: 0.25,
+                num_sink_tokens: 0,
+                window_size: None,
+            };
+            let fd_cfg2 = FlashDecodeConfig {
+                scale: 0.5,
+                kv_len: 12,
+                ..fd_cfg1
+            };
+            WgpuFlashAttentionDecodeOps
+                .flash_decode_into(dev, &q_buf, &k_buf, &v_buf, &fd_out1, fd_cfg1)?;
+            WgpuFlashAttentionDecodeOps
+                .flash_decode_into(dev, &q_buf, &k_buf, &v_buf, &fd_out2, fd_cfg2)?;
+            WgpuArgReduceOps.argmax_axis_into(
+                dev,
+                StridedView::new(&arg_buf, &arg_in_layout),
+                1,
+                StridedView::new(&arg_out, &arg_out_layout),
+            )?;
+            WgpuCatOps.cat_into(
+                dev,
+                &[
+                    StridedView::new(&cat_a, &cat_a_l),
+                    StridedView::new(&cat_b, &cat_b_l),
+                ],
+                0,
+                StridedView::new(&cat_out, &cat_out_l),
+            )?;
+            WgpuEmbeddingOps.gather_into_unchecked(dev, &emb_tbl, 8, 4, &emb_idx, &emb_out)?;
+            Ok(())
+        };
+
+        if batched {
+            device.with_batch(body).expect("batched multi-op");
+        } else {
+            body(&device).expect("unbatched multi-op");
+        }
+
+        (
+            device.download_owned(&mm_out).expect("dl mm"),
+            device.download_owned(&rn_out1).expect("dl rn1"),
+            device.download_owned(&rn_out2).expect("dl rn2"),
+            device.download_owned(&rope_out1).expect("dl rope1"),
+            device.download_owned(&rope_out2).expect("dl rope2"),
+            device.download_owned(&swiglu_out).expect("dl swiglu"),
+            device.download_owned(&ew_s2).expect("dl ew"),
+            device.download_owned(&fd_out1).expect("dl fd1"),
+            device.download_owned(&fd_out2).expect("dl fd2"),
+            device.download_owned(&arg_out).expect("dl arg"),
+            device.download_owned(&cat_out).expect("dl cat"),
+            device.download_owned(&emb_out).expect("dl emb"),
+        )
+    };
+
+    let unbatched = run_seq(false);
+    let batched = run_seq(true);
+    assert_eq!(batched.0, unbatched.0, "matmul mismatch");
+    assert_eq!(batched.1, unbatched.1, "rms_norm mismatch");
+    assert_eq!(batched.2, unbatched.2, "rms_norm_offset mismatch");
+    assert_eq!(batched.3, unbatched.3, "rope(0) mismatch");
+    assert_eq!(batched.4, unbatched.4, "rope(2) mismatch");
+    assert_eq!(batched.5, unbatched.5, "swiglu mismatch");
+    assert_eq!(batched.6, unbatched.6, "elementwise chain mismatch");
+    assert_eq!(batched.7, unbatched.7, "flash_decode(1) mismatch");
+    assert_eq!(batched.8, unbatched.8, "flash_decode(2) mismatch");
+    assert_eq!(batched.9, unbatched.9, "argmax mismatch");
+    assert_eq!(batched.10, unbatched.10, "cat mismatch");
+    assert_eq!(batched.11, unbatched.11, "embedding gather mismatch");
+}
+
+/// Staging > 512 KiB of distinct uniforms inside a single `with_batch`
+/// (2,100 strided `scalar_into` ops = 2 × 256 B × 2,100 > 1 MiB) auto-flushes
+/// cleanly across multiple arena boundaries and `BATCH_AUTO_FLUSH_OPS` with
+/// zero corruption or split uniform pairs.
+pub(super) fn batch_uniform_arena_overflow_auto_flushes_without_corruption() {
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+
+    let ops = 2100_usize;
+    let base_val = 10.0_f32;
+    let input = device.upload(&[base_val]).expect("upload base");
+    let out = device.alloc_zeroed::<f32>(ops).expect("alloc out");
+    let in_layout = Layout::try_new([1], [1], 0).expect("in layout");
+
+    device
+        .with_batch(|dev| {
+            for step in 0..ops {
+                // Non-zero output offset forces the strided scalar path, which
+                // stages `(StridedMeta, scalar)` as a pair (two aligned slots).
+                let out_layout = Layout::try_new([1], [1], step).expect("out layout");
+                let scalar = (step as f32) * 0.25 + 1.0;
+                WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                    dev,
+                    StridedView::new(&input, &in_layout),
+                    scalar,
+                    StridedView::new(&out, &out_layout),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("arena overflow batch");
+
+    let got = device.download_owned(&out).expect("dl overflow out");
+    assert_eq!(got.len(), ops);
+    for (step, &val) in got.iter().enumerate() {
+        let expected = base_val + (step as f32) * 0.25 + 1.0;
+        assert_eq!(val, expected, "arena overflow mismatch at step {step}");
+    }
+}
+
+/// Consecutive `with_batch` scopes reusing pooled arena buffers never clobber
+/// each other's uniform values across queue submissions.
+pub(super) fn batch_uniform_arena_consecutive_batches_no_clobbering() {
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+
+    let n = 64_usize;
+    let layout = Layout::c_contiguous([n]).expect("layout");
+    let base = device
+        .upload(&(0..n).map(|i| i as f32).collect::<Vec<_>>())
+        .expect("upload base");
+    let mut outputs = Vec::with_capacity(16);
+
+    for batch_idx in 0..16_usize {
+        let mid = device.alloc_uninitialized::<f32>(n).expect("alloc mid");
+        let out = device.alloc_uninitialized::<f32>(n).expect("alloc out");
+        let add_val = (batch_idx + 1) as f32 * 10.0;
+        let mul_val = (batch_idx + 1) as f32 * 0.5;
+        device
+            .with_batch(|dev| {
+                WgpuElementwiseOps.scalar_into::<AddOp, 1>(
+                    dev,
+                    StridedView::new(&base, &layout),
+                    add_val,
+                    StridedView::new(&mid, &layout),
+                )?;
+                WgpuElementwiseOps.scalar_into::<MulOp, 1>(
+                    dev,
+                    StridedView::new(&mid, &layout),
+                    mul_val,
+                    StridedView::new(&out, &layout),
+                )?;
+                Ok(())
+            })
+            .expect("consecutive batch");
+        outputs.push((out, add_val, mul_val));
+    }
+
+    for (batch_idx, (out, add_val, mul_val)) in outputs.iter().enumerate() {
+        let got = device.download_owned(out).expect("dl consecutive out");
+        for (i, &val) in got.iter().enumerate() {
+            let expected = (i as f32 + add_val) * mul_val;
+            assert_eq!(val, expected, "batch {batch_idx} elem {i}");
+        }
+    }
+}

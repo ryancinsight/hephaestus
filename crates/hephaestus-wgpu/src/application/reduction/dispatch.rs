@@ -143,8 +143,6 @@ pub(crate) fn dispatch_axis_reduction<T>(
 where
     T: Pod,
 {
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<AxisReductionMeta>(1)?)?;
-
     let empty_input_buffer = if input.buffer.len == 0 {
         Some(device.alloc_zeroed::<T>(1)?)
     } else {
@@ -153,9 +151,7 @@ where
     let input_buffer = empty_input_buffer
         .as_ref()
         .map_or(&input.buffer.buffer, |buffer| &buffer.buffer);
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&dispatch.meta));
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&dispatch.meta))?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -164,7 +160,7 @@ where
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
+                    resource: meta_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -176,11 +172,15 @@ where
                 },
             ],
         });
-    device.submit_pass_or_batch("hephaestus-axis-reduction", [meta_buffer], |pass| {
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(dispatch.groups, 1, 1);
-    })
+    device.submit_pass_or_batch_retained(
+        "hephaestus-axis-reduction",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(dispatch.groups, 1, 1);
+        },
+    )
 }
 
 pub(crate) fn prepared_axis_reduction<T>(
@@ -349,7 +349,6 @@ pub(crate) fn dispatch_axis_reduction3<T>(
 where
     T: Pod,
 {
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<AxisReduction3Meta>(1)?)?;
     let empty_input_buffer = if input.buffer.len == 0 {
         Some(device.alloc_zeroed::<T>(1)?)
     } else {
@@ -358,9 +357,7 @@ where
     let input_buffer = empty_input_buffer
         .as_ref()
         .map_or(&input.buffer.buffer, |buffer| &buffer.buffer);
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&dispatch.meta));
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&dispatch.meta))?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -369,7 +366,7 @@ where
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
+                    resource: meta_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -381,11 +378,15 @@ where
                 },
             ],
         });
-    device.submit_pass_or_batch("hephaestus-axis-reduction3", [meta_buffer], |pass| {
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(dispatch.groups_x, dispatch.groups_y, 1);
-    })
+    device.submit_pass_or_batch_retained(
+        "hephaestus-axis-reduction3",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(dispatch.groups_x, dispatch.groups_y, 1);
+        },
+    )
 }
 
 pub(crate) fn axis_reduction3_pipeline<Op, T>(

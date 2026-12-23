@@ -2,7 +2,7 @@
 
 use super::layout::{GpuMatrixLayout, GpuMatrixLayouts};
 use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32};
-use crate::infrastructure::device::WgpuDevice;
+use crate::infrastructure::device::{UniformBinding, WgpuDevice};
 use crate::infrastructure::pool::PooledBuffer;
 use hephaestus_core::{HephaestusError, Result};
 use leto::Layout;
@@ -43,14 +43,29 @@ pub(crate) fn upload_binary_op_layouts(
 }
 
 #[inline]
-pub(crate) fn binary_op_bind_group(
+pub(crate) fn stage_binary_op_layouts(
+    device: &WgpuDevice,
+    lhs: &Layout<2>,
+    rhs: &Layout<2>,
+    out: &Layout<2>,
+) -> Result<UniformBinding> {
+    let packed = GpuMatrixLayouts {
+        a: map_layout(lhs)?,
+        b: map_layout(rhs)?,
+        c: map_layout(out)?,
+    };
+    device.stage_uniform(eunomia::layout::bytes_of(&packed))
+}
+
+#[inline]
+pub(crate) fn binary_op_bind_group_resource(
     device: &WgpuDevice,
     pipeline: &wgpu::ComputePipeline,
     label: &'static str,
     lhs: &wgpu::Buffer,
     rhs: &wgpu::Buffer,
     out: &wgpu::Buffer,
-    layouts: &PooledBuffer,
+    layouts: wgpu::BindingResource<'_>,
 ) -> wgpu::BindGroup {
     device
         .inner()
@@ -72,10 +87,31 @@ pub(crate) fn binary_op_bind_group(
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: layouts.as_entire_binding(),
+                    resource: layouts,
                 },
             ],
         })
+}
+
+#[inline]
+pub(crate) fn binary_op_bind_group(
+    device: &WgpuDevice,
+    pipeline: &wgpu::ComputePipeline,
+    label: &'static str,
+    lhs: &wgpu::Buffer,
+    rhs: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    layouts: &PooledBuffer,
+) -> wgpu::BindGroup {
+    binary_op_bind_group_resource(
+        device,
+        pipeline,
+        label,
+        lhs,
+        rhs,
+        out,
+        layouts.as_entire_binding(),
+    )
 }
 
 #[inline]

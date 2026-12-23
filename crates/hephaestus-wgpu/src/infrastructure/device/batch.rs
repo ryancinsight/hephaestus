@@ -4,22 +4,44 @@
 //! clone sharing its queue), compute passes routed through
 //! `WgpuDevice::submit_or_batch` accumulate into a single
 //! `wgpu::CommandEncoder` and submit together when the outermost guard ends,
-//! when the batch hits `BATCH_AUTO_FLUSH_OPS`, or whenever a host-visible
-//! barrier (`download`, `write_buffer`, `synchronize`, raw status reset, or
+//! when the batch hits `BATCH_AUTO_FLUSH_OPS`, when the batched uniform arena
+//! overflows `ARENA_CAPACITY_BYTES`, or whenever a host-visible barrier
+//! (`download`, `write_buffer`, `synchronize`, raw status reset, or
 //! `WgpuCommandStream::submit_indexed`) calls [`WgpuDevice::flush_batch`].
+//!
+//! Transient per-dispatch uniform payloads staged through
+//! [`WgpuDevice::stage_uniform`] (or [`WgpuDevice::stage_uniform_pair`]) inside
+//! an active batch are appended into a single host staging vector and uploaded
+//! into one pooled `UNIFORM | COPY_DST` arena buffer via a single
+//! `queue.write_buffer()` immediately before `queue.submit()`. This avoids
+//! saturating `wgpu-core`'s per-write staging buffer and blit-overlap tracking.
 //!
 //! Pooled uniform buffers bound by recorded passes are retained inside the
 //! batch and dropped strictly *after* `queue.submit()` returns, preventing
 //! later ops in the same batch from recycling and overwriting uniform bytes
 //! before the encoder is submitted. The batch mutex is never held across
-//! `queue.submit()`.
+//! `queue.write_buffer()` or `queue.submit()`.
 
 use super::WgpuDevice;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::pool::PooledBuffer;
 use eunomia::Pod;
 use hephaestus_core::{HephaestusError, Result};
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
+
+/// Capacity in bytes of each pooled batch uniform arena buffer (512 KiB =
+/// 2,048 aligned 256-byte slots).
+pub(crate) const ARENA_CAPACITY_BYTES: usize = 512 * 1024;
+
+/// Maximum number of idle uniform arena buffers retained per device.
+pub(super) const ARENA_POOL_MAX_BUFFERS: usize = 4;
+
+/// Initial heap reservation for the per-batch uniform staging vector (64 KiB).
+const ARENA_STAGING_INITIAL_CAPACITY: usize = 64 * 1024;
+
+/// Maximum recorded ops before an open batch automatically flushes.
+pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 2048;
 
 /// Pooled uniform buffer kept alive until strictly after `queue.submit()`
 /// returns.
@@ -33,8 +55,62 @@ pub(crate) enum RetainedUniform {
     Shared(Arc<PooledBuffer>),
 }
 
-/// Maximum recorded ops before an open batch automatically flushes.
-pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 2048;
+/// Uniform buffer binding returned by [`WgpuDevice::stage_uniform`].
+///
+/// Outside a batch (or when a payload exceeds [`ARENA_CAPACITY_BYTES`]) this
+/// owns a recycled [`PooledBuffer`] written via `queue.write_buffer`. Inside a
+/// batch it slices into the batch's shared uniform arena buffer, which is
+/// uploaded in one `queue.write_buffer` on batch flush.
+#[derive(Debug)]
+pub(crate) enum UniformBinding {
+    Pooled(PooledBuffer),
+    Arena {
+        buffer: wgpu::Buffer,
+        offset: u64,
+        size: NonZeroU64,
+    },
+}
+
+impl UniformBinding {
+    /// Return the `wgpu::BindingResource` covering this uniform payload.
+    #[inline]
+    pub(crate) fn as_binding(&self) -> wgpu::BindingResource<'_> {
+        match self {
+            Self::Pooled(buffer) => buffer.as_entire_binding(),
+            Self::Arena {
+                buffer,
+                offset,
+                size,
+            } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: *offset,
+                size: Some(*size),
+            }),
+        }
+    }
+
+    /// Extract the retention guard required until strictly after
+    /// `queue.submit()` returns. Arena slices are retained by the batch itself.
+    #[inline]
+    pub(crate) fn into_retained(self) -> Option<RetainedUniform> {
+        match self {
+            Self::Pooled(buffer) => Some(RetainedUniform::Owned(buffer)),
+            Self::Arena { .. } => None,
+        }
+    }
+}
+
+struct BatchFlushPayload {
+    encoder: wgpu::CommandEncoder,
+    uniforms: Vec<RetainedUniform>,
+    arena_buf: Option<wgpu::Buffer>,
+    staging: Vec<u8>,
+}
+
+struct StagedUniformGroup<const N: usize> {
+    buffer: wgpu::Buffer,
+    slices: [(u64, NonZeroU64); N],
+}
 
 #[derive(Debug, Default)]
 pub(super) struct BatchInner {
@@ -45,6 +121,35 @@ pub(super) struct BatchInner {
     encoder: Option<wgpu::CommandEncoder>,
     op_count: usize,
     uniforms: Vec<RetainedUniform>,
+    uniform_arena_buf: Option<wgpu::Buffer>,
+    uniform_staging: Vec<u8>,
+    uniform_staging_spare: Vec<u8>,
+}
+
+#[inline]
+fn checked_round_up(value: usize, align: usize) -> Option<usize> {
+    let rem = value % align;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
+#[inline]
+fn uniform_aligned_len(len: usize) -> Option<usize> {
+    let align = usize::try_from(wgpu::COPY_BUFFER_ALIGNMENT).ok()?;
+    checked_round_up(len.max(align), align)
+}
+
+#[inline]
+fn nonzero_uniform_size(padded_len: usize) -> Result<NonZeroU64> {
+    let bytes = u64::try_from(padded_len).map_err(|_| HephaestusError::AllocationFailed {
+        message: "uniform binding size overflows u64".to_owned(),
+    })?;
+    NonZeroU64::new(bytes).ok_or_else(|| HephaestusError::AllocationFailed {
+        message: "uniform binding size must be nonzero".to_owned(),
+    })
 }
 
 /// Shared deferred command-encoder batching state for a [`WgpuDevice`].
@@ -117,23 +222,16 @@ impl WgpuDevice {
     /// Returns any WGPU validation or submission error reported when flushing
     /// the accumulated encoder.
     pub fn flush_batch(&self) -> Result<()> {
-        let (encoder, uniforms) = {
+        let payload = {
             let mut state = self
                 .batch_state
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.encoder.is_none() {
-                return Ok(());
-            }
-            drop(state.compute_pass.take());
-            let encoder = state.encoder.take();
-            let uniforms = std::mem::take(&mut state.uniforms);
-            state.op_count = 0;
-            (encoder, uniforms)
+            Self::take_flush_payload(&mut state)
         };
-        if let Some(encoder) = encoder {
-            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        if let Some(payload) = payload {
+            self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
         Ok(())
     }
@@ -154,27 +252,398 @@ impl WgpuDevice {
         Ok(value)
     }
 
+    /// Stage a transient uniform payload for immediate consumption by the next
+    /// dispatch on this device.
+    ///
+    /// Outside a batch (or when the payload exceeds [`ARENA_CAPACITY_BYTES`]),
+    /// this falls back to a pooled uniform buffer written immediately via
+    /// `queue.write_buffer`. Inside a batch, the bytes are copied into the
+    /// batch's staging buffer and uploaded with a single `queue.write_buffer`
+    /// on flush; if the arena lacks room, the current batch is auto-flushed
+    /// first and the payload is staged at offset 0 of a fresh arena slot.
+    ///
+    /// Keep calls immediately adjacent to the corresponding
+    /// `submit_pass_or_batch_retained` / `submit_or_batch_retained` call so an
+    /// intervening flush cannot separate the staged binding from its dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns any allocation, alignment, validation, or auto-flush error.
+    pub(crate) fn stage_uniform(&self, bytes: &[u8]) -> Result<UniformBinding> {
+        match self.stage_uniform_group([bytes])? {
+            Some(StagedUniformGroup {
+                buffer,
+                slices: [(offset, size)],
+            }) => Ok(UniformBinding::Arena {
+                buffer,
+                offset,
+                size,
+            }),
+            None => self.upload_pooled_uniform(bytes),
+        }
+    }
+
+    /// Stage two transient uniform payloads that must be bound by the same
+    /// dispatch.
+    ///
+    /// Inside a batch, both payloads are guaranteed to reside in the same
+    /// arena buffer and are never split across an arena-overflow auto-flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns any allocation, alignment, validation, or auto-flush error.
+    pub(crate) fn stage_uniform_pair(
+        &self,
+        first: &[u8],
+        second: &[u8],
+    ) -> Result<(UniformBinding, UniformBinding)> {
+        match self.stage_uniform_group([first, second])? {
+            Some(StagedUniformGroup {
+                buffer,
+                slices: [(offset_a, size_a), (offset_b, size_b)],
+            }) => Ok((
+                UniformBinding::Arena {
+                    buffer: buffer.clone(),
+                    offset: offset_a,
+                    size: size_a,
+                },
+                UniformBinding::Arena {
+                    buffer,
+                    offset: offset_b,
+                    size: size_b,
+                },
+            )),
+            None => Ok((
+                self.upload_pooled_uniform(first)?,
+                self.upload_pooled_uniform(second)?,
+            )),
+        }
+    }
+
+    /// Drop all idle uniform arena buffers retained for reuse.
+    pub(super) fn clear_uniform_arena_pool(&self) {
+        let drained = {
+            let mut pool = self
+                .uniform_arena_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *pool)
+        };
+        drop(drained);
+    }
+
+    fn acquire_uniform_arena_buffer(&self) -> Result<wgpu::Buffer> {
+        let pooled = {
+            let mut pool = self
+                .uniform_arena_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.pop()
+        };
+        if let Some(buffer) = pooled {
+            return Ok(buffer);
+        }
+        let size =
+            u64::try_from(ARENA_CAPACITY_BYTES).map_err(|_| HephaestusError::AllocationFailed {
+                message: "uniform arena capacity overflows u64".to_owned(),
+            })?;
+        self.allocate_buffer(&wgpu::BufferDescriptor {
+            label: Some("hephaestus-batch-uniform-arena"),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn recycle_uniform_arena_buffer(&self, buffer: wgpu::Buffer) {
+        let mut pool = self
+            .uniform_arena_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < ARENA_POOL_MAX_BUFFERS {
+            pool.push(buffer);
+        } else {
+            drop(pool);
+            drop(buffer);
+        }
+    }
+
+    fn recycle_uniform_staging(&self, staging: Vec<u8>) {
+        if staging.capacity() == 0 {
+            return;
+        }
+        let mut state = self
+            .batch_state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.uniform_staging.capacity() == 0 && state.uniform_staging.is_empty() {
+            state.uniform_staging = staging;
+        } else if state.uniform_staging_spare.capacity() < staging.capacity() {
+            state.uniform_staging_spare = staging;
+        }
+    }
+
+    fn upload_pooled_uniform(&self, bytes: &[u8]) -> Result<UniformBinding> {
+        let padded_len =
+            uniform_aligned_len(bytes.len()).ok_or_else(|| HephaestusError::AllocationFailed {
+                message: "uniform payload size overflows alignment".to_owned(),
+            })?;
+        let padded_u64 =
+            u64::try_from(padded_len).map_err(|_| HephaestusError::AllocationFailed {
+                message: "uniform payload size overflows u64".to_owned(),
+            })?;
+        let buffer = self.get_uniform_buffer(padded_u64)?;
+        if bytes.len() == padded_len {
+            self.queue.write_buffer(&buffer, 0, bytes);
+        } else {
+            let mut padded = Vec::with_capacity(padded_len);
+            padded.extend_from_slice(bytes);
+            padded.resize(padded_len, 0);
+            self.queue.write_buffer(&buffer, 0, &padded);
+        }
+        Ok(UniformBinding::Pooled(buffer))
+    }
+
+    fn uniform_offset_alignment(&self) -> usize {
+        let min_align =
+            usize::try_from(self.device.limits().min_uniform_buffer_offset_alignment).unwrap_or(16);
+        let copy_align = usize::try_from(wgpu::COPY_BUFFER_ALIGNMENT).unwrap_or(4);
+        checked_round_up(min_align.max(16), copy_align).unwrap_or(256)
+    }
+
+    fn stage_uniform_group<const N: usize>(
+        &self,
+        slices: [&[u8]; N],
+    ) -> Result<Option<StagedUniformGroup<N>>> {
+        let mut padded = [0_usize; N];
+        let mut sizes = [NonZeroU64::MIN; N];
+        for i in 0..N {
+            let Some(len) = uniform_aligned_len(slices[i].len()) else {
+                return Ok(None);
+            };
+            padded[i] = len;
+            sizes[i] = nonzero_uniform_size(len)?;
+        }
+        let align = self.uniform_offset_alignment();
+        let group_bytes = padded.iter().try_fold(0_usize, |acc, &len| {
+            checked_round_up(acc, align)?.checked_add(len)
+        });
+        if group_bytes.is_none_or(|total| total > ARENA_CAPACITY_BYTES) {
+            return Ok(None);
+        }
+
+        let mut spare_arena: Option<wgpu::Buffer> = None;
+        loop {
+            enum Step<const M: usize> {
+                Staged(wgpu::Buffer, [usize; M]),
+                Unbatched,
+                NeedArena,
+                Flush {
+                    payload: Option<BatchFlushPayload>,
+                    orphan_arena: Option<wgpu::Buffer>,
+                    orphan_staging: Vec<u8>,
+                },
+            }
+
+            let step: Step<N> = {
+                let mut state = self
+                    .batch_state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.depth == 0 {
+                    Step::Unbatched
+                } else {
+                    let mut cursor = state.uniform_staging.len();
+                    let mut offsets = [0_usize; N];
+                    let mut overflow = false;
+                    for i in 0..N {
+                        let Some(offset) = checked_round_up(cursor, align) else {
+                            overflow = true;
+                            break;
+                        };
+                        let Some(end) = offset.checked_add(padded[i]) else {
+                            overflow = true;
+                            break;
+                        };
+                        if end > ARENA_CAPACITY_BYTES {
+                            overflow = true;
+                            break;
+                        }
+                        offsets[i] = offset;
+                        cursor = end;
+                    }
+                    if overflow {
+                        let payload = Self::take_flush_payload(&mut state);
+                        let (orphan_arena, orphan_staging) = if payload.is_none() {
+                            (
+                                state.uniform_arena_buf.take(),
+                                std::mem::take(&mut state.uniform_staging),
+                            )
+                        } else {
+                            (None, Vec::new())
+                        };
+                        Step::Flush {
+                            payload,
+                            orphan_arena,
+                            orphan_staging,
+                        }
+                    } else if state.uniform_arena_buf.is_none() && spare_arena.is_none() {
+                        Step::NeedArena
+                    } else {
+                        if state.uniform_arena_buf.is_none() {
+                            state.uniform_arena_buf = spare_arena.take();
+                        }
+                        let Some(arena_buf) = state.uniform_arena_buf.clone() else {
+                            continue;
+                        };
+                        if state.uniform_staging.capacity() == 0 {
+                            state
+                                .uniform_staging
+                                .reserve(ARENA_STAGING_INITIAL_CAPACITY.max(cursor));
+                        }
+                        for i in 0..N {
+                            state.uniform_staging.resize(offsets[i], 0);
+                            state.uniform_staging.extend_from_slice(slices[i]);
+                            let end = offsets[i] + padded[i];
+                            if state.uniform_staging.len() < end {
+                                state.uniform_staging.resize(end, 0);
+                            }
+                        }
+                        Step::Staged(arena_buf, offsets)
+                    }
+                }
+            };
+
+            match step {
+                Step::Staged(buffer, offsets) => {
+                    if let Some(unused) = spare_arena.take() {
+                        self.recycle_uniform_arena_buffer(unused);
+                    }
+                    let mut bindings = [(0_u64, NonZeroU64::MIN); N];
+                    for i in 0..N {
+                        let offset = u64::try_from(offsets[i]).map_err(|_| {
+                            HephaestusError::AllocationFailed {
+                                message: "uniform arena offset overflows u64".to_owned(),
+                            }
+                        })?;
+                        bindings[i] = (offset, sizes[i]);
+                    }
+                    return Ok(Some(StagedUniformGroup {
+                        buffer,
+                        slices: bindings,
+                    }));
+                }
+                Step::Unbatched => {
+                    if let Some(unused) = spare_arena.take() {
+                        self.recycle_uniform_arena_buffer(unused);
+                    }
+                    return Ok(None);
+                }
+                Step::NeedArena => {
+                    spare_arena = Some(self.acquire_uniform_arena_buffer()?);
+                }
+                Step::Flush {
+                    payload,
+                    orphan_arena,
+                    mut orphan_staging,
+                } => {
+                    if let Some(payload) = payload {
+                        self.submit_flush_payload("hephaestus-batch-flush", payload)?;
+                    } else {
+                        if let Some(arena) = orphan_arena {
+                            self.recycle_uniform_arena_buffer(arena);
+                        }
+                        orphan_staging.clear();
+                        self.recycle_uniform_staging(orphan_staging);
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_flush_payload(state: &mut BatchInner) -> Option<BatchFlushPayload> {
+        state.encoder.as_ref()?;
+        drop(state.compute_pass.take());
+        let encoder = state.encoder.take()?;
+        let uniforms = std::mem::take(&mut state.uniforms);
+        let (arena_buf, staging) = if state.uniform_staging.is_empty() {
+            // Keep an unused arena buffer attached to the batch if nothing was
+            // written to it yet; `end_batch` recycles it when `depth == 0`.
+            (None, Vec::new())
+        } else {
+            let replacement = std::mem::take(&mut state.uniform_staging_spare);
+            let staging = std::mem::replace(&mut state.uniform_staging, replacement);
+            (state.uniform_arena_buf.take(), staging)
+        };
+        state.op_count = 0;
+        Some(BatchFlushPayload {
+            encoder,
+            uniforms,
+            arena_buf,
+            staging,
+        })
+    }
+
     pub(super) fn end_batch(&self) -> Result<()> {
-        let (encoder, uniforms) = {
+        let (payload, orphan_arena, mut orphan_staging) = {
             let mut state = self
                 .batch_state
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.depth = state.depth.saturating_sub(1);
-            if state.depth > 0 || state.encoder.is_none() {
+            if state.depth > 0 {
                 return Ok(());
             }
-            drop(state.compute_pass.take());
-            let encoder = state.encoder.take();
-            let uniforms = std::mem::take(&mut state.uniforms);
-            state.op_count = 0;
-            (encoder, uniforms)
+            let payload = Self::take_flush_payload(&mut state);
+            let orphan_arena = state.uniform_arena_buf.take();
+            let orphan_staging = if state.uniform_staging.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut state.uniform_staging)
+            };
+            (payload, orphan_arena, orphan_staging)
         };
-        if let Some(encoder) = encoder {
-            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        if let Some(payload) = payload {
+            self.submit_flush_payload("hephaestus-batch-flush", payload)?;
+        }
+        if let Some(arena) = orphan_arena {
+            self.recycle_uniform_arena_buffer(arena);
+        }
+        if !orphan_staging.is_empty() {
+            orphan_staging.clear();
+            self.recycle_uniform_staging(orphan_staging);
         }
         Ok(())
+    }
+
+    fn submit_flush_payload(&self, label: &'static str, payload: BatchFlushPayload) -> Result<()> {
+        let BatchFlushPayload {
+            encoder,
+            uniforms,
+            arena_buf,
+            mut staging,
+        } = payload;
+        let submit_result = self.scoped_operation(label, || {
+            if let Some(arena) = arena_buf.as_ref()
+                && !staging.is_empty()
+            {
+                self.queue.write_buffer(arena, 0, &staging);
+            }
+            let _index = self.queue.submit(Some(encoder.finish()));
+            Ok(())
+        });
+        // Drop pooled uniforms and recycle arena buffer + staging Vec only
+        // strictly *after* `queue.submit()` returns.
+        drop(uniforms);
+        if let Some(arena) = arena_buf {
+            self.recycle_uniform_arena_buffer(arena);
+        }
+        staging.clear();
+        self.recycle_uniform_staging(staging);
+        submit_result
     }
 
     fn submit_encoder_with_uniforms(
@@ -300,13 +769,21 @@ impl WgpuDevice {
         )
     }
 
-    fn submit_pass_or_batch_retained(
+    /// Encode a single compute dispatch into the shared open batch compute pass
+    /// retaining arbitrary [`RetainedUniform`] guards (e.g. from
+    /// [`UniformBinding::into_retained`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by immediate
+    /// submission or auto-flush.
+    pub(crate) fn submit_pass_or_batch_retained(
         &self,
         label: &'static str,
         uniforms: impl IntoIterator<Item = RetainedUniform>,
         encode: impl FnOnce(&mut wgpu::ComputePass<'_>),
     ) -> Result<()> {
-        let flush_pair = {
+        let flush_payload = {
             let mut state = self
                 .batch_state
                 .inner
@@ -348,28 +825,35 @@ impl WgpuDevice {
             state.uniforms.extend(uniforms);
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
                 drop(pass);
-                let uniforms = std::mem::take(&mut state.uniforms);
-                state.op_count = 0;
-                Some((encoder, uniforms))
+                state.encoder = Some(encoder);
+                Self::take_flush_payload(&mut state)
             } else {
                 state.compute_pass = Some(pass);
                 state.encoder = Some(encoder);
                 None
             }
         };
-        if let Some((encoder, uniforms)) = flush_pair {
-            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        if let Some(payload) = flush_payload {
+            self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
         Ok(())
     }
 
-    fn submit_or_batch_retained(
+    /// Encode `encode` into the active deferred batch encoder retaining
+    /// arbitrary [`RetainedUniform`] guards (e.g. from
+    /// [`UniformBinding::into_retained`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by immediate
+    /// submission or auto-flush.
+    pub(crate) fn submit_or_batch_retained(
         &self,
         label: &'static str,
         uniforms: impl IntoIterator<Item = RetainedUniform>,
         encode: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> Result<()> {
-        let flush_pair = {
+        let flush_payload = {
             let mut state = self
                 .batch_state
                 .inner
@@ -399,16 +883,15 @@ impl WgpuDevice {
             state.op_count = state.op_count.saturating_add(1);
             state.uniforms.extend(uniforms);
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
-                let uniforms = std::mem::take(&mut state.uniforms);
-                state.op_count = 0;
-                Some((encoder, uniforms))
+                state.encoder = Some(encoder);
+                Self::take_flush_payload(&mut state)
             } else {
                 state.encoder = Some(encoder);
                 None
             }
         };
-        if let Some((encoder, uniforms)) = flush_pair {
-            self.submit_encoder_with_uniforms("hephaestus-batch-flush", encoder, uniforms)?;
+        if let Some(payload) = flush_payload {
+            self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
         Ok(())
     }

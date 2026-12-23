@@ -536,10 +536,6 @@ fn dispatch_rms_norm_offset_unchecked<T: DialectScalar<Wgsl> + Pod>(
         eps,
         x_offset: to_u32(x_offset, "rms_norm x_offset")?,
     };
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<RmsNormMeta>(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
     let pipeline = rms_norm_pipeline::<T>(device, use_vec4, in_place);
     let (groups_x, groups_y) = workgroups_2d(meta.rows)?;
     let label = if use_vec4 {
@@ -547,10 +543,11 @@ fn dispatch_rms_norm_offset_unchecked<T: DialectScalar<Wgsl> + Pod>(
     } else {
         "hephaestus-rms-norm"
     };
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let mut entries = BindGroupEntries::with_capacity(if in_place { 3 } else { 4 });
     entries.push(wgpu::BindGroupEntry {
         binding: 0,
-        resource: meta_buffer.as_entire_binding(),
+        resource: meta_binding.as_binding(),
     });
     if in_place {
         entries.push(wgpu::BindGroupEntry {
@@ -583,7 +580,7 @@ fn dispatch_rms_norm_offset_unchecked<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+    device.submit_pass_or_batch_retained(label, meta_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
@@ -639,10 +636,6 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
         total_pairs: to_u32(total_pairs, "rope total_pairs")?,
         _pad: [0; 3],
     };
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<RopeMeta>(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
     let in_place = x.aliases(out);
     let marker = if in_place {
         TypeId::of::<RopeInPlaceKernel>()
@@ -656,10 +649,11 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
         || rope_shader::<T>(width, in_place),
     );
     let (groups_x, groups_y) = workgroups_2d(workgroups(total_pairs, width)?)?;
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let mut entries = BindGroupEntries::with_capacity(if in_place { 4 } else { 5 });
     entries.push(wgpu::BindGroupEntry {
         binding: 0,
-        resource: meta_buffer.as_entire_binding(),
+        resource: meta_binding.as_binding(),
     });
     if in_place {
         entries.push(wgpu::BindGroupEntry {
@@ -700,7 +694,7 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_pass_or_batch("hephaestus-rope", [meta_buffer], |pass| {
+    device.submit_pass_or_batch_retained("hephaestus-rope", meta_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
@@ -729,10 +723,6 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
         len: to_u32(item_count, "swiglu len")?,
         _pad: [0; 3],
     };
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<SwiGluMeta>(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
     let alias = match (gate.aliases(out), up.aliases(out)) {
         (false, false) => SwiGluAlias::None,
         (true, false) => SwiGluAlias::Gate,
@@ -761,10 +751,11 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
         || swiglu_shader::<T>(width, use_vec4, alias),
     );
     let (groups_x, groups_y) = workgroups_2d(workgroups(item_count, width)?)?;
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let mut entries = BindGroupEntries::with_capacity(4);
     entries.push(wgpu::BindGroupEntry {
         binding: 0,
-        resource: meta_buffer.as_entire_binding(),
+        resource: meta_binding.as_binding(),
     });
     match alias {
         SwiGluAlias::None => {
@@ -816,7 +807,7 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+    device.submit_pass_or_batch_retained(label, meta_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);

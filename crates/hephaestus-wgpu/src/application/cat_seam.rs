@@ -178,13 +178,9 @@ where
     let out_strides = pad_strides(out_layout.strides())?;
     let out_offset = to_u32(out_layout.offset(), "output offset")?;
 
-    // Every pass keeps its uniform buffer alive until the shared submit (or
-    // deferred batch flush): dropping a pooled buffer returns it to the
-    // recycle pool, so rebinding one handle per pass would hand every bind
-    // group the same buffer with the last pass's metadata.
-    let mut meta_buffers = Vec::with_capacity(inputs.len());
-    let mut passes = Vec::with_capacity(inputs.len());
-
+    // Pre-validate every segment before opening the batch so a validation error
+    // never submits partial writes for earlier segments.
+    let mut segments = Vec::with_capacity(inputs.len());
     for (input, base) in inputs.iter().zip(bases.iter()) {
         let in_layout = input.layout;
         in_layout
@@ -196,7 +192,6 @@ where
             // sidesteps the nonzero minimum binding size for empty buffers.
             continue;
         }
-
         let meta = CatMeta {
             in_shape: pad_shape(in_layout.shape())?,
             in_strides: pad_strides(in_layout.strides())?,
@@ -209,51 +204,53 @@ where
             ],
             params: [to_u32(*base, "axis base")?, 0, 0, 0],
         };
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<CatMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
         let groups = workgroups(len, block_width)?;
-
-        // The entries drop before the uniform buffer moves into the
-        // held set: the entry vector's `Drop` would otherwise extend its
-        // borrow of the buffer past the move.
-        let bind_group = {
-            let mut entries = BindGroupEntries::with_capacity(3);
-            entries.push(wgpu::BindGroupEntry {
-                binding: 0,
-                resource: meta_buffer.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: input.buffer.buffer.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output.buffer.buffer.as_entire_binding(),
-            });
-            device
-                .inner()
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("hephaestus-cat"),
-                    layout: &pipeline.get_bind_group_layout(0),
-                    entries: &entries,
-                })
-        };
-
-        passes.push((bind_group, groups));
-        meta_buffers.push(meta_buffer);
+        segments.push((&input.buffer.buffer, meta, groups));
     }
-    if passes.is_empty() {
+    if segments.is_empty() {
         return Ok(());
     }
-    device.submit_pass_or_batch("hephaestus-cat", meta_buffers, |pass| {
-        pass.set_pipeline(&pipeline);
-        for (bind_group, groups) in &passes {
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(*groups, 1, 1);
+
+    // Wrap segment dispatches in a (possibly nested) batch and submit each
+    // segment immediately after `stage_uniform` so an arena-overflow auto-flush
+    // between segments can never leave an earlier bind group pointing at a
+    // recycled arena buffer.
+    device.with_batch(|device| {
+        for (input_buffer, meta, groups) in &segments {
+            let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(meta))?;
+            let bind_group = {
+                let mut entries = BindGroupEntries::with_capacity(3);
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: meta_binding.as_binding(),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input_buffer.as_entire_binding(),
+                });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.buffer.buffer.as_entire_binding(),
+                });
+                device
+                    .inner()
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("hephaestus-cat"),
+                        layout: &pipeline.get_bind_group_layout(0),
+                        entries: &entries,
+                    })
+            };
+            device.submit_pass_or_batch_retained(
+                "hephaestus-cat",
+                meta_binding.into_retained(),
+                |pass| {
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(*groups, 1, 1);
+                },
+            )?;
         }
+        Ok(())
     })
 }
 

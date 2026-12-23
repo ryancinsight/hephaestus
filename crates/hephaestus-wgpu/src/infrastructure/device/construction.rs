@@ -1,6 +1,6 @@
 //! Device construction and adapter metadata.
 
-use super::batch::BatchState;
+use super::batch::{ARENA_POOL_MAX_BUFFERS, BatchState};
 use super::{
     STAGING_POOL_MAX_BUFFERS, STAGING_POOL_MAX_BYTES, StagingPoolAccounting,
     UNIFORM_POOL_MAX_BUFFERS, UNIFORM_POOL_MAX_BYTES, WgpuDevice,
@@ -9,7 +9,7 @@ use crate::infrastructure::pool::MapCompletionPool;
 use crate::infrastructure::storage_pool::StorageSlabPool;
 use hephaestus_core::{HephaestusError, Result};
 use moirai_sync::ShardedResourcePool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 impl WgpuDevice {
     /// Wrap an existing device and queue.
@@ -41,6 +41,7 @@ impl WgpuDevice {
                 UNIFORM_POOL_MAX_BUFFERS,
                 UNIFORM_POOL_MAX_BYTES,
             )),
+            uniform_arena_pool: Arc::new(Mutex::new(Vec::with_capacity(ARENA_POOL_MAX_BUFFERS))),
             storage_pool: Arc::new(StorageSlabPool::new()),
             // One completion slot per retained staging buffer: retaining more
             // callback state cannot improve the staging pool's warm capacity.
