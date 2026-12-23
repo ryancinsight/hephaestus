@@ -385,6 +385,7 @@ where
             groups,
             "hephaestus-triangular",
         );
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

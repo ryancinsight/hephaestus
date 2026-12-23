@@ -259,6 +259,7 @@ where
         groups,
         "hephaestus-masked_fill",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

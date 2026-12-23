@@ -348,4 +348,22 @@ pub(super) fn llm_fused_ops_and_unchecked_gather_parity_on_metal() {
             }
         }
     }
+
+    // 5. Reject illegal output aliases (weight/cos/sin)
+    let small_x = device.alloc_zeroed::<f32>(4).expect("small x");
+    let small_w = device.alloc_zeroed::<f32>(4).expect("small w");
+    assert!(
+        WgpuRmsNormOps
+            .rms_norm_into(&device, &small_x, &small_w, &small_w, 1, 4, 1e-5)
+            .is_err()
+    );
+    let small_c = device.alloc_zeroed::<f32>(2).expect("small c");
+    let small_s = device.alloc_zeroed::<f32>(2).expect("small s");
+    assert!(
+        WgpuRotaryEmbeddingOps
+            .rope_into(
+                &device, &small_c, &small_c, &small_s, &small_c, 1, 1, 1, 2, 0
+            )
+            .is_err()
+    );
 }

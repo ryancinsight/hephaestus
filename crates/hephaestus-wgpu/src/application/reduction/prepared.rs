@@ -252,6 +252,7 @@ pub fn submit_prepared_mixed_reduction_batch<ScalarT, AxisT>(
         }
     }
 
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

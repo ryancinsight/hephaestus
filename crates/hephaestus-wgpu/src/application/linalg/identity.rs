@@ -139,6 +139,7 @@ where
         to_u32(layout.shape()[1].div_ceil(16), "identity workgroups x")?,
         to_u32(layout.shape()[0].div_ceil(16), "identity workgroups y")?,
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     drop(layout_buffer);
     drop(identity_buffer);

@@ -238,6 +238,7 @@ pub(crate) fn gemm_trailing_update(
         })?;
         pass.dispatch_workgroups(wg_x, wg_y, 1);
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     Ok(())

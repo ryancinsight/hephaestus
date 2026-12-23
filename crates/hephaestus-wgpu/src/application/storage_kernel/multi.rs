@@ -174,6 +174,7 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<WgpuDevice, P, [WgslStorageB
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(grid.x, grid.y, grid.z);
         }
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

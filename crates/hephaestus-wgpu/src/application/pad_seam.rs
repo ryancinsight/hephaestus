@@ -255,6 +255,7 @@ where
         groups,
         "hephaestus-pad",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

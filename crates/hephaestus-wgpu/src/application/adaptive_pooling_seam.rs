@@ -231,6 +231,7 @@ where
             groups,
             "hephaestus-adaptive-pooling",
         );
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

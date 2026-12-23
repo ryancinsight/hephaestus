@@ -140,6 +140,7 @@ where
         to_u32(expected_cols.div_ceil(16), "Kronecker workgroups x")?,
         to_u32(expected_rows.div_ceil(16), "Kronecker workgroups y")?,
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     Ok(())

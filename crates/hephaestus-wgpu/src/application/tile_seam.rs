@@ -215,6 +215,7 @@ where
         groups,
         "hephaestus-tile",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

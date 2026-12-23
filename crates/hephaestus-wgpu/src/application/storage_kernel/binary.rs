@@ -136,6 +136,7 @@ where
             pass.set_bind_group(1, &params_bind_group, &[]);
             pass.dispatch_workgroups(grid.x, grid.y, grid.z);
         }
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

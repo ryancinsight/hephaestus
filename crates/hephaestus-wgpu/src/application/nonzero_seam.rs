@@ -311,6 +311,7 @@ where
         groups,
         "hephaestus-nonzero",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

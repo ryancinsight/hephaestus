@@ -352,6 +352,7 @@ where
             .ok_or_else(|| HephaestusError::DispatchFailed {
                 message: "embedding gather total item count overflows usize".to_string(),
             })?;
+        let _total_u32 = to_u32(total, "embedding gather total items")?;
         let meta = EmbeddingMeta {
             offsets: [
                 to_u32(embedding_dim, "embedding dimension")?,
@@ -500,19 +501,20 @@ where
             binding: 2,
             resource: error_flag.buffer.as_entire_binding(),
         });
-        submit_pass(
-            device,
-            &check_pipeline,
-            &check_entries,
-            check_groups,
-            "hephaestus-embedding-scatter-check",
-            [],
-        )?;
+        let check_bind_group = device
+            .inner()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hephaestus-embedding-scatter-check"),
+                layout: &check_pipeline.get_bind_group_layout(0),
+                entries: &check_entries,
+            });
         drop(check_entries);
 
-        // Pass 2: output-parallel accumulate in ascending index-position
-        // order. Skipped (not zero-dispatched) when the table is empty.
-        if num_embeddings > 0 {
+        // Prepare Pass 2 before submitting Pass 1 so `meta_buffer` always moves
+        // into the single `submit_or_batch` call (including when
+        // `num_embeddings == 0`) and cannot return to the pool while Pass 1 is
+        // still unsubmitted.
+        let pass2 = if num_embeddings > 0 {
             let accumulate_pipeline = cached_pipeline(
                 device,
                 (
@@ -550,20 +552,33 @@ where
                         entries: &accumulate_entries,
                     });
             drop(accumulate_entries);
-            device.submit_or_batch(
-                "hephaestus-embedding-scatter-accumulate",
-                [meta_buffer],
-                |encoder| {
-                    encode_compute_pass(
-                        encoder,
-                        &accumulate_pipeline,
-                        &accumulate_bind_group,
-                        accumulate_groups,
-                        "hephaestus-embedding-scatter-accumulate",
-                    );
-                },
-            )?;
-        }
+            Some((
+                accumulate_pipeline,
+                accumulate_bind_group,
+                accumulate_groups,
+            ))
+        } else {
+            None
+        };
+
+        device.submit_or_batch("hephaestus-embedding-scatter", [meta_buffer], |encoder| {
+            encode_compute_pass(
+                encoder,
+                &check_pipeline,
+                &check_bind_group,
+                check_groups,
+                "hephaestus-embedding-scatter-check",
+            );
+            if let Some((accumulate_pipeline, accumulate_bind_group, accumulate_groups)) = &pass2 {
+                encode_compute_pass(
+                    encoder,
+                    accumulate_pipeline,
+                    accumulate_bind_group,
+                    *accumulate_groups,
+                    "hephaestus-embedding-scatter-accumulate",
+                );
+            }
+        })?;
 
         let mut flag_host = [0u32; 1];
         device.download(&error_flag, &mut flag_host)?;
@@ -577,27 +592,6 @@ where
         }
         Ok(())
     }
-}
-
-/// Bind, encode, and submit (or batch) one embedding compute pass.
-fn submit_pass(
-    device: &WgpuDevice,
-    pipeline: &wgpu::ComputePipeline,
-    entries: &BindGroupEntries,
-    groups: u32,
-    label: &'static str,
-    uniforms: impl IntoIterator<Item = crate::infrastructure::pool::PooledBuffer>,
-) -> Result<()> {
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries,
-        });
-    device.submit_or_batch(label, uniforms, |encoder| {
-        encode_compute_pass(encoder, pipeline, &bind_group, groups, label);
-    })
 }
 
 #[cfg(test)]

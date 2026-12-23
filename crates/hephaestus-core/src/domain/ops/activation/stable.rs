@@ -264,7 +264,7 @@ impl UnaryExpr<HipC> for GeluTanhOp {
 // product would make `0·inf` (the value function's early-out, mirrored
 // here). Both infinities guard explicitly.
 impl UnaryExpr<Wgsl> for GeluTanhGradOp {
-    const EXPR: &'static str = "select(select((1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) + 2.0 * x * (1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * (1.0 / (1.0 + exp(2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * 0.7978845608 * (1.0 + 0.134145 * x * x), 1.0, f32(x) > 3.402823466e+38f), 0.0, f32(x) < -3.402823466e+38f)";
+    const EXPR: &'static str = "select(select((1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (select(x, 0.0, abs(f32(x)) > 12.0) + 0.044715 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)))))) + 2.0 * select(x, 0.0, abs(f32(x)) > 12.0) * (1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (select(x, 0.0, abs(f32(x)) > 12.0) + 0.044715 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)))))) * (1.0 / (1.0 + exp(2.0 * (0.7978845608 * (select(x, 0.0, abs(f32(x)) > 12.0) + 0.044715 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)))))) * 0.7978845608 * (1.0 + 0.134145 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)), 1.0, f32(x) > 12.0), 0.0, f32(x) < -12.0)";
 }
 impl UnaryExpr<CudaC> for GeluTanhGradOp {
     const EXPR: &'static str = c_gelu_tanh_grad_expr!();

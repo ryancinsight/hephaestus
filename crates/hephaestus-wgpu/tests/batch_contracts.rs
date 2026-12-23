@@ -1,7 +1,8 @@
 //! Deferred command-encoder batching regression contracts.
 
-use hephaestus_core::{AddOp, BlockWidth, ComputeDevice};
-use hephaestus_wgpu::scalar_elementwise_into;
+use hephaestus_core::{AddOp, BlockWidth, CatOps, ComputeDevice, StridedView};
+use hephaestus_wgpu::{StridedOperand, WgpuCatOps, matmul_into, scalar_elementwise_into};
+use leto::Layout;
 
 pub(super) fn batch_uniform_non_clobber_and_ordering() {
     let Some(device) = super::device_or_skip() else {
@@ -91,5 +92,45 @@ pub(super) fn batch_uniform_non_clobber_and_ordering() {
     assert_eq!(
         device.download_owned(&acc).expect("dl nested acc"),
         vec![280.0; 4]
+    );
+
+    // 5. Mixing batched matmul_into with cat_into inside with_batch preserves exact ordering.
+    let a = device.upload(&[1.0_f32, 2.0, 3.0, 4.0]).expect("mm a");
+    let b = device.upload(&[2.0_f32, 0.0, 0.0, 3.0]).expect("mm b");
+    let c = device.alloc_zeroed::<f32>(4).expect("mm c");
+    let d2 = device
+        .upload(&[10.0_f32, 20.0, 30.0, 40.0])
+        .expect("cat d2");
+    let cat_out = device.alloc_zeroed::<f32>(8).expect("cat out");
+    let l2 = Layout::c_contiguous([2, 2]).expect("l2");
+    let l4 = Layout::c_contiguous([4, 2]).expect("l4");
+    device
+        .with_batch(|dev| {
+            matmul_into(
+                dev,
+                StridedOperand {
+                    buffer: &a,
+                    layout: &l2,
+                },
+                StridedOperand {
+                    buffer: &b,
+                    layout: &l2,
+                },
+                StridedOperand {
+                    buffer: &c,
+                    layout: &l2,
+                },
+            )?;
+            WgpuCatOps.cat_into(
+                dev,
+                &[StridedView::new(&c, &l2), StridedView::new(&d2, &l2)],
+                0,
+                StridedView::new(&cat_out, &l4),
+            )
+        })
+        .expect("with_batch matmul + cat");
+    assert_eq!(
+        device.download_owned(&cat_out).expect("dl cat out"),
+        vec![2.0, 6.0, 6.0, 12.0, 10.0, 20.0, 30.0, 40.0]
     );
 }

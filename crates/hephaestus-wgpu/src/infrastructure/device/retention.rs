@@ -149,8 +149,8 @@ impl StagingPoolAccounting {
     }
 }
 // Uniforms: metadata blocks of ≲256 B; deferred batching can retain up to
-// `BATCH_AUTO_FLUSH_OPS` (256) uniform buffers in flight per batch before
-// dropping them back to the pool after `queue.submit()`. 256 retains up to
-// ~64 KiB of uniforms against the 1 MiB/4 budget.
-pub(super) const UNIFORM_POOL_MAX_BUFFERS: usize = 256;
+// `BATCH_AUTO_FLUSH_OPS` (256) ops in flight (up to 3 uniforms per `matmul_into`).
+// 512 avoids pool churn inside wide batched decode loops while staying well
+// inside the 1 MiB/4 budget (~128 KiB worst case).
+pub(super) const UNIFORM_POOL_MAX_BUFFERS: usize = 512;
 pub(super) const UNIFORM_POOL_MAX_BYTES: u64 = 1024 * 1024;

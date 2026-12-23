@@ -329,6 +329,28 @@ pub(crate) fn f16_kernels_execute_end_to_end_on_metal() {
     assert_eq!(gelu_g[0].to_f32(), 0.0);
     assert!((gelu_g[2].to_f32() - 0.5).abs() < 1e-2);
 
+    // GeluTanhGradOp must not overflow f16 x^2/x^3 to NaN at |x| >= 256.
+    let extreme_in = device
+        .upload(&[
+            F16::from_f32(-512.0),
+            F16::from_f32(-256.0),
+            F16::from_f32(256.0),
+            F16::from_f32(512.0),
+        ])
+        .expect("extreme in");
+    unary_elementwise_into::<GeluTanhGradOp, F16>(
+        &device,
+        &extreme_in,
+        &act_out,
+        BlockWidth::DEFAULT,
+    )
+    .expect("f16 GeluTanhGradOp extreme");
+    let gelu_ext = device.download_owned(&act_out).expect("dl gelu_ext");
+    assert_eq!(
+        gelu_ext.iter().map(|v| v.to_f32()).collect::<Vec<_>>(),
+        vec![0.0, 0.0, 1.0, 1.0]
+    );
+
     // 10. F16 parallel argmax/argmin (axis_len >= 256) with exact lowest-index tie-breaking
     let axis_len = 513_usize;
     let mut arg_host = vec![F16::ZERO; 2 * axis_len];

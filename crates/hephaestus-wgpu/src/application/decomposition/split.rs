@@ -192,6 +192,7 @@ pub fn split_packed_lu(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     Ok((lower, upper))

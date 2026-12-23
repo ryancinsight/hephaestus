@@ -119,6 +119,7 @@ impl BlockedCholeskyBackend for WgpuDevice {
             spec.panel_offset,
             spec.panel_stride,
         )?;
+        self.flush_batch()?;
         self.queue().submit(Some(encoder.finish()));
         Ok(())
     }

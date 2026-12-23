@@ -154,6 +154,7 @@ where
             groups,
             "hephaestus-cross-product",
         );
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

@@ -203,21 +203,23 @@ impl WgpuDevice {
                 let uniforms_vec: Vec<PooledBuffer> = uniforms.into_iter().collect();
                 return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);
             }
-            let encoder = state.encoder.get_or_insert_with(|| {
+            let mut encoder = state.encoder.take().unwrap_or_else(|| {
                 self.device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("hephaestus-batch"),
                     })
             });
-            encode(encoder);
+            // Move the encoder out before invoking `encode` so an unwind drops
+            // the half-recorded encoder cleanly instead of poisoning `BatchState`.
+            encode(&mut encoder);
             state.op_count = state.op_count.saturating_add(1);
             state.uniforms.extend(uniforms);
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
-                let encoder = state.encoder.take();
                 let uniforms = std::mem::take(&mut state.uniforms);
                 state.op_count = 0;
-                encoder.map(|enc| (enc, uniforms))
+                Some((encoder, uniforms))
             } else {
+                state.encoder = Some(encoder);
                 None
             }
         };

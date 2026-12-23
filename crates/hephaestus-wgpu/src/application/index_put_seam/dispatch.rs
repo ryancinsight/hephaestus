@@ -244,6 +244,7 @@ where
         .inner()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
     encode_compute_pass(&mut encoder, &pipeline, &bind_group, groups, label);
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     let mut flag_host = [0u32; 1];
@@ -336,6 +337,7 @@ where
         groups,
         "hephaestus-index_put-copy",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

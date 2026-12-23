@@ -5,8 +5,9 @@ use std::any::TypeId;
 
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
-    BlockWidth, DeviceBuffer, DeviceFeature, DialectScalar, Result, RmsNormOps, RotaryEmbeddingOps,
-    SwiGluOps, Wgsl, validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
+    BlockWidth, DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError, Result, RmsNormOps,
+    RotaryEmbeddingOps, SwiGluOps, Wgsl, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
 };
 
 use crate::application::bindings::BindGroupEntries;
@@ -145,14 +146,26 @@ fn rms_norm_shader<T: DialectScalar<Wgsl>>(
         (
             "\n    @builtin(subgroup_size) sg_size: u32,\n    @builtin(subgroup_invocation_id) sg_id: u32,",
             r"    let sg_sum = subgroupAdd(sum_sq);
-    let num_sgs = 256u / sg_size;
-    if (sg_id == 0u) {
-        smem[tid / sg_size] = sg_sum;
-    }
-    workgroupBarrier();
     var total_sq: f32 = 0.0;
-    for (var s: u32 = 0u; s < num_sgs; s = s + 1u) {
-        total_sq = total_sq + smem[s];
+    if (sg_size <= 256u) {
+        let num_sgs = 256u / sg_size;
+        if (sg_id == 0u) {
+            smem[tid / sg_size] = sg_sum;
+        }
+        workgroupBarrier();
+        for (var s: u32 = 0u; s < num_sgs; s = s + 1u) {
+            total_sq = total_sq + smem[s];
+        }
+    } else {
+        smem[tid] = sum_sq;
+        workgroupBarrier();
+        for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+            if (tid < stride) {
+                smem[tid] = smem[tid] + smem[tid + stride];
+            }
+            workgroupBarrier();
+        }
+        total_sq = smem[0];
     }
     let scale = inverseSqrt(total_sq / f32(params.hidden) + params.eps);"
                 .to_string(),
@@ -439,6 +452,11 @@ fn dispatch_rms_norm<T: DialectScalar<Wgsl> + Pod>(
     eps: f32,
 ) -> Result<()> {
     validate_rms_norm_shape(x.len(), weight.len(), out.len(), rows, hidden, eps)?;
+    if weight.aliases(out) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rms_norm output buffer must not alias weight buffer".to_string(),
+        });
+    }
     if rows == 0 || hidden == 0 {
         return Ok(());
     }
@@ -530,9 +548,22 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
         head_dim,
         pos_offset,
     )?;
+    if cos.aliases(out) || sin.aliases(out) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rope output buffer must not alias cos or sin table".to_string(),
+        });
+    }
     if total_pairs == 0 {
         return Ok(());
     }
+    let _total_elems_u32 = to_u32(
+        total_pairs
+            .checked_mul(2)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rope element count overflows usize".to_string(),
+            })?,
+        "rope element count",
+    )?;
     let width = BlockWidth::DEFAULT;
     let meta = RopeMeta {
         heads: to_u32(heads, "rope heads")?,

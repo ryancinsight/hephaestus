@@ -711,6 +711,16 @@ where
             ),
         });
     }
+    let groups_x = to_u32(n.div_ceil(16), "batched_matmul workgroup_x")?;
+    let groups_y = to_u32(m.div_ceil(16), "batched_matmul workgroup_y")?;
+    let groups_z = to_u32(batch, "batched_matmul workgroup_z")?;
+    if groups_x > MAX_WORKGROUPS_PER_DIM || groups_y > MAX_WORKGROUPS_PER_DIM {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "batched matmul grid ({groups_x}, {groups_y}, {groups_z}) exceeds per-dimension dispatch limit ({MAX_WORKGROUPS_PER_DIM})"
+            ),
+        });
+    }
 
     let lhs_batch_stride = if lhs_batch == 1 {
         0
@@ -730,14 +740,13 @@ where
         out.layout.offset(),
     )
     .map_err(map_layout_err)?;
-    if out_mat_layout.has_zero_stride_aliasing() {
+    if out_mat_layout.has_zero_stride_aliasing()
+        || (batch > 1 && out_batch_stride == 0)
+        || (batch > 1 && !out.layout.is_injective().map_err(map_layout_err)?)
+    {
         return Err(HephaestusError::DispatchFailed {
-            message: "matmul output layout must not contain zero-stride aliasing".to_string(),
-        });
-    }
-    if batch > 1 && out_batch_stride == 0 {
-        return Err(HephaestusError::DispatchFailed {
-            message: "matmul output layout must not contain zero-stride aliasing".to_string(),
+            message: "matmul output layout must not contain zero-stride or overlapping aliasing"
+                .to_string(),
         });
     }
 
@@ -816,9 +825,6 @@ where
         &layout_uniforms,
     );
 
-    let groups_x = to_u32(n.div_ceil(16), "batched_matmul workgroup_x")?;
-    let groups_y = to_u32(m.div_ceil(16), "batched_matmul workgroup_y")?;
-    let groups_z = to_u32(batch, "batched_matmul workgroup_z")?;
     device.submit_or_batch("hephaestus-batched-matmul", layout_uniforms, |encoder| {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("hephaestus-batched-matmul"),
