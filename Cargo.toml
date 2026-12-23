@@ -27,7 +27,7 @@ categories = ["science", "hardware-support"]
 # â”€â”€ Local Workspace Crates â”€â”€
 hephaestus-conformance = { path = "crates/hephaestus-conformance" }
 hephaestus-core = { version = "0.41.0", path = "crates/hephaestus-core" }
-hephaestus-wgpu = { version = "0.39.0", path = "crates/hephaestus-wgpu" }
+hephaestus-wgpu = { version = "0.39.1", path = "crates/hephaestus-wgpu" }
 hephaestus-cuda = { version = "0.39.0", path = "crates/hephaestus-cuda", default-features = false }
 hephaestus-rocm = { version = "0.39.0", path = "crates/hephaestus-rocm", default-features = false }
 hephaestus-metal = { version = "0.39.0", path = "crates/hephaestus-metal" }
