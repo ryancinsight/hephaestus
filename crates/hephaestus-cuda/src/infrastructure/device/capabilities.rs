@@ -12,7 +12,8 @@ impl ComputeDeviceCapabilities for CudaDevice {
         match feature {
             DeviceFeature::TimestampQuery
             | DeviceFeature::ShaderF16
-            | DeviceFeature::MappablePrimaryBuffers => false,
+            | DeviceFeature::MappablePrimaryBuffers
+            | DeviceFeature::Subgroups => false,
             DeviceFeature::ShaderF64 => self.features.shader_f64,
             DeviceFeature::ImmediateData => self.features.immediate_data,
         }

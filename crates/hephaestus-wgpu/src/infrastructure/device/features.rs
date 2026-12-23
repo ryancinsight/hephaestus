@@ -37,6 +37,7 @@ impl WgpuDevice {
             DeviceFeature::ShaderF16 => wgpu::Features::SHADER_F16,
             DeviceFeature::MappablePrimaryBuffers => wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
             DeviceFeature::ImmediateData => wgpu::Features::IMMEDIATES,
+            DeviceFeature::Subgroups => wgpu::Features::SUBGROUP,
         }
     }
 

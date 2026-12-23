@@ -9,8 +9,8 @@ use hephaestus_core::{
 };
 use hephaestus_wgpu::{
     StridedOperand, WgpuArgReduceOps, WgpuAxisReductionOps, WgpuCatOps, WgpuDevice,
-    WgpuElementwiseOps, WgpuEmbeddingOps, binary_elementwise_into, matmul_into,
-    scalar_elementwise_into, scalar_elementwise_strided_into, unary_elementwise_into,
+    WgpuElementwiseOps, WgpuEmbeddingOps, batched_matmul_into, binary_elementwise_into,
+    matmul_into, scalar_elementwise_into, scalar_elementwise_strided_into, unary_elementwise_into,
     unary_elementwise_strided_into,
 };
 use leto::Layout;
@@ -396,4 +396,187 @@ pub(crate) fn strided_identity_2d_grid_scales_past_16_7m_elements() {
     last[0] = got[len - 1];
     assert_eq!(last[0].to_bits(), tail_val.to_bits());
     assert_eq!(got[0].to_bits(), 0);
+}
+
+fn ref_matmul_f32(
+    a: &[f32],
+    a_layout: &Layout<2>,
+    b: &[f32],
+    b_layout: &Layout<2>,
+) -> Vec<f32> {
+    let [m, k] = a_layout.shape();
+    let [_, n] = b_layout.shape();
+    let mut out = vec![0.0_f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0_f32;
+            for kk in 0..k {
+                let a_idx = (a_layout.offset() as isize
+                    + r as isize * a_layout.strides()[0]
+                    + kk as isize * a_layout.strides()[1]) as usize;
+                let b_idx = (b_layout.offset() as isize
+                    + kk as isize * b_layout.strides()[0]
+                    + c as isize * b_layout.strides()[1]) as usize;
+                acc += a[a_idx] * b[b_idx];
+            }
+            out[r * n + c] = acc;
+        }
+    }
+    out
+}
+
+pub(crate) fn gemv_and_batched_matmul_parity_f32_and_f16() {
+    let Some(device) = device_with_optional_features(
+        "hephaestus-gemv-contracts",
+        &[DeviceFeature::ShaderF16, DeviceFeature::Subgroups],
+    ) else {
+        return;
+    };
+    let has_f16 = device.supports_device_feature(DeviceFeature::ShaderF16);
+
+    // Test M = 1..=4 for both transposed B (vec4-aligned and non-4-aligned fallback) and row-major B.
+    for m in 1..=4 {
+        for (k, n, offset_a, offset_b) in [(128_usize, 37_usize, 0_usize, 0_usize), (67, 19, 1, 1)] {
+            let a_len = offset_a + m * k + 3;
+            let b_len = offset_b + n * k + 3;
+            let a_host: Vec<f32> = (0..a_len).map(|i| ((i * 7 + 3) % 23) as f32 * 0.1 - 1.0).collect();
+            let b_host: Vec<f32> = (0..b_len).map(|i| ((i * 11 + 5) % 19) as f32 * 0.1 - 0.9).collect();
+
+            let a_layout = Layout::try_new([m, k], [k as isize, 1], offset_a).expect("a layout");
+            // Transposed B: logically [k, n] backed by row-major [n, k]
+            let bt_layout = Layout::try_new([k, n], [1, k as isize], offset_b).expect("bt layout");
+            // Row-major B: logically [k, n]
+            let brm_layout = Layout::try_new([k, n], [n as isize, 1], offset_b).expect("brm layout");
+            let c_layout = Layout::c_contiguous([m, n]).expect("c layout");
+
+            let a_buf = device.upload(&a_host).expect("a upload");
+            let b_buf = device.upload(&b_host).expect("b upload");
+            let c_buf = device.alloc_zeroed::<f32>(m * n).expect("c alloc");
+
+            // Transposed B (f32)
+            matmul_into(
+                &device,
+                StridedOperand { buffer: &a_buf, layout: &a_layout },
+                StridedOperand { buffer: &b_buf, layout: &bt_layout },
+                StridedOperand { buffer: &c_buf, layout: &c_layout },
+            )
+            .expect("f32 gemv transposed");
+            let got = device.download_owned(&c_buf).expect("dl");
+            let expected = ref_matmul_f32(&a_host, &a_layout, &b_host, &bt_layout);
+            for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+                assert!((g - e).abs() < 1e-4, "f32 gemv-t m={m} k={k} off={offset_a} idx={i}: {g} vs {e}");
+            }
+
+            // Row-major B (f32)
+            matmul_into(
+                &device,
+                StridedOperand { buffer: &a_buf, layout: &a_layout },
+                StridedOperand { buffer: &b_buf, layout: &brm_layout },
+                StridedOperand { buffer: &c_buf, layout: &c_layout },
+            )
+            .expect("f32 gemv row-major");
+            let got = device.download_owned(&c_buf).expect("dl");
+            let expected = ref_matmul_f32(&a_host, &a_layout, &b_host, &brm_layout);
+            for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+                assert!((g - e).abs() < 1e-4, "f32 gemv-rm m={m} k={k} off={offset_a} idx={i}: {g} vs {e}");
+            }
+
+            if has_f16 {
+                let a_f16: Vec<F16> = a_host.iter().copied().map(F16::from_f32).collect();
+                let b_f16: Vec<F16> = b_host.iter().copied().map(F16::from_f32).collect();
+                let a_f16_f32: Vec<f32> = a_f16.iter().copied().map(F16::to_f32).collect();
+                let b_f16_f32: Vec<f32> = b_f16.iter().copied().map(F16::to_f32).collect();
+                let a_buf_h = device.upload(&a_f16).expect("a h upload");
+                let b_buf_h = device.upload(&b_f16).expect("b h upload");
+                let c_buf_h = device.alloc_zeroed::<F16>(m * n).expect("c h alloc");
+
+                matmul_into(
+                    &device,
+                    StridedOperand { buffer: &a_buf_h, layout: &a_layout },
+                    StridedOperand { buffer: &b_buf_h, layout: &bt_layout },
+                    StridedOperand { buffer: &c_buf_h, layout: &c_layout },
+                )
+                .expect("f16 gemv transposed");
+                let got_h = device.download_owned(&c_buf_h).expect("dl h");
+                let expected_h = ref_matmul_f32(&a_f16_f32, &a_layout, &b_f16_f32, &bt_layout);
+                for (i, (g, e)) in got_h.iter().zip(&expected_h).enumerate() {
+                    let tol = 0.02 + 0.005 * e.abs();
+                    assert!((g.to_f32() - e).abs() < tol, "f16 gemv-t m={m} k={k} off={offset_a} idx={i}: {} vs {e}", g.to_f32());
+                }
+
+                matmul_into(
+                    &device,
+                    StridedOperand { buffer: &a_buf_h, layout: &a_layout },
+                    StridedOperand { buffer: &b_buf_h, layout: &brm_layout },
+                    StridedOperand { buffer: &c_buf_h, layout: &c_layout },
+                )
+                .expect("f16 gemv row-major");
+                let got_h = device.download_owned(&c_buf_h).expect("dl h");
+                let expected_h = ref_matmul_f32(&a_f16_f32, &a_layout, &b_f16_f32, &brm_layout);
+                for (i, (g, e)) in got_h.iter().zip(&expected_h).enumerate() {
+                    let tol = 0.02 + 0.005 * e.abs();
+                    assert!((g.to_f32() - e).abs() < tol, "f16 gemv-rm m={m} k={k} off={offset_a} idx={i}: {} vs {e}", g.to_f32());
+                }
+            }
+        }
+    }
+
+    // F16 tiled GEMM with f32 accumulation: first half sums to +640_000 (>> f16::MAX 65_504)
+    // before the second half cancels back to 0.0; f16 accumulation would produce NaN.
+    if has_f16 {
+        let (m, k, n) = (16_usize, 128_usize, 16_usize);
+        let a_h: Vec<F16> = (0..m * k)
+            .map(|i| F16::from_f32(if (i % k) < k / 2 { 100.0 } else { -100.0 }))
+            .collect();
+        let b_h = vec![F16::from_f32(100.0); k * n];
+        let a_buf = device.upload(&a_h).expect("a overflow test");
+        let b_buf = device.upload(&b_h).expect("b overflow test");
+        let c_buf = device.alloc_zeroed::<F16>(m * n).expect("c overflow test");
+        let a_l = Layout::c_contiguous([m, k]).expect("a l");
+        let b_l = Layout::c_contiguous([k, n]).expect("b l");
+        let c_l = Layout::c_contiguous([m, n]).expect("c l");
+        matmul_into(
+            &device,
+            StridedOperand { buffer: &a_buf, layout: &a_l },
+            StridedOperand { buffer: &b_buf, layout: &b_l },
+            StridedOperand { buffer: &c_buf, layout: &c_l },
+        )
+        .expect("f16 tiled matmul f32 accum");
+        for v in device.download_owned(&c_buf).expect("dl overflow test") {
+            assert_eq!(v.to_f32(), 0.0);
+        }
+    }
+
+    // 3D batched matmul (regular + lhs broadcast + rhs broadcast)
+    let (batch, m, k, n) = (3_usize, 5_usize, 19_usize, 7_usize);
+    let a_full: Vec<f32> = (0..batch * m * k).map(|i| (i % 13) as f32 * 0.25 - 1.5).collect();
+    let b_full: Vec<f32> = (0..batch * k * n).map(|i| (i % 17) as f32 * 0.2 - 1.2).collect();
+    let a_buf = device.upload(&a_full).expect("a bmm");
+    let b_buf = device.upload(&b_full).expect("b bmm");
+    let c_buf = device.alloc_zeroed::<f32>(batch * m * n).expect("c bmm");
+    let c_layout = Layout::c_contiguous([batch, m, n]).expect("c bmm layout");
+
+    for (ab, bb) in [(batch, batch), (1, batch), (batch, 1)] {
+        let a_l = Layout::c_contiguous([ab, m, k]).expect("a l");
+        let b_l = Layout::c_contiguous([bb, k, n]).expect("b l");
+        batched_matmul_into(
+            &device,
+            StridedOperand { buffer: &a_buf, layout: &a_l },
+            StridedOperand { buffer: &b_buf, layout: &b_l },
+            StridedOperand { buffer: &c_buf, layout: &c_layout },
+        )
+        .expect("3d batched matmul");
+        let got = device.download_owned(&c_buf).expect("dl bmm");
+        for bi in 0..batch {
+            let a_off = if ab == 1 { 0 } else { bi * m * k };
+            let b_off = if bb == 1 { 0 } else { bi * k * n };
+            let al2 = Layout::try_new([m, k], [k as isize, 1], a_off).expect("al2");
+            let bl2 = Layout::try_new([k, n], [n as isize, 1], b_off).expect("bl2");
+            let expected = ref_matmul_f32(&a_full, &al2, &b_full, &bl2);
+            let slice = &got[bi * m * n..(bi + 1) * m * n];
+            for (i, (g, e)) in slice.iter().zip(&expected).enumerate() {
+                assert!((g - e).abs() < 1e-4, "bmm ab={ab} bb={bb} b={bi} i={i}: {g} vs {e}");
+            }
+        }
+    }
 }

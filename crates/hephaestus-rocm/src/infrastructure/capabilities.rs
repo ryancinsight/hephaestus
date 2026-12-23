@@ -14,7 +14,8 @@ impl ComputeDeviceCapabilities for RocmDevice {
             DeviceFeature::TimestampQuery
             | DeviceFeature::ShaderF64
             | DeviceFeature::ShaderF16
-            | DeviceFeature::ImmediateData => false,
+            | DeviceFeature::ImmediateData
+            | DeviceFeature::Subgroups => false,
             DeviceFeature::MappablePrimaryBuffers => self.features.mappable_primary_buffers,
         }
     }
