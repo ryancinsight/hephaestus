@@ -89,6 +89,29 @@ impl UniformBinding {
         }
     }
 
+    /// Return `(buffer, binding_size, dynamic_offset, cacheable)` for explicit
+    /// dynamic-uniform `BindGroupLayout`s.
+    ///
+    /// Arena slices are cacheable because the underlying arena buffer stays
+    /// stable across dispatches while only the dynamic offset advances.
+    /// Unbatched pooled buffers bypass the cache and bind at dynamic offset `0`.
+    #[inline]
+    pub(crate) fn dynamic_binding(&self) -> (&wgpu::Buffer, Option<NonZeroU64>, u32, bool) {
+        match self {
+            Self::Pooled(buffer) => (buffer, NonZeroU64::new(buffer.size()), 0, false),
+            Self::Arena {
+                buffer,
+                offset,
+                size,
+            } => (
+                buffer,
+                Some(*size),
+                u32::try_from(*offset).expect("arena <= 512 KiB fits u32"),
+                true,
+            ),
+        }
+    }
+
     /// Extract the retention guard required until strictly after
     /// `queue.submit()` returns. Arena slices are retained by the batch itself.
     #[inline]

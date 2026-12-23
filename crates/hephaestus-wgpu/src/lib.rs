@@ -146,6 +146,7 @@ pub use application::window::{
 };
 pub use wgpu;
 
+pub use infrastructure::bind_group_cache::BindGroupCacheStats;
 pub use infrastructure::buffer::WgpuBuffer;
 pub use infrastructure::device::{BatchGuard, WgpuDevice};
 pub use infrastructure::storage_pool::StoragePoolStats;

@@ -11,11 +11,11 @@ use hephaestus_core::{
     validate_rope_shape, validate_swiglu_shape,
 };
 
-use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{
-    cached_pipeline, try_cached_pipeline, workgroups, workgroups_2d,
+    cached_pipeline_with_layout, try_cached_pipeline_with_layout, workgroups, workgroups_2d,
 };
 use crate::application::strided::to_u32;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
@@ -437,20 +437,28 @@ fn rms_norm_pipeline<T: DialectScalar<Wgsl>>(
         (true, true) => TypeId::of::<RmsNormInPlaceVec4Kernel>(),
         (false, true) => TypeId::of::<RmsNormInPlaceScalarKernel>(),
     };
+    let layout_kind = if in_place {
+        DynamicLayoutKind::RmsNormInPlace
+    } else {
+        DynamicLayoutKind::RmsNorm
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     if device.supports_device_feature(DeviceFeature::Subgroups)
-        && let Ok(pipeline) = try_cached_pipeline(
+        && let Ok(pipeline) = try_cached_pipeline_with_layout(
             device,
             (marker, TypeId::of::<T>(), RMS_NORM_WG * 2 + 1),
             "hephaestus-rms-norm-sg",
+            bgl,
             || rms_norm_shader::<T>(use_vec4, true, in_place),
         )
     {
         return pipeline;
     }
-    cached_pipeline(
+    cached_pipeline_with_layout(
         device,
         (marker, TypeId::of::<T>(), RMS_NORM_WG * 2),
         "hephaestus-rms-norm",
+        bgl,
         || rms_norm_shader::<T>(use_vec4, false, in_place),
     )
 }
@@ -544,45 +552,30 @@ fn dispatch_rms_norm_offset_unchecked<T: DialectScalar<Wgsl> + Pod>(
         "hephaestus-rms-norm"
     };
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let mut entries = BindGroupEntries::with_capacity(if in_place { 3 } else { 4 });
-    entries.push(wgpu::BindGroupEntry {
-        binding: 0,
-        resource: meta_binding.as_binding(),
-    });
-    if in_place {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 1,
-            resource: out.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: weight.buffer.as_entire_binding(),
-        });
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = if in_place {
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::RmsNormInPlace,
+            label,
+            &[(u_buf, u_size), (&out.buffer, None), (&weight.buffer, None)],
+            cacheable,
+        )
     } else {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 1,
-            resource: x.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: weight.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 3,
-            resource: out.buffer.as_entire_binding(),
-        });
-    }
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-    drop(entries);
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::RmsNorm,
+            label,
+            &[
+                (u_buf, u_size),
+                (&x.buffer, None),
+                (&weight.buffer, None),
+                (&out.buffer, None),
+            ],
+            cacheable,
+        )
+    };
     device.submit_pass_or_batch_retained(label, meta_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &bind_group, &[u_off]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
@@ -642,61 +635,51 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
     } else {
         TypeId::of::<RopeKernel>()
     };
-    let pipeline = cached_pipeline(
+    let layout_kind = if in_place {
+        DynamicLayoutKind::RopeInPlace
+    } else {
+        DynamicLayoutKind::Rope
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
+    let pipeline = cached_pipeline_with_layout(
         device,
         (marker, TypeId::of::<T>(), width.get()),
         "hephaestus-rope",
+        bgl,
         || rope_shader::<T>(width, in_place),
     );
     let (groups_x, groups_y) = workgroups_2d(workgroups(total_pairs, width)?)?;
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let mut entries = BindGroupEntries::with_capacity(if in_place { 4 } else { 5 });
-    entries.push(wgpu::BindGroupEntry {
-        binding: 0,
-        resource: meta_binding.as_binding(),
-    });
-    if in_place {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 1,
-            resource: out.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: cos.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 3,
-            resource: sin.buffer.as_entire_binding(),
-        });
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = if in_place {
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::RopeInPlace,
+            "hephaestus-rope",
+            &[
+                (u_buf, u_size),
+                (&out.buffer, None),
+                (&cos.buffer, None),
+                (&sin.buffer, None),
+            ],
+            cacheable,
+        )
     } else {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 1,
-            resource: x.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: cos.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 3,
-            resource: sin.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 4,
-            resource: out.buffer.as_entire_binding(),
-        });
-    }
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-rope"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-    drop(entries);
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::Rope,
+            "hephaestus-rope",
+            &[
+                (u_buf, u_size),
+                (&x.buffer, None),
+                (&cos.buffer, None),
+                (&sin.buffer, None),
+                (&out.buffer, None),
+            ],
+            cacheable,
+        )
+    };
     device.submit_pass_or_batch_retained("hephaestus-rope", meta_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &bind_group, &[u_off]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
@@ -744,72 +727,57 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
     } else {
         "hephaestus-swiglu"
     };
-    let pipeline = cached_pipeline(
+    let layout_kind = match alias {
+        SwiGluAlias::None => DynamicLayoutKind::SwiGluNone,
+        SwiGluAlias::Gate => DynamicLayoutKind::SwiGluGate,
+        SwiGluAlias::Up => DynamicLayoutKind::SwiGluUp,
+        SwiGluAlias::Both => DynamicLayoutKind::SwiGluBoth,
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
+    let pipeline = cached_pipeline_with_layout(
         device,
         (marker, TypeId::of::<T>(), width.get()),
         label,
+        bgl,
         || swiglu_shader::<T>(width, use_vec4, alias),
     );
     let (groups_x, groups_y) = workgroups_2d(workgroups(item_count, width)?)?;
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let mut entries = BindGroupEntries::with_capacity(4);
-    entries.push(wgpu::BindGroupEntry {
-        binding: 0,
-        resource: meta_binding.as_binding(),
-    });
-    match alias {
-        SwiGluAlias::None => {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: gate.buffer.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: up.buffer.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 3,
-                resource: out.buffer.as_entire_binding(),
-            });
-        }
-        SwiGluAlias::Gate => {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: out.buffer.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: up.buffer.as_entire_binding(),
-            });
-        }
-        SwiGluAlias::Up => {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: gate.buffer.as_entire_binding(),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2,
-                resource: out.buffer.as_entire_binding(),
-            });
-        }
-        SwiGluAlias::Both => {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: out.buffer.as_entire_binding(),
-            });
-        }
-    }
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &entries,
-        });
-    drop(entries);
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = match alias {
+        SwiGluAlias::None => device.cached_dynamic_bind_group(
+            layout_kind,
+            label,
+            &[
+                (u_buf, u_size),
+                (&gate.buffer, None),
+                (&up.buffer, None),
+                (&out.buffer, None),
+            ],
+            cacheable,
+        ),
+        SwiGluAlias::Gate => device.cached_dynamic_bind_group(
+            layout_kind,
+            label,
+            &[(u_buf, u_size), (&out.buffer, None), (&up.buffer, None)],
+            cacheable,
+        ),
+        SwiGluAlias::Up => device.cached_dynamic_bind_group(
+            layout_kind,
+            label,
+            &[(u_buf, u_size), (&gate.buffer, None), (&out.buffer, None)],
+            cacheable,
+        ),
+        SwiGluAlias::Both => device.cached_dynamic_bind_group(
+            layout_kind,
+            label,
+            &[(u_buf, u_size), (&out.buffer, None)],
+            cacheable,
+        ),
+    };
     device.submit_pass_or_batch_retained(label, meta_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &bind_group, &[u_off]);
         pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }

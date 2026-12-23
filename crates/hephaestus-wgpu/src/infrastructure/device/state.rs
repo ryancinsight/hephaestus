@@ -3,6 +3,7 @@
 use super::batch::BatchState;
 use super::cache::{FusionPipelineCache, PipelineCache};
 use super::retention::StagingPoolAccounting;
+use crate::infrastructure::bind_group_cache::BindGroupCache;
 use crate::infrastructure::pool::{MapCompletionPool, PoolBuffer};
 use crate::infrastructure::storage_pool::StorageSlabPool;
 use moirai_sync::ShardedResourcePool;
@@ -23,6 +24,7 @@ pub struct WgpuDevice {
     pub(super) topology: Option<Arc<themis::GpuTopology>>,
     pub(crate) pipeline_cache: PipelineCache,
     pub(crate) fusion_pipeline_cache: FusionPipelineCache,
+    pub(crate) bind_group_cache: Arc<BindGroupCache>,
     pub(super) staging_pool: Arc<ShardedResourcePool<PoolBuffer>>,
     pub(super) uniform_pool: Arc<ShardedResourcePool<PoolBuffer>>,
     pub(super) uniform_arena_pool: Arc<Mutex<Vec<wgpu::Buffer>>>,

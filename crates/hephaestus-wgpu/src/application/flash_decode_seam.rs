@@ -19,8 +19,9 @@ use hephaestus_core::{
     validate_flash_decode_paged_config,
 };
 
-use crate::application::pipeline::{cached_pipeline, try_cached_pipeline};
+use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
 use crate::application::strided::to_u32;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
@@ -383,20 +384,28 @@ fn stage1_pipeline<T: DialectScalar<Wgsl>>(
         (true, true) => TypeId::of::<FlashDecodePagedSplitKernel>(),
     };
     let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
+    let layout_kind = if is_paged {
+        DynamicLayoutKind::FlashDecodePaged
+    } else {
+        DynamicLayoutKind::FlashDecodeSingle
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     if device.supports_device_feature(DeviceFeature::Subgroups)
-        && let Ok(pipeline) = try_cached_pipeline(
+        && let Ok(pipeline) = try_cached_pipeline_with_layout(
             device,
             (marker, TypeId::of::<T>(), d_cap_u32 * 2 + 1),
             "hephaestus-flash-decode-sg",
+            bgl,
             || flash_decode_stage1_shader::<T>(d_cap, is_paged, is_split, true),
         )
     {
         return pipeline;
     }
-    cached_pipeline(
+    cached_pipeline_with_layout(
         device,
         (marker, TypeId::of::<T>(), d_cap_u32 * 2),
         "hephaestus-flash-decode",
+        bgl,
         || flash_decode_stage1_shader::<T>(d_cap, is_paged, is_split, false),
     )
 }
@@ -480,48 +489,41 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
 
     if !is_split {
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-        let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 6]> =
-            smallvec::SmallVec::new();
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: meta_binding.as_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 1,
-            resource: q.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: k.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 3,
-            resource: v.buffer.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 4,
-            resource: out.buffer.as_entire_binding(),
-        });
-        if let Some(bt) = block_indices {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 5,
-                resource: bt.buffer.as_entire_binding(),
-            });
-        }
-        let bg1 = device
-            .inner()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hephaestus-flash-decode-single"),
-                layout: &p1.get_bind_group_layout(0),
-                entries: &entries,
-            });
-        drop(entries);
+        let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+        let bg1 = if let Some(bt) = block_indices {
+            device.cached_dynamic_bind_group(
+                DynamicLayoutKind::FlashDecodePaged,
+                "hephaestus-flash-decode-single",
+                &[
+                    (u_buf, u_size),
+                    (&q.buffer, None),
+                    (&k.buffer, None),
+                    (&v.buffer, None),
+                    (&out.buffer, None),
+                    (&bt.buffer, None),
+                ],
+                cacheable,
+            )
+        } else {
+            device.cached_dynamic_bind_group(
+                DynamicLayoutKind::FlashDecodeSingle,
+                "hephaestus-flash-decode-single",
+                &[
+                    (u_buf, u_size),
+                    (&q.buffer, None),
+                    (&k.buffer, None),
+                    (&v.buffer, None),
+                    (&out.buffer, None),
+                ],
+                cacheable,
+            )
+        };
         return device.submit_pass_or_batch_retained(
             "hephaestus-flash-decode-single",
             meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&p1);
-                pass.set_bind_group(0, &bg1, &[]);
+                pass.set_bind_group(0, &bg1, &[u_off]);
                 pass.dispatch_workgroups(1, meta.n_q, batch_u32);
             },
         );
@@ -548,7 +550,8 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     let partials = device.alloc_uninitialized::<f32>(partial_len)?;
 
     let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
-    let p2 = cached_pipeline(
+    let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
+    let p2 = cached_pipeline_with_layout(
         device,
         (
             TypeId::of::<FlashDecodeMergeKernel>(),
@@ -556,76 +559,61 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
             d_cap_u32,
         ),
         "hephaestus-flash-decode-merge",
+        merge_bgl,
         || flash_decode_merge_shader::<T>(d_cap),
     );
 
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 6]> = smallvec::SmallVec::new();
-    entries.push(wgpu::BindGroupEntry {
-        binding: 0,
-        resource: meta_binding.as_binding(),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: 1,
-        resource: q.buffer.as_entire_binding(),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: 2,
-        resource: k.buffer.as_entire_binding(),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: 3,
-        resource: v.buffer.as_entire_binding(),
-    });
-    entries.push(wgpu::BindGroupEntry {
-        binding: 4,
-        resource: partials.buffer.as_entire_binding(),
-    });
-    if let Some(bt) = block_indices {
-        entries.push(wgpu::BindGroupEntry {
-            binding: 5,
-            resource: bt.buffer.as_entire_binding(),
-        });
-    }
-    let bg1 = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-flash-decode-split"),
-            layout: &p1.get_bind_group_layout(0),
-            entries: &entries,
-        });
-    drop(entries);
-
-    let bg2 = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-flash-decode-merge"),
-            layout: &p2.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_binding.as_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: partials.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out.buffer.as_entire_binding(),
-                },
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bg1 = if let Some(bt) = block_indices {
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::FlashDecodePaged,
+            "hephaestus-flash-decode-split",
+            &[
+                (u_buf, u_size),
+                (&q.buffer, None),
+                (&k.buffer, None),
+                (&v.buffer, None),
+                (&partials.buffer, None),
+                (&bt.buffer, None),
             ],
-        });
+            cacheable,
+        )
+    } else {
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::FlashDecodeSingle,
+            "hephaestus-flash-decode-split",
+            &[
+                (u_buf, u_size),
+                (&q.buffer, None),
+                (&k.buffer, None),
+                (&v.buffer, None),
+                (&partials.buffer, None),
+            ],
+            cacheable,
+        )
+    };
+
+    let bg2 = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::FlashDecodeMerge,
+        "hephaestus-flash-decode-merge",
+        &[
+            (u_buf, u_size),
+            (&partials.buffer, None),
+            (&out.buffer, None),
+        ],
+        cacheable,
+    );
 
     device.submit_pass_or_batch_retained(
         "hephaestus-flash-decode-splitk",
         meta_binding.into_retained(),
         |pass| {
             pass.set_pipeline(&p1);
-            pass.set_bind_group(0, &bg1, &[]);
+            pass.set_bind_group(0, &bg1, &[u_off]);
             pass.dispatch_workgroups(meta.num_splits, meta.n_q, batch_u32);
             pass.set_pipeline(&p2);
-            pass.set_bind_group(0, &bg2, &[]);
+            pass.set_bind_group(0, &bg2, &[u_off]);
             pass.dispatch_workgroups(meta.n_q, batch_u32, 1);
         },
     )

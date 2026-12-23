@@ -9,9 +9,10 @@ use hephaestus_core::{
 
 use crate::application::canary;
 use crate::application::elementwise::reject_unsupported_unary;
-use crate::application::pipeline::{try_cached_pipeline, workgroups, workgroups_2d};
+use crate::application::pipeline::{try_cached_pipeline_with_layout, workgroups, workgroups_2d};
 use crate::application::prepared::validate_buffer_owner;
 use crate::application::strided::{map_layout_err, pad_shape, pad_strides, to_u32, validate_out};
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
@@ -23,14 +24,19 @@ use super::shaders::{
     unary_shader,
 };
 use super::typed::SeamTypedExpr;
+use super::types::PreparedElementwise;
 use super::types::WgpuElementwiseOps;
-use super::types::{PreparedElementwise, SeamBinaryKernel, SeamScalarKernel, SeamUnaryKernel};
 use super::unary::prepare_unary_inner;
 use super::validate::validate_rank;
 
 struct ContigUnaryKernel<Op>(PhantomData<Op>);
 struct ContigBinaryKernel<Op>(PhantomData<Op>);
 struct ContigScalarKernel<Op>(PhantomData<Op>);
+// Dedicated markers so direct dynamic-layout strided pipelines never collide
+// in `pipeline_cache` with `PreparedElementwise`'s auto-derived static layouts.
+struct DirectStridedUnaryKernel<Op>(PhantomData<Op>);
+struct DirectStridedBinaryKernel<Op>(PhantomData<Op>);
+struct DirectStridedScalarKernel<Op>(PhantomData<Op>);
 
 #[inline]
 fn is_contig_zero_offset<const N: usize>(layout: &leto::Layout<N>) -> bool {
@@ -76,7 +82,8 @@ where
             _pad: [0; 3],
         };
         let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
-        let pipeline = try_cached_pipeline(
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemUnary);
+        let pipeline = try_cached_pipeline_with_layout(
             device,
             (
                 TypeId::of::<ContigUnaryKernel<Op>>(),
@@ -84,35 +91,27 @@ where
                 BlockWidth::DEFAULT.get(),
             ),
             "hephaestus-seam-unary-contig",
+            bgl,
             || contig_unary_shader::<T, Op>(BlockWidth::DEFAULT),
         )?;
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-        let bind_group = device
-            .inner()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hephaestus-seam-unary-contig"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: meta_binding.as_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: input.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: output.buffer.as_entire_binding(),
-                    },
-                ],
-            });
+        let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+        let bind_group = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::ElemUnary,
+            "hephaestus-seam-unary-contig",
+            &[
+                (u_buf, u_size),
+                (&input.buffer.buffer, None),
+                (&output.buffer.buffer, None),
+            ],
+            cacheable,
+        );
         return device.submit_pass_or_batch_retained(
             "hephaestus-seam-unary-contig",
             meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             },
         );
@@ -141,43 +140,36 @@ where
         ],
     };
     let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
-    let pipeline = try_cached_pipeline(
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemUnary);
+    let pipeline = try_cached_pipeline_with_layout(
         device,
         (
-            TypeId::of::<SeamUnaryKernel<Op>>(),
+            TypeId::of::<DirectStridedUnaryKernel<Op>>(),
             TypeId::of::<T>(),
             BlockWidth::DEFAULT.get(),
         ),
         "hephaestus-seam-unary",
+        bgl,
         || unary_shader::<T, Op>(BlockWidth::DEFAULT),
     )?;
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-seam-unary"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_binding.as_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: input.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output.buffer.as_entire_binding(),
-                },
-            ],
-        });
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::ElemUnary,
+        "hephaestus-seam-unary",
+        &[
+            (u_buf, u_size),
+            (&input.buffer.buffer, None),
+            (&output.buffer.buffer, None),
+        ],
+        cacheable,
+    );
     device.submit_pass_or_batch_retained(
         "hephaestus-seam-unary",
         meta_binding.into_retained(),
         |pass| {
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         },
     )
@@ -228,7 +220,8 @@ where
             _pad: [0; 3],
         };
         let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
-        let pipeline = try_cached_pipeline(
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemBinary);
+        let pipeline = try_cached_pipeline_with_layout(
             device,
             (
                 TypeId::of::<ContigBinaryKernel<Op>>(),
@@ -236,39 +229,28 @@ where
                 BlockWidth::DEFAULT.get(),
             ),
             "hephaestus-seam-binary-contig",
+            bgl,
             || contig_binary_shader::<T>(BlockWidth::DEFAULT, expr),
         )?;
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-        let bind_group = device
-            .inner()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hephaestus-seam-binary-contig"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: meta_binding.as_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: lhs.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: rhs.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: output.buffer.as_entire_binding(),
-                    },
-                ],
-            });
+        let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+        let bind_group = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::ElemBinary,
+            "hephaestus-seam-binary-contig",
+            &[
+                (u_buf, u_size),
+                (&lhs.buffer.buffer, None),
+                (&rhs.buffer.buffer, None),
+                (&output.buffer.buffer, None),
+            ],
+            cacheable,
+        );
         return device.submit_pass_or_batch_retained(
             "hephaestus-seam-binary-contig",
             meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             },
         );
@@ -304,47 +286,37 @@ where
         ],
     };
     let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
-    let pipeline = try_cached_pipeline(
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemBinary);
+    let pipeline = try_cached_pipeline_with_layout(
         device,
         (
-            TypeId::of::<SeamBinaryKernel<Op>>(),
+            TypeId::of::<DirectStridedBinaryKernel<Op>>(),
             TypeId::of::<T>(),
             BlockWidth::DEFAULT.get(),
         ),
         "hephaestus-seam-binary",
+        bgl,
         || binary_shader::<T>(BlockWidth::DEFAULT, expr),
     )?;
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-seam-binary"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_binding.as_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lhs.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: rhs.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: output.buffer.as_entire_binding(),
-                },
-            ],
-        });
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::ElemBinary,
+        "hephaestus-seam-binary",
+        &[
+            (u_buf, u_size),
+            (&lhs.buffer.buffer, None),
+            (&rhs.buffer.buffer, None),
+            (&output.buffer.buffer, None),
+        ],
+        cacheable,
+    );
     device.submit_pass_or_batch_retained(
         "hephaestus-seam-binary",
         meta_binding.into_retained(),
         |pass| {
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         },
     )
@@ -389,7 +361,8 @@ where
             _pad: [0; 3],
         };
         let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
-        let pipeline = try_cached_pipeline(
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemScalar);
+        let pipeline = try_cached_pipeline_with_layout(
             device,
             (
                 TypeId::of::<ContigScalarKernel<Op>>(),
@@ -397,35 +370,25 @@ where
                 BlockWidth::DEFAULT.get(),
             ),
             "hephaestus-seam-scalar-contig",
+            bgl,
             || contig_scalar_shader::<T, Op>(BlockWidth::DEFAULT),
         )?;
         let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
         let (meta_binding, scalar_binding) =
             device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), &scalar_bytes)?;
-        let bind_group = device
-            .inner()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hephaestus-seam-scalar-contig"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: meta_binding.as_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: input.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: scalar_binding.as_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: output.buffer.as_entire_binding(),
-                    },
-                ],
-            });
+        let (m_buf, m_size, m_off, m_cache) = meta_binding.dynamic_binding();
+        let (s_buf, s_size, s_off, s_cache) = scalar_binding.dynamic_binding();
+        let bind_group = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::ElemScalar,
+            "hephaestus-seam-scalar-contig",
+            &[
+                (m_buf, m_size),
+                (&input.buffer.buffer, None),
+                (s_buf, s_size),
+                (&output.buffer.buffer, None),
+            ],
+            m_cache && s_cache,
+        );
         return device.submit_pass_or_batch_retained(
             "hephaestus-seam-scalar-contig",
             [meta_binding.into_retained(), scalar_binding.into_retained()]
@@ -433,7 +396,7 @@ where
                 .flatten(),
             |pass| {
                 pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, &bind_group, &[m_off, s_off]);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             },
         );
@@ -462,43 +425,34 @@ where
         ],
     };
     let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
-    let pipeline = try_cached_pipeline(
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemScalar);
+    let pipeline = try_cached_pipeline_with_layout(
         device,
         (
-            TypeId::of::<SeamScalarKernel<Op>>(),
+            TypeId::of::<DirectStridedScalarKernel<Op>>(),
             TypeId::of::<T>(),
             BlockWidth::DEFAULT.get(),
         ),
         "hephaestus-seam-scalar",
+        bgl,
         || scalar_shader::<T, Op>(BlockWidth::DEFAULT),
     )?;
     let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
     let (meta_binding, scalar_binding) =
         device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), &scalar_bytes)?;
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-seam-scalar"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_binding.as_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: input.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: scalar_binding.as_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: output.buffer.as_entire_binding(),
-                },
-            ],
-        });
+    let (m_buf, m_size, m_off, m_cache) = meta_binding.dynamic_binding();
+    let (s_buf, s_size, s_off, s_cache) = scalar_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::ElemScalar,
+        "hephaestus-seam-scalar",
+        &[
+            (m_buf, m_size),
+            (&input.buffer.buffer, None),
+            (s_buf, s_size),
+            (&output.buffer.buffer, None),
+        ],
+        m_cache && s_cache,
+    );
     device.submit_pass_or_batch_retained(
         "hephaestus-seam-scalar",
         [meta_binding.into_retained(), scalar_binding.into_retained()]
@@ -506,7 +460,7 @@ where
             .flatten(),
         |pass| {
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, &bind_group, &[m_off, s_off]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         },
     )
