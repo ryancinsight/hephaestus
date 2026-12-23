@@ -2,7 +2,8 @@
 
 use eunomia::F16;
 use hephaestus_core::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+    FlashAttentionDecodeOps, FlashDecodeConfig, QuestSelectConfig, Result, RmsNormOps,
+    RotaryEmbeddingOps, SwiGluOps,
 };
 use hephaestus_wgpu::{
     WgpuFlashAttentionDecodeOps, WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps,
@@ -239,6 +240,25 @@ macro_rules! impl_metal_llm_ops {
                         total_paged_tokens,
                         tail_stride,
                         tail_len,
+                    )
+                }
+
+                fn quest_select_blocks_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k_min: &MetalBuffer<$ty>,
+                    k_max: &MetalBuffer<$ty>,
+                    out_indices: &MetalBuffer<u32>,
+                    cfg: QuestSelectConfig,
+                ) -> Result<()> {
+                    self.inner.quest_select_blocks_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &k_min.inner,
+                        &k_max.inner,
+                        &out_indices.inner,
+                        cfg,
                     )
                 }
             }

@@ -87,6 +87,10 @@ pub(crate) enum DynamicLayoutKind {
     ElemBinary = 15,
     /// `[dyn_uniform, ro, dyn_uniform, rw]` for direct scalar elementwise (contig and strided).
     ElemScalar = 16,
+    /// `[dyn_uniform, ro, ro, ro, rw]` for fused Quest block selection and Stage 1.
+    QuestSelectFused = 17,
+    /// `[dyn_uniform, ro, rw]` for 2-stage Quest block selection Stage 2.
+    QuestSelectStage2 = 18,
 }
 
 /// Deduplicated canonical binding schemas shared by [`DynamicLayoutKind`] variants.
@@ -169,9 +173,11 @@ impl DynamicLayoutKind {
             Self::Matmul => CanonicalLayoutKind::Matmul,
             Self::RmsNorm | Self::SwiGluNone | Self::ElemBinary => CanonicalLayoutKind::DynRoRoRw,
             Self::RmsNormInPlace | Self::SwiGluGate => CanonicalLayoutKind::DynRwRo,
-            Self::Rope | Self::FlashDecodeSingle => CanonicalLayoutKind::DynRoRoRoRw,
+            Self::Rope | Self::FlashDecodeSingle | Self::QuestSelectFused => {
+                CanonicalLayoutKind::DynRoRoRoRw
+            }
             Self::RopeInPlace => CanonicalLayoutKind::DynRwRoRo,
-            Self::SwiGluUp | Self::FlashDecodeMerge | Self::ElemUnary => {
+            Self::SwiGluUp | Self::FlashDecodeMerge | Self::ElemUnary | Self::QuestSelectStage2 => {
                 CanonicalLayoutKind::DynRoRw
             }
             Self::SwiGluBoth => CanonicalLayoutKind::DynRw,
@@ -675,6 +681,16 @@ mod tests {
                 DynamicLayoutKind::ElemScalar,
                 CanonicalLayoutKind::DynRoDynRw,
                 &[DynUniform, Ro, DynUniform, Rw],
+            ),
+            (
+                DynamicLayoutKind::QuestSelectFused,
+                CanonicalLayoutKind::DynRoRoRoRw,
+                &[DynUniform, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::QuestSelectStage2,
+                CanonicalLayoutKind::DynRoRw,
+                &[DynUniform, Ro, Rw],
             ),
         ];
         let mut seen = [false; CANONICAL_LAYOUT_COUNT];

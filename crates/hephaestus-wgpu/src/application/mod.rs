@@ -70,6 +70,8 @@ pub mod pad_seam;
 /// Runtime-parameter unary elementwise dispatch.
 pub mod parameterized_elementwise;
 pub(crate) mod prepared;
+/// Device-neutral fused GPU Quest block-selection seam helpers.
+pub(crate) mod quest_select_seam;
 /// Seeded host-delegated PRNG initializers.
 pub mod random;
 /// Device-neutral seeded random initialization seam.

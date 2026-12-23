@@ -15,9 +15,9 @@ use std::any::TypeId;
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
     ComputeDevice, DeviceBuffer, DeviceFeature, DialectScalar, FlashAttentionDecodeOps,
-    FlashDecodeConfig, HephaestusError, Result, Wgsl, validate_flash_decode_config,
-    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
-    validate_flash_decode_two_tier_config,
+    FlashDecodeConfig, HephaestusError, QuestSelectConfig, Result, Wgsl,
+    validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
 };
 
 use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
@@ -1507,6 +1507,25 @@ macro_rules! impl_wgpu_flash_decode {
                         total_paged_tokens,
                         tail_stride,
                         tail_len,
+                    )
+                }
+
+                fn quest_select_blocks_into(
+                    &self,
+                    device: &WgpuDevice,
+                    q: &WgpuBuffer<$ty>,
+                    k_min: &WgpuBuffer<$ty>,
+                    k_max: &WgpuBuffer<$ty>,
+                    out_indices: &WgpuBuffer<u32>,
+                    cfg: QuestSelectConfig,
+                ) -> Result<()> {
+                    crate::application::quest_select_seam::dispatch_quest_select_blocks(
+                        device,
+                        q,
+                        k_min,
+                        k_max,
+                        out_indices,
+                        cfg,
                     )
                 }
             }
