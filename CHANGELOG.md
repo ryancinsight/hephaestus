@@ -1,5 +1,13 @@
 # Changelog
 
+## [hephaestus-wgpu 0.40.1] - 2026-12-23
+
+### Performance
+
+- [patch] Add `BatchUniformArena` to coalesce transient per-dispatch uniform writes inside active `begin_batch()` / `with_batch()` scopes into a single host staging buffer uploaded via one `queue.write_buffer()` call per batch flush, avoiding `wgpu-core 30.0.2` Metal per-write staging buffer and blit-overlap tracker saturation during LLM decode.
+- [patch] Add a 4-buffer pooled `UNIFORM | COPY_DST` arena (`512 KiB` per buffer, cleared in `clear_transient_pools()` and OOM retry), `UniformBinding::{Pooled, Arena}`, `WgpuDevice::stage_uniform`, and atomic `WgpuDevice::stage_uniform_pair` with overflow auto-flush strictly releasing the batch mutex before `queue.write_buffer` + `queue.submit` and recycling strictly after `queue.submit()` returns.
+- [patch] Route hot batched dispatchers through `stage_uniform` / `stage_uniform_pair` with zero shader or `BindGroupLayout` changes (`linalg/{dispatch, matmul}`, `llm_seam`, `flash_decode_seam`, `arg_reduce_seam`, `cat_seam`, `embedding_seam`, `elementwise_seam/ops`, and `reduction/dispatch`); `Prepared*` structs retain `PooledBuffer` / `Arc<PooledBuffer>` and `kron.rs` retains `upload_binary_op_layouts`.
+
 ## [0.42.0] - 2026-12-23
 
 `hephaestus-core` 0.42.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.40.0, `hephaestus-host` 0.39.0.

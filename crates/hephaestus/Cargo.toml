@@ -30,7 +30,7 @@ hephaestus-core = { path = "../hephaestus-core", version = "0.42.0", default-fea
 # so `cuda`/`rocm` -- which need a vendor toolkit present at build time -- are
 # never pulled in by default. Runtime backend selection still probes the actual
 # machine; these features govern what is compiled in, not what is chosen.
-hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.40.0", default-features = false, optional = true }
+hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.40.1", default-features = false, optional = true }
 hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.40.0", default-features = false, optional = true }
 hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.40.0", default-features = false, optional = true }
 hephaestus-metal = { path = "../hephaestus-metal", version = "0.40.0", default-features = false, optional = true }
