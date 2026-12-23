@@ -1042,6 +1042,79 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
         assert_eq!(after_splitk.misses, before_splitk.misses);
     }
 
+    // 4b. Inside with_batch: repeated fused Quest hits BindGroupCache, and
+    // 2-stage fallback (middle_avail = 1028 > 1024) must NOT pollute it.
+    {
+        use hephaestus_core::{FlashAttentionDecodeOps, QuestSelectConfig};
+        use hephaestus_wgpu::WgpuFlashAttentionDecodeOps;
+
+        let fused_cfg = QuestSelectConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 8,
+            num_blocks: 12,
+            top_k_blocks: 3,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: true,
+        };
+        let q = device.upload(&[0.25_f32; 2 * 8]).expect("quest q");
+        let k_min = device.upload(&[-0.1_f32; 12 * 8]).expect("quest kmin");
+        let k_max = device.upload(&[0.5_f32; 12 * 8]).expect("quest kmax");
+        let out = device
+            .alloc_uninitialized::<u32>(fused_cfg.blocks_per_head())
+            .expect("quest out");
+
+        let before_quest_fused = device.bind_group_cache_stats();
+        device
+            .with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps
+                    .quest_select_blocks_into(dev, &q, &k_min, &k_max, &out, fused_cfg)?;
+                WgpuFlashAttentionDecodeOps
+                    .quest_select_blocks_into(dev, &q, &k_min, &k_max, &out, fused_cfg)?;
+                Ok(())
+            })
+            .expect("batched fused quest");
+        let after_quest_fused = device.bind_group_cache_stats();
+        assert!(
+            after_quest_fused.hits > before_quest_fused.hits,
+            "expected fused Quest cache hit: before={before_quest_fused:?} after={after_quest_fused:?}"
+        );
+
+        let twostage_cfg = QuestSelectConfig {
+            num_blocks: 1030,
+            top_k_blocks: 4,
+            ..fused_cfg
+        };
+        let k_min_big = device
+            .upload(&vec![-0.1_f32; 1030 * 8])
+            .expect("quest kmin big");
+        let k_max_big = device
+            .upload(&vec![0.5_f32; 1030 * 8])
+            .expect("quest kmax big");
+        let out_big = device
+            .alloc_uninitialized::<u32>(twostage_cfg.blocks_per_head())
+            .expect("quest out big");
+        let before_quest_2s = device.bind_group_cache_stats();
+        device
+            .with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps.quest_select_blocks_into(
+                    dev,
+                    &q,
+                    &k_min_big,
+                    &k_max_big,
+                    &out_big,
+                    twostage_cfg,
+                )
+            })
+            .expect("batched 2stage quest");
+        let after_quest_2s = device.bind_group_cache_stats();
+        assert_eq!(after_quest_2s.entries, before_quest_2s.entries);
+        assert_eq!(after_quest_2s.hits, before_quest_2s.hits);
+        assert_eq!(after_quest_2s.misses, before_quest_2s.misses);
+    }
+
     // 5. Both drain_storage_pool() and clear_transient_pools() clear the cache.
     assert!(device.bind_group_cache_stats().entries > 0);
     device.drain_storage_pool();

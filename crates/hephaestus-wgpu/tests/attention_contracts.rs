@@ -537,3 +537,501 @@ pub(super) fn flash_decode_two_tier_and_paged_tail_parity() {
         }
     }
 }
+
+fn quest_ref_f64(
+    q: &[f32],
+    k_min: &[f32],
+    k_max: &[f32],
+    cfg: hephaestus_core::QuestSelectConfig,
+) -> Vec<u32> {
+    let bph = cfg.blocks_per_head();
+    let bh = cfg.batch * cfg.n_kv;
+    let mut out = vec![0_u32; bh * bph];
+    if bh == 0 || bph == 0 || cfg.d_head == 0 {
+        return out;
+    }
+    let sink_end = cfg.num_sink_blocks.min(cfg.num_blocks);
+    let recent_start = cfg
+        .num_blocks
+        .saturating_sub(cfg.num_recent_blocks)
+        .max(sink_end);
+    let middle_avail = recent_start - sink_end;
+    let middle_pick = cfg.top_k_blocks.min(middle_avail);
+    let n_rep = cfg.n_q / cfg.n_kv;
+
+    let max_nan = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else if a >= b {
+            a
+        } else {
+            b
+        }
+    };
+    let score_cmp = |a: (f64, usize), b: (f64, usize)| -> core::cmp::Ordering {
+        match (a.0.is_nan(), b.0.is_nan()) {
+            (true, true) => a.1.cmp(&b.1),
+            (true, false) => core::cmp::Ordering::Greater,
+            (false, true) => core::cmp::Ordering::Less,
+            (false, false) => {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(core::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            }
+        }
+    };
+
+    if middle_pick == 0 || middle_pick == middle_avail {
+        for g in 0..bh {
+            let base = g * bph;
+            for blk in 0..sink_end {
+                out[base + blk] = u32::try_from(blk).expect("u32");
+            }
+            for mi in 0..middle_pick {
+                out[base + sink_end + mi] = u32::try_from(sink_end + mi).expect("u32");
+            }
+            for ri in recent_start..cfg.num_blocks {
+                out[base + sink_end + middle_pick + (ri - recent_start)] =
+                    u32::try_from(ri).expect("u32");
+            }
+        }
+        return out;
+    }
+
+    let score_bh = |g: usize, blk: usize| -> f64 {
+        let b = g / cfg.n_kv;
+        let kv_head = g % cfg.n_kv;
+        let k_base = (g * cfg.num_blocks + blk) * cfg.d_head;
+        let mut best_rep = f64::NEG_INFINITY;
+        for r in 0..n_rep {
+            let q_head = kv_head * n_rep + r;
+            let q_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let mut dot = 0.0_f64;
+            for d in 0..cfg.d_head {
+                let qv = f64::from(q[q_base + d]);
+                dot += max_nan(
+                    qv * f64::from(k_min[k_base + d]),
+                    qv * f64::from(k_max[k_base + d]),
+                );
+            }
+            best_rep = if r == 0 { dot } else { max_nan(best_rep, dot) };
+        }
+        best_rep
+    };
+
+    if cfg.per_kv_head {
+        for g in 0..bh {
+            let mut ranked: Vec<(f64, usize)> = (sink_end..recent_start)
+                .map(|blk| (score_bh(g, blk), blk))
+                .collect();
+            ranked.sort_by(|&a, &b| score_cmp(a, b));
+            let mut picked: Vec<usize> = ranked.iter().take(middle_pick).map(|&(_, i)| i).collect();
+            picked.sort_unstable();
+            let base = g * bph;
+            for blk in 0..sink_end {
+                out[base + blk] = u32::try_from(blk).expect("u32");
+            }
+            for (mi, &blk) in picked.iter().enumerate() {
+                out[base + sink_end + mi] = u32::try_from(blk).expect("u32");
+            }
+            for ri in recent_start..cfg.num_blocks {
+                out[base + sink_end + middle_pick + (ri - recent_start)] =
+                    u32::try_from(ri).expect("u32");
+            }
+        }
+    } else {
+        let mut ranked: Vec<(f64, usize)> = (sink_end..recent_start)
+            .map(|blk| {
+                let mut total = 0.0_f64;
+                for g in 0..bh {
+                    total += score_bh(g, blk);
+                }
+                (total, blk)
+            })
+            .collect();
+        ranked.sort_by(|&a, &b| score_cmp(a, b));
+        let mut picked: Vec<usize> = ranked.iter().take(middle_pick).map(|&(_, i)| i).collect();
+        picked.sort_unstable();
+        for g in 0..bh {
+            let base = g * bph;
+            for blk in 0..sink_end {
+                out[base + blk] = u32::try_from(blk).expect("u32");
+            }
+            for (mi, &blk) in picked.iter().enumerate() {
+                out[base + sink_end + mi] = u32::try_from(blk).expect("u32");
+            }
+            for ri in recent_start..cfg.num_blocks {
+                out[base + sink_end + middle_pick + (ri - recent_start)] =
+                    u32::try_from(ri).expect("u32");
+            }
+        }
+    }
+    out
+}
+
+/// Live parity tests for zero-D2H fused & 2-stage GPU Quest block selection
+/// (`f32` and `F16`), covering Qwen3-0.6B shape, odd `d_head = 37`, tie-breaking,
+/// `NaN` below `-inf`, `middle_avail > 1024` 2-stage fallback, pinned fast paths,
+/// and aliasing rejection.
+pub(super) fn quest_select_blocks_parity_and_2stage_fallback() {
+    use eunomia::F16;
+    use hephaestus_core::{DeviceFeature, FlashAttentionDecodeOps, QuestSelectConfig};
+    use hephaestus_wgpu::WgpuFlashAttentionDecodeOps;
+
+    let Some(device) = super::device_or_skip() else {
+        return;
+    };
+    let has_f16 = device.supports_device_feature(DeviceFeature::ShaderF16);
+
+    let run_case = |cfg: QuestSelectConfig, use_ties: bool| {
+        let bph = cfg.blocks_per_head();
+        let q_len = cfg.batch * cfg.n_q * cfg.d_head;
+        let k_len = cfg.batch * cfg.n_kv * cfg.num_blocks * cfg.d_head;
+        let out_len = cfg.batch * cfg.n_kv * bph;
+
+        let q_f32: Vec<f32> = if use_ties {
+            vec![0.5_f32; q_len]
+        } else {
+            (0..q_len)
+                .map(|i| (((i * 37 + 11) % 23) as f32 - 11.0) * 0.125)
+                .collect()
+        };
+        let k_min_f32: Vec<f32> = if use_ties {
+            vec![1.0_f32; k_len]
+        } else {
+            (0..k_len)
+                .map(|i| (((i * 19 + 7) % 17) as f32 - 8.0) * 0.0625)
+                .collect()
+        };
+        let k_max_f32: Vec<f32> = if use_ties {
+            vec![1.0_f32; k_len]
+        } else {
+            k_min_f32
+                .iter()
+                .enumerate()
+                .map(|(i, &lo)| lo + (((i * 13 + 3) % 9) as f32) * 0.0625)
+                .collect()
+        };
+
+        // Exact f32 parity vs f64 reference.
+        let expected_f32 = quest_ref_f64(&q_f32, &k_min_f32, &k_max_f32, cfg);
+        let q_buf = device.upload(&q_f32).expect("q_buf");
+        let k_min_buf = device.upload(&k_min_f32).expect("k_min_buf");
+        let k_max_buf = device.upload(&k_max_f32).expect("k_max_buf");
+        let out_buf = device.alloc_zeroed::<u32>(out_len).expect("out_buf");
+        WgpuFlashAttentionDecodeOps
+            .quest_select_blocks_into(&device, &q_buf, &k_min_buf, &k_max_buf, &out_buf, cfg)
+            .expect("quest f32");
+        let got_f32 = device.download_owned(&out_buf).expect("dl quest f32");
+        assert_eq!(got_f32, expected_f32, "quest f32 mismatch for {cfg:?}");
+
+        // F16 parity using F16-quantized values for reference so ties match identically.
+        if has_f16 {
+            let q_16: Vec<F16> = q_f32.iter().copied().map(F16::from_f32).collect();
+            let k_min_16: Vec<F16> = k_min_f32.iter().copied().map(F16::from_f32).collect();
+            let k_max_16: Vec<F16> = k_max_f32.iter().copied().map(F16::from_f32).collect();
+            let q_16_f32: Vec<f32> = q_16.iter().map(|x| x.to_f32()).collect();
+            let k_min_16_f32: Vec<f32> = k_min_16.iter().map(|x| x.to_f32()).collect();
+            let k_max_16_f32: Vec<f32> = k_max_16.iter().map(|x| x.to_f32()).collect();
+            let expected_16 = quest_ref_f64(&q_16_f32, &k_min_16_f32, &k_max_16_f32, cfg);
+            let q16_buf = device.upload(&q_16).expect("q16_buf");
+            let kmin16_buf = device.upload(&k_min_16).expect("kmin16_buf");
+            let kmax16_buf = device.upload(&k_max_16).expect("kmax16_buf");
+            let out16_buf = device.alloc_zeroed::<u32>(out_len).expect("out16_buf");
+            WgpuFlashAttentionDecodeOps
+                .quest_select_blocks_into(
+                    &device,
+                    &q16_buf,
+                    &kmin16_buf,
+                    &kmax16_buf,
+                    &out16_buf,
+                    cfg,
+                )
+                .expect("quest f16");
+            let got_16 = device.download_owned(&out16_buf).expect("dl quest f16");
+            assert_eq!(got_16, expected_16, "quest f16 mismatch for {cfg:?}");
+        }
+    };
+
+    // 1. Qwen3-0.6B shape (batch=2, n_q=16, n_kv=8, d_head=128), both modes.
+    for per_kv_head in [false, true] {
+        run_case(
+            QuestSelectConfig {
+                batch: 2,
+                n_q: 16,
+                n_kv: 8,
+                d_head: 128,
+                num_blocks: 32,
+                top_k_blocks: 6,
+                num_sink_blocks: 2,
+                num_recent_blocks: 3,
+                per_kv_head,
+            },
+            false,
+        );
+    }
+
+    // 2. Non-multiple-of-32 head dim (d_head = 37), both modes.
+    for per_kv_head in [false, true] {
+        run_case(
+            QuestSelectConfig {
+                batch: 2,
+                n_q: 4,
+                n_kv: 2,
+                d_head: 37,
+                num_blocks: 24,
+                top_k_blocks: 5,
+                num_sink_blocks: 1,
+                num_recent_blocks: 2,
+                per_kv_head,
+            },
+            false,
+        );
+    }
+
+    // 3. Exact tie-breaking (lowest block index wins).
+    run_case(
+        QuestSelectConfig {
+            batch: 2,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 8,
+            num_blocks: 12,
+            top_k_blocks: 4,
+            num_sink_blocks: 2,
+            num_recent_blocks: 2,
+            per_kv_head: true,
+        },
+        true,
+    );
+
+    // 4. NaN ranks strictly below -inf (positive finite q = 1.0 so q * -inf == -inf, NOT NaN).
+    {
+        for per_kv_head in [true, false] {
+            let nan_cfg = QuestSelectConfig {
+                batch: if per_kv_head { 1 } else { 2 },
+                n_q: if per_kv_head { 2 } else { 4 },
+                n_kv: if per_kv_head { 1 } else { 2 },
+                d_head: 1,
+                num_blocks: 6,
+                top_k_blocks: 3,
+                num_sink_blocks: 1,
+                num_recent_blocks: 1,
+                per_kv_head,
+            };
+            let bh = nan_cfg.batch * nan_cfg.n_kv;
+            let q_nan = vec![1.0_f32; nan_cfg.batch * nan_cfg.n_q];
+            let mut k_min_nan = vec![0.0_f32; bh * 6];
+            let mut k_max_nan = vec![0.0_f32; bh * 6];
+            for g in 0..bh {
+                let base = g * 6;
+                k_min_nan[base + 3] = 1.0;
+                k_max_nan[base + 3] = 1.0;
+                k_min_nan[base + 4] = 2.0;
+                k_max_nan[base + 4] = 2.0;
+            }
+            // Middle block 1 = NaN, middle block 2 = -inf, blocks 3 & 4 finite.
+            // In per_kv_head = false, head 0 poisons global sum of block 1 -> NaN
+            // and block 2 -> -inf.
+            k_min_nan[1] = f32::NAN;
+            k_max_nan[1] = 100.0;
+            k_min_nan[2] = f32::NEG_INFINITY;
+            k_max_nan[2] = f32::NEG_INFINITY;
+
+            let expected: Vec<u32> = [0_u32, 2, 3, 4, 5].repeat(bh);
+            assert_eq!(
+                quest_ref_f64(&q_nan, &k_min_nan, &k_max_nan, nan_cfg),
+                expected
+            );
+
+            let q_b = device.upload(&q_nan).expect("q_nan");
+            let kmin_b = device.upload(&k_min_nan).expect("k_min_nan");
+            let kmax_b = device.upload(&k_max_nan).expect("k_max_nan");
+            let out_b = device.alloc_zeroed::<u32>(expected.len()).expect("out_nan");
+            WgpuFlashAttentionDecodeOps
+                .quest_select_blocks_into(&device, &q_b, &kmin_b, &kmax_b, &out_b, nan_cfg)
+                .expect("quest nan f32");
+            let got = device.download_owned(&out_b).expect("dl quest nan f32");
+            assert_eq!(
+                got, expected,
+                "NaN block 1 must be excluded and -inf block 2 included (per_kv_head={per_kv_head})"
+            );
+
+            if has_f16 {
+                let q16_b = device
+                    .upload(&q_nan.iter().copied().map(F16::from_f32).collect::<Vec<_>>())
+                    .expect("q_nan_16");
+                let kmin16_b = device
+                    .upload(
+                        &k_min_nan
+                            .iter()
+                            .copied()
+                            .map(F16::from_f32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .expect("kmin_nan_16");
+                let kmax16_b = device
+                    .upload(
+                        &k_max_nan
+                            .iter()
+                            .copied()
+                            .map(F16::from_f32)
+                            .collect::<Vec<_>>(),
+                    )
+                    .expect("kmax_nan_16");
+                let out16_b = device
+                    .alloc_zeroed::<u32>(expected.len())
+                    .expect("out_nan_16");
+                WgpuFlashAttentionDecodeOps
+                    .quest_select_blocks_into(
+                        &device, &q16_b, &kmin16_b, &kmax16_b, &out16_b, nan_cfg,
+                    )
+                    .expect("quest nan f16");
+                let got16 = device.download_owned(&out16_b).expect("dl quest nan f16");
+                assert_eq!(
+                    got16, expected,
+                    "F16 NaN block 1 must be excluded and -inf block 2 included (per_kv_head={per_kv_head})"
+                );
+            }
+        }
+    }
+
+    // 4b. -0.0 vs +0.0 tie-breaking, all-NaN, and all--inf tie-breaking (lowest index wins).
+    {
+        let edge_cfg = QuestSelectConfig {
+            batch: 1,
+            n_q: 1,
+            n_kv: 1,
+            d_head: 1,
+            num_blocks: 6,
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: true,
+        };
+        let q_b = device.upload(&[1.0_f32]).expect("q_edge");
+        for (label, k_vals) in [
+            ("-0.0 vs +0.0 tie", vec![0.0_f32, 0.0, -0.0, -0.0, 0.0, 0.0]),
+            (
+                "all-NaN tie",
+                vec![0.0_f32, f32::NAN, f32::NAN, f32::NAN, f32::NAN, 0.0],
+            ),
+            (
+                "all--inf tie",
+                vec![
+                    0.0_f32,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    0.0,
+                ],
+            ),
+        ] {
+            let k_b = device.upload(&k_vals).expect("k_edge");
+            let out_b = device.alloc_zeroed::<u32>(4).expect("out_edge");
+            WgpuFlashAttentionDecodeOps
+                .quest_select_blocks_into(&device, &q_b, &k_b, &k_b, &out_b, edge_cfg)
+                .expect("quest edge");
+            assert_eq!(
+                device.download_owned(&out_b).expect("dl edge"),
+                vec![0_u32, 1, 2, 5],
+                "{label} must break ties by lowest block index"
+            );
+        }
+    }
+
+    // 5. Pinned fast paths: top_k = 0 and all_selected.
+    run_case(
+        QuestSelectConfig {
+            batch: 2,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 16,
+            num_blocks: 10,
+            top_k_blocks: 0,
+            num_sink_blocks: 2,
+            num_recent_blocks: 3,
+            per_kv_head: false,
+        },
+        false,
+    );
+    run_case(
+        QuestSelectConfig {
+            batch: 2,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 16,
+            num_blocks: 10,
+            top_k_blocks: 20,
+            num_sink_blocks: 2,
+            num_recent_blocks: 3,
+            per_kv_head: true,
+        },
+        false,
+    );
+
+    // 5b. Extra shape & boundary coverage: d_head = 256 (d_cap = 8),
+    // middle_avail = 1024 (exact fused/2-stage boundary), middle_pick = 1,
+    // sink_end = 0, num_recent_blocks = 0.
+    run_case(
+        QuestSelectConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 256,
+            num_blocks: 16,
+            top_k_blocks: 4,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: true,
+        },
+        false,
+    );
+    run_case(
+        QuestSelectConfig {
+            batch: 1,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 16,
+            num_blocks: 1026,
+            top_k_blocks: 4,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: true,
+        },
+        false,
+    );
+    run_case(
+        QuestSelectConfig {
+            batch: 2,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 32,
+            num_blocks: 10,
+            top_k_blocks: 1,
+            num_sink_blocks: 0,
+            num_recent_blocks: 0,
+            per_kv_head: false,
+        },
+        false,
+    );
+
+    // 6. 2-stage fallback (middle_avail = 1028 > 1024), both modes.
+    for per_kv_head in [false, true] {
+        run_case(
+            QuestSelectConfig {
+                batch: 1,
+                n_q: 4,
+                n_kv: 2,
+                d_head: 16,
+                num_blocks: 1030,
+                top_k_blocks: 4,
+                num_sink_blocks: 1,
+                num_recent_blocks: 1,
+                per_kv_head,
+            },
+            false,
+        );
+    }
+}

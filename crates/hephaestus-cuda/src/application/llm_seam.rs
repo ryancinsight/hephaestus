@@ -7,10 +7,11 @@ use std::any::TypeId;
 use eunomia::{F16, Pod};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
-    HephaestusError, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
+    HephaestusError, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
     validate_flash_decode_config, validate_flash_decode_paged_config,
     validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
+    validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
 };
 
 use crate::application::pipeline::{
@@ -610,6 +611,163 @@ fn flash_decode_two_tier_fallback<T: Pod>(
     device.write_buffer(out, &out_host)
 }
 
+fn quest_score_cmp(a_score: f64, a_idx: usize, b_score: f64, b_idx: usize) -> core::cmp::Ordering {
+    match (a_score.is_nan(), b_score.is_nan()) {
+        (true, true) => a_idx.cmp(&b_idx),
+        (true, false) => core::cmp::Ordering::Greater,
+        (false, true) => core::cmp::Ordering::Less,
+        (false, false) => b_score
+            .partial_cmp(&a_score)
+            .unwrap_or(core::cmp::Ordering::Equal)
+            .then_with(|| a_idx.cmp(&b_idx)),
+    }
+}
+
+fn quest_max_nan_prop(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        0.0
+    } else if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+fn quest_select_blocks_fallback<T: Pod>(
+    device: &CudaDevice,
+    q: &CudaBuffer<T>,
+    k_min: &CudaBuffer<T>,
+    k_max: &CudaBuffer<T>,
+    out_indices: &CudaBuffer<u32>,
+    cfg: QuestSelectConfig,
+    to_f32: fn(T) -> f32,
+) -> Result<()> {
+    let blocks_per_head =
+        validate_quest_select_config(q.len(), k_min.len(), k_max.len(), out_indices.len(), cfg)?;
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 || blocks_per_head == 0 {
+        return Ok(());
+    }
+
+    let sink_end = cfg.num_sink_blocks.min(cfg.num_blocks);
+    let recent_start = cfg
+        .num_blocks
+        .saturating_sub(cfg.num_recent_blocks)
+        .max(sink_end);
+    let middle_avail = recent_start - sink_end;
+    let middle_pick = cfg.top_k_blocks.min(middle_avail);
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let bh = cfg.batch * cfg.n_kv;
+
+    let mut results = vec![0_u32; out_indices.len()];
+    let to_u32_idx = |idx: usize| -> Result<u32> { to_u32(idx, "quest_select block index") };
+
+    if middle_pick == 0 || middle_pick == middle_avail {
+        for g in 0..bh {
+            let base = g * blocks_per_head;
+            for blk in 0..sink_end {
+                results[base + blk] = to_u32_idx(blk)?;
+            }
+            for mi in 0..middle_pick {
+                results[base + sink_end + mi] = to_u32_idx(sink_end + mi)?;
+            }
+            for ri in recent_start..cfg.num_blocks {
+                results[base + sink_end + middle_pick + (ri - recent_start)] = to_u32_idx(ri)?;
+            }
+        }
+        return device.write_buffer(out_indices, &results);
+    }
+
+    let q_vals: Vec<f64> = device
+        .download_owned(q)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let k_min_vals: Vec<f64> = device
+        .download_owned(k_min)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let k_max_vals: Vec<f64> = device
+        .download_owned(k_max)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+
+    let score_block_head = |g: usize, blk: usize| -> f64 {
+        let b = g / cfg.n_kv;
+        let kv_head = g % cfg.n_kv;
+        let k_base = (g * cfg.num_blocks + blk) * cfg.d_head;
+        let mut best_rep = f64::NEG_INFINITY;
+        for r in 0..n_rep {
+            let q_head = kv_head * n_rep + r;
+            let q_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let mut dot = 0.0_f64;
+            for d in 0..cfg.d_head {
+                let qv = q_vals[q_base + d];
+                dot += quest_max_nan_prop(qv * k_min_vals[k_base + d], qv * k_max_vals[k_base + d]);
+            }
+            best_rep = if r == 0 {
+                dot
+            } else {
+                quest_max_nan_prop(best_rep, dot)
+            };
+        }
+        best_rep
+    };
+
+    let mut ranked: Vec<(f64, usize)> = Vec::with_capacity(middle_avail);
+    let mut picked: Vec<usize> = Vec::with_capacity(middle_pick);
+
+    if cfg.per_kv_head {
+        for g in 0..bh {
+            ranked.clear();
+            for blk in sink_end..recent_start {
+                ranked.push((score_block_head(g, blk), blk));
+            }
+            ranked.sort_by(|&(s1, i1), &(s2, i2)| quest_score_cmp(s1, i1, s2, i2));
+            picked.clear();
+            picked.extend(ranked.iter().take(middle_pick).map(|&(_, idx)| idx));
+            picked.sort_unstable();
+            let base = g * blocks_per_head;
+            for blk in 0..sink_end {
+                results[base + blk] = to_u32_idx(blk)?;
+            }
+            for (mi, &blk) in picked.iter().enumerate() {
+                results[base + sink_end + mi] = to_u32_idx(blk)?;
+            }
+            for ri in recent_start..cfg.num_blocks {
+                results[base + sink_end + middle_pick + (ri - recent_start)] = to_u32_idx(ri)?;
+            }
+        }
+    } else {
+        for blk in sink_end..recent_start {
+            let mut total = 0.0_f64;
+            for g in 0..bh {
+                total += score_block_head(g, blk);
+            }
+            ranked.push((total, blk));
+        }
+        ranked.sort_by(|&(s1, i1), &(s2, i2)| quest_score_cmp(s1, i1, s2, i2));
+        picked.extend(ranked.iter().take(middle_pick).map(|&(_, idx)| idx));
+        picked.sort_unstable();
+        for g in 0..bh {
+            let base = g * blocks_per_head;
+            for blk in 0..sink_end {
+                results[base + blk] = to_u32_idx(blk)?;
+            }
+            for (mi, &blk) in picked.iter().enumerate() {
+                results[base + sink_end + mi] = to_u32_idx(blk)?;
+            }
+            for ri in recent_start..cfg.num_blocks {
+                results[base + sink_end + middle_pick + (ri - recent_start)] = to_u32_idx(ri)?;
+            }
+        }
+    }
+    device.write_buffer(out_indices, &results)
+}
+
 macro_rules! impl_cuda_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -813,6 +971,18 @@ macro_rules! impl_cuda_flash_decode {
                         $to,
                         $from,
                     )
+                }
+
+                fn quest_select_blocks_into(
+                    &self,
+                    device: &CudaDevice,
+                    q: &CudaBuffer<$ty>,
+                    k_min: &CudaBuffer<$ty>,
+                    k_max: &CudaBuffer<$ty>,
+                    out_indices: &CudaBuffer<u32>,
+                    cfg: QuestSelectConfig,
+                ) -> Result<()> {
+                    quest_select_blocks_fallback(device, q, k_min, k_max, out_indices, cfg, $to)
                 }
             }
         )+

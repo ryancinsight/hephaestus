@@ -99,6 +99,46 @@ pub struct FlashDecodeConfig {
     pub num_sink_tokens: usize,
 }
 
+/// Configuration for GPU Quest sparse KV-block selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuestSelectConfig {
+    /// Batch size `B`.
+    pub batch: usize,
+    /// Number of query heads `n_q` (must be a positive multiple of `n_kv`).
+    pub n_q: usize,
+    /// Number of key/value heads `n_kv`.
+    pub n_kv: usize,
+    /// Head dimension `d_head` (`<= 256`).
+    pub d_head: usize,
+    /// Total number of logical KV blocks per `(batch, kv_head)`.
+    pub num_blocks: usize,
+    /// Maximum number of non-pinned middle blocks to select.
+    pub top_k_blocks: usize,
+    /// Number of leading sink blocks always retained.
+    pub num_sink_blocks: usize,
+    /// Number of trailing recent blocks always retained.
+    pub num_recent_blocks: usize,
+    /// When `true`, select blocks independently for each `(batch, kv_head)`.
+    /// When `false`, sum per-KV-head block scores across all `batch * n_kv`
+    /// heads and replicate the winning sorted block indices to every row.
+    pub per_kv_head: bool,
+}
+
+impl QuestSelectConfig {
+    /// Total number of block indices written per `(batch, kv_head)` row:
+    /// `sink_end + top_k_blocks.min(recent_start - sink_end) + (num_blocks - recent_start)`.
+    #[must_use]
+    pub fn blocks_per_head(&self) -> usize {
+        let sink_end = self.num_sink_blocks.min(self.num_blocks);
+        let recent_start = self
+            .num_blocks
+            .saturating_sub(self.num_recent_blocks)
+            .max(sink_end);
+        let middle_avail = recent_start - sink_end;
+        sink_end + self.top_k_blocks.min(middle_avail) + (self.num_blocks - recent_start)
+    }
+}
+
 /// Device-neutral fused Split-K Flash-Decoding seam with native GQA.
 ///
 /// Supports contiguous caches (full, sliding-window, and sink+window) via
@@ -239,6 +279,56 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
         Err(HephaestusError::Unsupported {
             message: format!(
                 "{} does not implement flash_decode_paged_two_tier_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Select top-`k` middle KV blocks under the Quest upper-bound score and
+    /// write sorted block indices into `out_indices` (`[B, n_kv, blocks_per_head]`).
+    ///
+    /// For each `(b, kv_head, block)` and query head `q_head = kv_head * n_rep + r`:
+    /// `rep_score = sum_d max(q[b, q_head, d] * k_min[b, kv_head, block, d],
+    ///                        q[b, q_head, d] * k_max[b, kv_head, block, d])`.
+    /// Per-head block score is `max_r rep_score` (propagating `NaN`). When
+    /// `cfg.per_kv_head` is `false`, scores are summed across all `B * n_kv`
+    /// heads and the resulting sorted index list is replicated to every row.
+    ///
+    /// Middle blocks `[sink_end..recent_start)` are ranked in strict descending
+    /// score order with ascending block-index tie-breaking; `NaN` scores rank
+    /// strictly below `-inf` and `-0.0` compares equal to `+0.0`. Each output
+    /// row is emitted sorted ascending as
+    /// `[0..sink_end) ++ sorted_middle ++ [recent_start..num_blocks)`.
+    ///
+    /// Accumulation uses `f32` on GPU backends (`wgpu`, `metal`) and `f64` on
+    /// snapshot backends (`host`, `cuda`, `rocm`).
+    ///
+    /// # Aliasing
+    ///
+    /// GPU backends (`wgpu`, `metal`) reject `out_indices` aliasing `q`,
+    /// `k_min`, or `k_max` with [`HephaestusError::InvalidConfiguration`].
+    /// Snapshot fallbacks (`host`, `cuda`, `rocm`) compute all indices into a
+    /// temporary host buffer before writing `out_indices`, so aliasing is
+    /// allowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes,
+    /// overflow, or unsupported output aliasing; [`HephaestusError::Unsupported`]
+    /// when a backend does not override this method.
+    fn quest_select_blocks_into(
+        &self,
+        device: &D,
+        q: &D::Buffer<T>,
+        k_min: &D::Buffer<T>,
+        k_max: &D::Buffer<T>,
+        out_indices: &D::Buffer<u32>,
+        cfg: QuestSelectConfig,
+    ) -> Result<()> {
+        let _ = (device, q, k_min, k_max, out_indices, cfg);
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement quest_select_blocks_into",
                 core::any::type_name::<Self>()
             ),
         })
@@ -712,6 +802,84 @@ pub fn validate_flash_decode_paged_two_tier_config(
     Ok(())
 }
 
+/// Validate [`FlashAttentionDecodeOps::quest_select_blocks_into`] buffer
+/// lengths and config, returning `cfg.blocks_per_head()`.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
+/// head dimension `> 256`, element count overflow, or buffer length mismatch.
+pub fn validate_quest_select_config(
+    q_len: usize,
+    k_min_len: usize,
+    k_max_len: usize,
+    out_len: usize,
+    cfg: QuestSelectConfig,
+) -> Result<usize> {
+    let blocks_per_head = cfg.blocks_per_head();
+    if cfg.batch == 0 || cfg.d_head == 0 {
+        return Ok(blocks_per_head);
+    }
+    if cfg.n_q == 0 && cfg.n_kv == 0 {
+        return Ok(blocks_per_head);
+    }
+    if cfg.n_kv == 0 || cfg.n_q == 0 || !cfg.n_q.is_multiple_of(cfg.n_kv) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quest_select requires positive n_q ({}) divisible by positive n_kv ({})",
+                cfg.n_q, cfg.n_kv
+            ),
+        });
+    }
+    if cfg.d_head > 256 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("quest_select d_head ({}) exceeds maximum 256", cfg.d_head),
+        });
+    }
+    let expected_q = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select q element count overflows usize".to_string(),
+        })?;
+    let expected_k = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(cfg.num_blocks))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select k_min/k_max element count overflows usize".to_string(),
+        })?;
+    let expected_out = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(blocks_per_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select out_indices element count overflows usize".to_string(),
+        })?;
+    if q_len != expected_q {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("quest_select q length mismatch: expected {expected_q}, got {q_len}"),
+        });
+    }
+    if k_min_len != expected_k || k_max_len != expected_k {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quest_select k_min/k_max length mismatch: expected {expected_k}, got k_min={k_min_len}, k_max={k_max_len}"
+            ),
+        });
+    }
+    if out_len != expected_out {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quest_select out_indices length mismatch: expected {expected_out}, got {out_len}"
+            ),
+        });
+    }
+    Ok(blocks_per_head)
+}
+
 /// Validate [`SwiGluOps::swiglu_into`] buffer lengths.
 ///
 /// # Errors
@@ -787,6 +955,69 @@ mod tests {
                 8, 32, 32, 2, 24, 24, 8, cfg, 2, 4, 7, 6, 7
             )
             .is_err()
+        );
+
+        let qcfg = QuestSelectConfig {
+            batch: 2,
+            n_q: 4,
+            n_kv: 2,
+            d_head: 8,
+            num_blocks: 10,
+            top_k_blocks: 3,
+            num_sink_blocks: 2,
+            num_recent_blocks: 2,
+            per_kv_head: true,
+        };
+        assert_eq!(qcfg.blocks_per_head(), 7);
+        assert_eq!(
+            validate_quest_select_config(64, 320, 320, 28, qcfg).expect("valid quest"),
+            7
+        );
+        assert!(validate_quest_select_config(63, 320, 320, 28, qcfg).is_err());
+        assert!(validate_quest_select_config(64, 319, 320, 28, qcfg).is_err());
+        assert!(validate_quest_select_config(64, 320, 320, 27, qcfg).is_err());
+        assert!(
+            validate_quest_select_config(
+                0,
+                0,
+                0,
+                0,
+                QuestSelectConfig {
+                    n_q: 0,
+                    n_kv: 0,
+                    ..qcfg
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_quest_select_config(0, 0, 0, 0, QuestSelectConfig { n_kv: 0, ..qcfg })
+                .is_err()
+        );
+        assert!(
+            validate_quest_select_config(
+                0,
+                0,
+                0,
+                0,
+                QuestSelectConfig {
+                    d_head: 257,
+                    ..qcfg
+                }
+            )
+            .is_err()
+        );
+        // Overlap between sink and recent clamps cleanly.
+        assert_eq!(
+            QuestSelectConfig {
+                num_blocks: 5,
+                num_sink_blocks: 4,
+                num_recent_blocks: 4,
+                top_k_blocks: 10,
+                ..qcfg
+            }
+            .blocks_per_head(),
+            5
         );
     }
 }

@@ -8,8 +8,8 @@
 //! `wgpu::BindGroup` eliminates per-dispatch `create_bind_group` driver calls
 //! while keeping zero `wgpu::Buffer::clone()` overhead on cache hits.
 //!
-//! Lock discipline: the cache mutex is never held across
-//! `wgpu::Device::create_bind_group` or across dropping evicted/racing entries.
+//! Lock discipline: shard mutexes are never held across
+//! `wgpu::Device::create_bind_group` or across dropping evicted/racing/drained entries.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -18,14 +18,20 @@ use std::sync::{Mutex, OnceLock};
 
 use super::device::WgpuDevice;
 
-const NUM_SETS: usize = 512;
-const NUM_WAYS: usize = 4;
+const NUM_SHARDS: usize = 8;
+const SHARD_SHIFT: u32 = NUM_SHARDS.trailing_zeros();
+const SETS_PER_SHARD: usize = 128;
+const NUM_WAYS: usize = 8;
 const MAX_SLOTS: usize = 8;
-const DYNAMIC_LAYOUT_COUNT: usize = 17;
+const CANONICAL_LAYOUT_COUNT: usize = 11;
+
+const _: () = assert!(NUM_SHARDS.is_power_of_two());
+const _: () = assert!(SETS_PER_SHARD.is_power_of_two());
+const _: () = assert!(NUM_WAYS == 8);
 
 /// Snapshot of [`WgpuDevice`]'s dynamic-offset bind-group cache telemetry.
 ///
-/// Cached bind groups retain strong `wgpu::Buffer` handles (up to 2,048 entries)
+/// Cached bind groups retain strong `wgpu::Buffer` handles (up to 8,192 entries)
 /// so repeated dispatches reusing the same slab and arena buffers avoid
 /// `create_bind_group` driver calls. Call
 /// [`WgpuDevice::clear_bind_group_cache`] at model or phase boundaries (in
@@ -82,16 +88,48 @@ pub(crate) enum DynamicLayoutKind {
     ElemBinary = 15,
     /// `[dyn_uniform, ro, dyn_uniform, rw]` for direct scalar elementwise (contig and strided).
     ElemScalar = 16,
+    /// `[dyn_uniform, ro, ro, ro, rw]` for fused Quest block selection and Stage 1.
+    QuestSelectFused = 17,
+    /// `[dyn_uniform, ro, rw]` for 2-stage Quest block selection Stage 2.
+    QuestSelectStage2 = 18,
 }
 
-#[derive(Clone, Copy)]
+/// Deduplicated canonical binding schemas shared by [`DynamicLayoutKind`] variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+enum CanonicalLayoutKind {
+    /// `[ro, ro, rw, dyn_uniform]` — matmul / GEMV / batched matmul.
+    Matmul = 0,
+    /// `[dyn_uniform, ro, ro, rw]` — RMSNorm, SwiGLU (no alias), binary elementwise.
+    DynRoRoRw = 1,
+    /// `[dyn_uniform, rw, ro]` — in-place RMSNorm, SwiGLU (gate alias).
+    DynRwRo = 2,
+    /// `[dyn_uniform, ro, ro, ro, rw]` — RoPE, Flash-Decoding single, Quest fused.
+    DynRoRoRoRw = 3,
+    /// `[dyn_uniform, rw, ro, ro]` — in-place RoPE.
+    DynRwRoRo = 4,
+    /// `[dyn_uniform, ro, rw]` — SwiGLU (up alias), Flash-Decoding merge, unary elementwise, Quest stage 2.
+    DynRoRw = 5,
+    /// `[dyn_uniform, rw]` — SwiGLU (both aliased).
+    DynRw = 6,
+    /// `[dyn_uniform, ro, ro, ro, rw, ro]` — Flash-Decoding paged single.
+    DynRoRoRoRwRo = 7,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, rw]` — Flash-Decoding two-tier single.
+    DynRo5Rw = 8,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, rw, ro]` — Flash-Decoding paged two-tier single.
+    DynRo5RwRo = 9,
+    /// `[dyn_uniform, ro, dyn_uniform, rw]` — scalar elementwise.
+    DynRoDynRw = 10,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotKind {
     Ro,
     Rw,
     DynUniform,
 }
 
-impl DynamicLayoutKind {
+impl CanonicalLayoutKind {
     const fn index(self) -> usize {
         self as usize
     }
@@ -99,22 +137,16 @@ impl DynamicLayoutKind {
     const fn label(self) -> &'static str {
         match self {
             Self::Matmul => "hephaestus-bgl-matmul",
-            Self::RmsNorm => "hephaestus-bgl-rms-norm",
-            Self::RmsNormInPlace => "hephaestus-bgl-rms-norm-inplace",
-            Self::Rope => "hephaestus-bgl-rope",
-            Self::RopeInPlace => "hephaestus-bgl-rope-inplace",
-            Self::SwiGluNone => "hephaestus-bgl-swiglu-none",
-            Self::SwiGluGate => "hephaestus-bgl-swiglu-gate",
-            Self::SwiGluUp => "hephaestus-bgl-swiglu-up",
-            Self::SwiGluBoth => "hephaestus-bgl-swiglu-both",
-            Self::FlashDecodeSingle => "hephaestus-bgl-flash-decode-single",
-            Self::FlashDecodePaged => "hephaestus-bgl-flash-decode-paged",
-            Self::FlashDecodeMerge => "hephaestus-bgl-flash-decode-merge",
-            Self::FlashDecodeTwoTier => "hephaestus-bgl-flash-decode-two-tier",
-            Self::FlashDecodePagedTwoTier => "hephaestus-bgl-flash-decode-paged-two-tier",
-            Self::ElemUnary => "hephaestus-bgl-elem-unary",
-            Self::ElemBinary => "hephaestus-bgl-elem-binary",
-            Self::ElemScalar => "hephaestus-bgl-elem-scalar",
+            Self::DynRoRoRw => "hephaestus-bgl-dyn-ro-ro-rw",
+            Self::DynRwRo => "hephaestus-bgl-dyn-rw-ro",
+            Self::DynRoRoRoRw => "hephaestus-bgl-dyn-ro-ro-ro-rw",
+            Self::DynRwRoRo => "hephaestus-bgl-dyn-rw-ro-ro",
+            Self::DynRoRw => "hephaestus-bgl-dyn-ro-rw",
+            Self::DynRw => "hephaestus-bgl-dyn-rw",
+            Self::DynRoRoRoRwRo => "hephaestus-bgl-dyn-ro-ro-ro-rw-ro",
+            Self::DynRo5Rw => "hephaestus-bgl-dyn-ro5-rw",
+            Self::DynRo5RwRo => "hephaestus-bgl-dyn-ro5-rw-ro",
+            Self::DynRoDynRw => "hephaestus-bgl-dyn-ro-dyn-rw",
         }
     }
 
@@ -122,21 +154,47 @@ impl DynamicLayoutKind {
         use SlotKind::{DynUniform, Ro, Rw};
         match self {
             Self::Matmul => &[Ro, Ro, Rw, DynUniform],
-            Self::RmsNorm | Self::SwiGluNone | Self::ElemBinary => &[DynUniform, Ro, Ro, Rw],
-            Self::RmsNormInPlace | Self::SwiGluGate => &[DynUniform, Rw, Ro],
-            Self::Rope | Self::FlashDecodeSingle => &[DynUniform, Ro, Ro, Ro, Rw],
-            Self::RopeInPlace => &[DynUniform, Rw, Ro, Ro],
-            Self::SwiGluUp | Self::FlashDecodeMerge | Self::ElemUnary => &[DynUniform, Ro, Rw],
-            Self::SwiGluBoth => &[DynUniform, Rw],
-            Self::FlashDecodePaged => &[DynUniform, Ro, Ro, Ro, Rw, Ro],
-            Self::FlashDecodeTwoTier => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw],
-            Self::FlashDecodePagedTwoTier => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Ro],
-            Self::ElemScalar => &[DynUniform, Ro, DynUniform, Rw],
+            Self::DynRoRoRw => &[DynUniform, Ro, Ro, Rw],
+            Self::DynRwRo => &[DynUniform, Rw, Ro],
+            Self::DynRoRoRoRw => &[DynUniform, Ro, Ro, Ro, Rw],
+            Self::DynRwRoRo => &[DynUniform, Rw, Ro, Ro],
+            Self::DynRoRw => &[DynUniform, Ro, Rw],
+            Self::DynRw => &[DynUniform, Rw],
+            Self::DynRoRoRoRwRo => &[DynUniform, Ro, Ro, Ro, Rw, Ro],
+            Self::DynRo5Rw => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw],
+            Self::DynRo5RwRo => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Ro],
+            Self::DynRoDynRw => &[DynUniform, Ro, DynUniform, Rw],
         }
     }
 }
 
-fn create_layout(device: &wgpu::Device, kind: DynamicLayoutKind) -> wgpu::BindGroupLayout {
+impl DynamicLayoutKind {
+    const fn canonical(self) -> CanonicalLayoutKind {
+        match self {
+            Self::Matmul => CanonicalLayoutKind::Matmul,
+            Self::RmsNorm | Self::SwiGluNone | Self::ElemBinary => CanonicalLayoutKind::DynRoRoRw,
+            Self::RmsNormInPlace | Self::SwiGluGate => CanonicalLayoutKind::DynRwRo,
+            Self::Rope | Self::FlashDecodeSingle | Self::QuestSelectFused => {
+                CanonicalLayoutKind::DynRoRoRoRw
+            }
+            Self::RopeInPlace => CanonicalLayoutKind::DynRwRoRo,
+            Self::SwiGluUp | Self::FlashDecodeMerge | Self::ElemUnary | Self::QuestSelectStage2 => {
+                CanonicalLayoutKind::DynRoRw
+            }
+            Self::SwiGluBoth => CanonicalLayoutKind::DynRw,
+            Self::FlashDecodePaged => CanonicalLayoutKind::DynRoRoRoRwRo,
+            Self::FlashDecodeTwoTier => CanonicalLayoutKind::DynRo5Rw,
+            Self::FlashDecodePagedTwoTier => CanonicalLayoutKind::DynRo5RwRo,
+            Self::ElemScalar => CanonicalLayoutKind::DynRoDynRw,
+        }
+    }
+
+    const fn schema(self) -> &'static [SlotKind] {
+        self.canonical().schema()
+    }
+}
+
+fn create_layout(device: &wgpu::Device, kind: CanonicalLayoutKind) -> wgpu::BindGroupLayout {
     let schema = kind.schema();
     let mut entries = [wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -181,14 +239,14 @@ fn create_layout(device: &wgpu::Device, kind: DynamicLayoutKind) -> wgpu::BindGr
 }
 
 struct CacheEntry {
-    layout: DynamicLayoutKind,
+    layout: CanonicalLayoutKind,
     len: u8,
     slots: [Option<(wgpu::Buffer, u64)>; MAX_SLOTS],
     bind_group: wgpu::BindGroup,
 }
 
 impl CacheEntry {
-    fn matches(&self, layout: DynamicLayoutKind, key: &[(&wgpu::Buffer, u64)]) -> bool {
+    fn matches(&self, layout: CanonicalLayoutKind, key: &[(&wgpu::Buffer, u64)]) -> bool {
         if self.layout != layout || usize::from(self.len) != key.len() {
             return false;
         }
@@ -202,10 +260,10 @@ impl CacheEntry {
     }
 }
 
-struct BindGroupCacheInner {
+struct BindGroupShard {
     sets: Vec<[Option<CacheEntry>; NUM_WAYS]>,
-    cursors: [u8; NUM_SETS],
-    ref_bits: [u8; NUM_SETS],
+    cursors: [u8; SETS_PER_SHARD],
+    ref_bits: [u8; SETS_PER_SHARD],
     generation: u64,
     hits: u64,
     misses: u64,
@@ -213,16 +271,16 @@ struct BindGroupCacheInner {
     entries: usize,
 }
 
-impl Default for BindGroupCacheInner {
+impl Default for BindGroupShard {
     fn default() -> Self {
-        let mut sets = Vec::with_capacity(NUM_SETS);
-        for _ in 0..NUM_SETS {
+        let mut sets = Vec::with_capacity(SETS_PER_SHARD);
+        for _ in 0..SETS_PER_SHARD {
             sets.push([const { None }; NUM_WAYS]);
         }
         Self {
             sets,
-            cursors: [0; NUM_SETS],
-            ref_bits: [0; NUM_SETS],
+            cursors: [0; SETS_PER_SHARD],
+            ref_bits: [0; SETS_PER_SHARD],
             generation: 0,
             hits: 0,
             misses: 0,
@@ -232,11 +290,42 @@ impl Default for BindGroupCacheInner {
     }
 }
 
-/// Fixed 512-set × 4-way cache of dynamic-uniform `wgpu::BindGroup`s plus
-/// per-device lazily initialized [`DynamicLayoutKind`] layouts.
+impl BindGroupShard {
+    /// Select a victim way in `set_idx` using 8-way second-chance CLOCK.
+    ///
+    /// Guaranteed to terminate in at most `NUM_WAYS + 1` (= 9) checks because
+    /// every iteration that does not break clears one set bit of `ref_bits`.
+    fn clock_select_victim(&mut self, set_idx: usize) -> usize {
+        let mut hand = usize::from(self.cursors[set_idx]);
+        let victim = loop {
+            let bit = 1_u8 << hand;
+            if (self.ref_bits[set_idx] & bit) == 0 {
+                break hand;
+            }
+            self.ref_bits[set_idx] &= !bit;
+            hand = (hand + 1) & 7;
+        };
+        self.cursors[set_idx] = u8::try_from((victim + 1) & 7).expect("invariant: victim < 8");
+        self.ref_bits[set_idx] |= 1_u8 << victim;
+        victim
+    }
+}
+
+#[inline]
+fn hash_to_shard_and_set(h: u64) -> (usize, usize) {
+    #[allow(clippy::cast_possible_truncation)]
+    let folded = (h ^ (h >> 32)) as usize;
+    let shard_idx = folded & (NUM_SHARDS - 1);
+    let set_idx = (folded >> SHARD_SHIFT) & (SETS_PER_SHARD - 1);
+    (shard_idx, set_idx)
+}
+
+/// Fixed 8-shard × 128-set × 8-way (8,192-entry) cache of dynamic-uniform
+/// `wgpu::BindGroup`s plus per-device lazily initialized deduplicated
+/// [`CanonicalLayoutKind`] layouts.
 pub(crate) struct BindGroupCache {
-    layouts: [OnceLock<wgpu::BindGroupLayout>; DYNAMIC_LAYOUT_COUNT],
-    inner: Mutex<BindGroupCacheInner>,
+    layouts: [OnceLock<wgpu::BindGroupLayout>; CANONICAL_LAYOUT_COUNT],
+    shards: [Mutex<BindGroupShard>; NUM_SHARDS],
 }
 
 impl core::fmt::Debug for BindGroupCache {
@@ -257,7 +346,7 @@ impl Default for BindGroupCache {
     }
 }
 
-fn hash_key(layout: DynamicLayoutKind, key: &[(&wgpu::Buffer, u64)]) -> u64 {
+fn hash_key(layout: CanonicalLayoutKind, key: &[(&wgpu::Buffer, u64)]) -> u64 {
     let mut hasher = DefaultHasher::new();
     layout.hash(&mut hasher);
     key.len().hash(&mut hasher);
@@ -301,8 +390,8 @@ impl BindGroupCache {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            layouts: [const { OnceLock::new() }; DYNAMIC_LAYOUT_COUNT],
-            inner: Mutex::new(BindGroupCacheInner::default()),
+            layouts: [const { OnceLock::new() }; CANONICAL_LAYOUT_COUNT],
+            shards: core::array::from_fn(|_| Mutex::new(BindGroupShard::default())),
         }
     }
 
@@ -311,43 +400,46 @@ impl BindGroupCache {
         device: &wgpu::Device,
         kind: DynamicLayoutKind,
     ) -> &wgpu::BindGroupLayout {
-        self.layouts[kind.index()].get_or_init(|| create_layout(device, kind))
+        let canonical = kind.canonical();
+        self.layouts[canonical.index()].get_or_init(|| create_layout(device, canonical))
     }
 
     pub(crate) fn stats(&self) -> BindGroupCacheStats {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        BindGroupCacheStats {
-            hits: inner.hits,
-            misses: inner.misses,
-            evictions: inner.evictions,
-            entries: inner.entries,
+        let mut total = BindGroupCacheStats::default();
+        for shard in &self.shards {
+            let inner = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            total.hits = total.hits.saturating_add(inner.hits);
+            total.misses = total.misses.saturating_add(inner.misses);
+            total.evictions = total.evictions.saturating_add(inner.evictions);
+            total.entries = total.entries.saturating_add(inner.entries);
         }
+        total
     }
 
     pub(crate) fn clear(&self) {
-        let drained = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut drained = Vec::with_capacity(inner.entries);
-            for set in &mut inner.sets {
-                for slot in set {
-                    if let Some(entry) = slot.take() {
-                        drained.push(entry);
+        for shard in &self.shards {
+            let drained = {
+                let mut inner = shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut local = Vec::with_capacity(inner.entries);
+                for set in &mut inner.sets {
+                    for slot in set {
+                        if let Some(entry) = slot.take() {
+                            local.push(entry);
+                        }
                     }
                 }
-            }
-            inner.cursors = [0; NUM_SETS];
-            inner.ref_bits = [0; NUM_SETS];
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.entries = 0;
-            drained
-        };
-        drop(drained);
+                inner.cursors = [0; SETS_PER_SHARD];
+                inner.ref_bits = [0; SETS_PER_SHARD];
+                inner.generation = inner.generation.wrapping_add(1);
+                inner.entries = 0;
+                local
+            };
+            drop(drained);
+        }
     }
 
     pub(crate) fn get_or_create(
@@ -361,7 +453,9 @@ impl BindGroupCache {
         debug_assert!(!bindings.is_empty() && bindings.len() <= MAX_SLOTS);
         debug_assert_eq!(bindings.len(), kind.schema().len());
 
-        let layout = self.layout(device, kind);
+        let canonical = kind.canonical();
+        let layout =
+            self.layouts[canonical.index()].get_or_init(|| create_layout(device, canonical));
         if !cacheable {
             return build_bind_group(device, layout, label, bindings);
         }
@@ -371,13 +465,11 @@ impl BindGroupCache {
             key_buf[idx] = (buf, size.map_or(0, NonZeroU64::get));
         }
         let key = &key_buf[..bindings.len()];
-        let h = hash_key(kind, key);
-        #[allow(clippy::cast_possible_truncation)]
-        let set_idx = ((h ^ (h >> 32)) as usize) & (NUM_SETS - 1);
+        let (shard_idx, set_idx) = hash_to_shard_and_set(hash_key(canonical, key));
+        let shard = &self.shards[shard_idx];
 
         let observed_gen = {
-            let mut inner = self
-                .inner
+            let mut inner = shard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((way, bg)) =
@@ -387,7 +479,7 @@ impl BindGroupCache {
                     .find_map(|(way, slot)| {
                         let entry = slot.as_ref()?;
                         entry
-                            .matches(kind, key)
+                            .matches(canonical, key)
                             .then(|| (way, entry.bind_group.clone()))
                     })
             {
@@ -405,22 +497,21 @@ impl BindGroupCache {
             slots[idx] = Some((buf.clone(), size));
         }
         let candidate = CacheEntry {
-            layout: kind,
+            layout: canonical,
             len: u8::try_from(bindings.len()).expect("invariant: bind group len <= MAX_SLOTS (8)"),
             slots,
             bind_group: bind_group.clone(),
         };
 
         let (winner, dropped) = {
-            let mut inner = self
-                .inner
+            let mut inner = shard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.generation == observed_gen {
                 let mut existing = None;
                 for (way, entry) in inner.sets[set_idx].iter().enumerate() {
                     if let Some(e) = entry
-                        && e.matches(kind, key)
+                        && e.matches(canonical, key)
                     {
                         existing = Some((way, e.bind_group.clone()));
                         break;
@@ -436,18 +527,7 @@ impl BindGroupCache {
                     inner.entries = inner.entries.saturating_add(1);
                     (bind_group, None)
                 } else {
-                    let mut hand = usize::from(inner.cursors[set_idx]);
-                    let victim = loop {
-                        let bit = 1_u8 << hand;
-                        if (inner.ref_bits[set_idx] & bit) == 0 {
-                            break hand;
-                        }
-                        inner.ref_bits[set_idx] &= !bit;
-                        hand = (hand + 1) & 3;
-                    };
-                    inner.cursors[set_idx] =
-                        u8::try_from((victim + 1) & 3).expect("invariant: victim < 4");
-                    inner.ref_bits[set_idx] |= 1_u8 << victim;
+                    let victim = inner.clock_select_victim(set_idx);
                     inner.evictions = inner.evictions.saturating_add(1);
                     let evicted = inner.sets[set_idx][victim].replace(candidate);
                     (bind_group, evicted)
@@ -490,7 +570,7 @@ impl WgpuDevice {
     /// Snapshot current telemetry counters for the dynamic-offset bind-group cache.
     ///
     /// Note: cached bind groups retain strong `wgpu::Buffer` handles (up to
-    /// 2,048 entries). Call [`Self::clear_bind_group_cache`] at model or phase
+    /// 8,192 entries). Call [`Self::clear_bind_group_cache`] at model or phase
     /// boundaries to release memory eagerly.
     #[must_use]
     #[inline]
@@ -508,5 +588,314 @@ impl WgpuDevice {
     #[inline]
     pub fn clear_bind_group_cache(&self) {
         self.bind_group_cache.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_layout_mapping_matches_every_dynamic_schema() {
+        use SlotKind::{DynUniform, Ro, Rw};
+        let cases: &[(DynamicLayoutKind, CanonicalLayoutKind, &[SlotKind])] = &[
+            (
+                DynamicLayoutKind::Matmul,
+                CanonicalLayoutKind::Matmul,
+                &[Ro, Ro, Rw, DynUniform],
+            ),
+            (
+                DynamicLayoutKind::RmsNorm,
+                CanonicalLayoutKind::DynRoRoRw,
+                &[DynUniform, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::SwiGluNone,
+                CanonicalLayoutKind::DynRoRoRw,
+                &[DynUniform, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::ElemBinary,
+                CanonicalLayoutKind::DynRoRoRw,
+                &[DynUniform, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::RmsNormInPlace,
+                CanonicalLayoutKind::DynRwRo,
+                &[DynUniform, Rw, Ro],
+            ),
+            (
+                DynamicLayoutKind::SwiGluGate,
+                CanonicalLayoutKind::DynRwRo,
+                &[DynUniform, Rw, Ro],
+            ),
+            (
+                DynamicLayoutKind::Rope,
+                CanonicalLayoutKind::DynRoRoRoRw,
+                &[DynUniform, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::FlashDecodeSingle,
+                CanonicalLayoutKind::DynRoRoRoRw,
+                &[DynUniform, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::RopeInPlace,
+                CanonicalLayoutKind::DynRwRoRo,
+                &[DynUniform, Rw, Ro, Ro],
+            ),
+            (
+                DynamicLayoutKind::SwiGluUp,
+                CanonicalLayoutKind::DynRoRw,
+                &[DynUniform, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::FlashDecodeMerge,
+                CanonicalLayoutKind::DynRoRw,
+                &[DynUniform, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::ElemUnary,
+                CanonicalLayoutKind::DynRoRw,
+                &[DynUniform, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::SwiGluBoth,
+                CanonicalLayoutKind::DynRw,
+                &[DynUniform, Rw],
+            ),
+            (
+                DynamicLayoutKind::FlashDecodePaged,
+                CanonicalLayoutKind::DynRoRoRoRwRo,
+                &[DynUniform, Ro, Ro, Ro, Rw, Ro],
+            ),
+            (
+                DynamicLayoutKind::FlashDecodeTwoTier,
+                CanonicalLayoutKind::DynRo5Rw,
+                &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::FlashDecodePagedTwoTier,
+                CanonicalLayoutKind::DynRo5RwRo,
+                &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Ro],
+            ),
+            (
+                DynamicLayoutKind::ElemScalar,
+                CanonicalLayoutKind::DynRoDynRw,
+                &[DynUniform, Ro, DynUniform, Rw],
+            ),
+            (
+                DynamicLayoutKind::QuestSelectFused,
+                CanonicalLayoutKind::DynRoRoRoRw,
+                &[DynUniform, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::QuestSelectStage2,
+                CanonicalLayoutKind::DynRoRw,
+                &[DynUniform, Ro, Rw],
+            ),
+        ];
+        let mut seen = [false; CANONICAL_LAYOUT_COUNT];
+        for &(dyn_kind, expected_canon, expected_schema) in cases {
+            assert_eq!(dyn_kind.canonical(), expected_canon, "{dyn_kind:?}");
+            assert_eq!(dyn_kind.schema(), expected_schema, "{dyn_kind:?}");
+            assert_eq!(
+                expected_canon.schema(),
+                expected_schema,
+                "{expected_canon:?}"
+            );
+            seen[expected_canon.index()] = true;
+        }
+        assert!(seen.iter().all(|&s| s), "all canonical layouts covered");
+    }
+
+    #[test]
+    fn clock_eviction_8way_and_clear_resets_all_shards() {
+        // Pure 8-way CLOCK verification without requiring GPU driver resources.
+        let mut shard = BindGroupShard::default();
+        let set_idx = 7_usize;
+        // All 8 ways initially unreferenced: hand starts at 0 and picks 0.
+        assert_eq!(shard.clock_select_victim(set_idx), 0);
+        assert_eq!(shard.cursors[set_idx], 1);
+        assert_eq!(shard.ref_bits[set_idx], 0b0000_0001);
+
+        // Set all 8 ways referenced except way 5: hand sweeps 1..4 clearing bits,
+        // stops at 5, sets bit 5, and advances cursor to 6.
+        shard.ref_bits[set_idx] = 0b1101_1111;
+        assert_eq!(shard.clock_select_victim(set_idx), 5);
+        assert_eq!(shard.cursors[set_idx], 6);
+        assert_eq!(shard.ref_bits[set_idx], 0b1110_0001);
+
+        // All 8 bits set: sweeps all 8 ways, clearing each, and evicts current hand (6).
+        shard.ref_bits[set_idx] = 0xFF;
+        assert_eq!(shard.clock_select_victim(set_idx), 6);
+        assert_eq!(shard.cursors[set_idx], 7);
+        assert_eq!(shard.ref_bits[set_idx], 0b0100_0000);
+
+        // Real cache test: 9 colliding keys in one set (8 fit, 9th evicts) and clear()
+        // resets all 8 shards & increments generation.
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-bgcache-8way-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let cache = BindGroupCache::new();
+        let uniform = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("u"),
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let ro_buf = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ro"),
+            size: 65_536,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let rw_buf = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rw"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let u_size = NonZeroU64::new(256);
+        let canonical = DynamicLayoutKind::ElemUnary.canonical();
+        // Find 9 distinct binding sizes on `ro_buf` whose keys collide into the
+        // exact same (shard, set) — zero driver buffer churn.
+        let target_bucket = hash_to_shard_and_set(hash_key(
+            canonical,
+            &[(&uniform, 256), (&ro_buf, 16), (&rw_buf, 0)],
+        ));
+        let mut colliding_sizes: Vec<u64> = Vec::with_capacity(9);
+        let mut probe_size = 16_u64;
+        while colliding_sizes.len() < 9 && probe_size <= 65_536 {
+            if hash_to_shard_and_set(hash_key(
+                canonical,
+                &[(&uniform, 256), (&ro_buf, probe_size), (&rw_buf, 0)],
+            )) == target_bucket
+            {
+                colliding_sizes.push(probe_size);
+            }
+            probe_size += 4;
+        }
+        assert_eq!(colliding_sizes.len(), 9, "found 9 colliding keys");
+
+        // First 8 fit with zero evictions.
+        for &sz in &colliding_sizes[..8] {
+            let _ = cache.get_or_create(
+                device.inner(),
+                DynamicLayoutKind::ElemUnary,
+                "test",
+                &[
+                    (&uniform, u_size),
+                    (&ro_buf, NonZeroU64::new(sz)),
+                    (&rw_buf, None),
+                ],
+                true,
+            );
+        }
+        let st8 = cache.stats();
+        assert_eq!(st8.entries, 8);
+        assert_eq!(st8.evictions, 0);
+
+        // Clear ref bit on way 2: 9th distinct key must evict non-referenced way 2.
+        {
+            let mut shard = cache.shards[target_bucket.0].lock().expect("lock");
+            shard.ref_bits[target_bucket.1] &= !(1_u8 << 2);
+            shard.cursors[target_bucket.1] = 0;
+        }
+        let _ = cache.get_or_create(
+            device.inner(),
+            DynamicLayoutKind::ElemUnary,
+            "test",
+            &[
+                (&uniform, u_size),
+                (&ro_buf, NonZeroU64::new(colliding_sizes[8])),
+                (&rw_buf, None),
+            ],
+            true,
+        );
+        let st9 = cache.stats();
+        assert_eq!(st9.entries, 8);
+        assert_eq!(st9.evictions, 1);
+        {
+            let shard = cache.shards[target_bucket.0].lock().expect("lock");
+            let evicted_slot = shard.sets[target_bucket.1][2]
+                .as_ref()
+                .expect("way 2 replaced");
+            assert_eq!(
+                evicted_slot.slots[1].as_ref().map(|(_, s)| *s),
+                Some(colliding_sizes[8])
+            );
+        }
+
+        // Populate at least one entry in EVERY shard (all 8) before testing clear().
+        let mut shard_seen = [false; NUM_SHARDS];
+        let mut probe_shard_sz = 16_u64;
+        while !shard_seen.iter().all(|&s| s) && probe_shard_sz <= 65_536 {
+            let (si, _) = hash_to_shard_and_set(hash_key(
+                canonical,
+                &[(&uniform, 256), (&ro_buf, probe_shard_sz), (&rw_buf, 0)],
+            ));
+            if !shard_seen[si] {
+                let _ = cache.get_or_create(
+                    device.inner(),
+                    DynamicLayoutKind::ElemUnary,
+                    "shard-fill",
+                    &[
+                        (&uniform, u_size),
+                        (&ro_buf, NonZeroU64::new(probe_shard_sz)),
+                        (&rw_buf, None),
+                    ],
+                    true,
+                );
+                shard_seen[si] = true;
+            }
+            probe_shard_sz += 4;
+        }
+        assert!(
+            shard_seen.iter().all(|&s| s),
+            "every shard populated before clear()"
+        );
+
+        // Verify clear() resets all 8 shards, leaves every slot None, and increments generation.
+        let gens_before: Vec<u64> = cache
+            .shards
+            .iter()
+            .map(|s| s.lock().expect("lock").generation)
+            .collect();
+        cache.clear();
+        let after_clear = cache.stats();
+        assert_eq!(after_clear.entries, 0);
+        for (idx, shard) in cache.shards.iter().enumerate() {
+            let guard = shard.lock().expect("lock");
+            assert_eq!(guard.generation, gens_before[idx].wrapping_add(1));
+            assert_eq!(guard.entries, 0);
+            assert!(guard.cursors.iter().all(|&c| c == 0));
+            assert!(guard.ref_bits.iter().all(|&r| r == 0));
+            assert!(guard.sets.iter().all(|set| set.iter().all(Option::is_none)));
+        }
+
+        // Verify canonical entry sharing: SwiGluUp and ElemUnary share DynRoRw.
+        let _ = cache.get_or_create(
+            device.inner(),
+            DynamicLayoutKind::ElemUnary,
+            "elem",
+            &[(&uniform, u_size), (&ro_buf, None), (&rw_buf, None)],
+            true,
+        );
+        let before_shared = cache.stats();
+        let _ = cache.get_or_create(
+            device.inner(),
+            DynamicLayoutKind::SwiGluUp,
+            "swiglu-up",
+            &[(&uniform, u_size), (&ro_buf, None), (&rw_buf, None)],
+            true,
+        );
+        let after_shared = cache.stats();
+        assert_eq!(after_shared.hits, before_shared.hits + 1);
+        assert_eq!(after_shared.entries, before_shared.entries);
     }
 }

@@ -5,7 +5,7 @@ readme = "README.md"
 keywords = ["gpu", "cpu", "reference", "conformance", "compute"]
 categories.workspace = true
 # Host's public device types implement the Core 0.39 traits.
-version = "0.40.0"
+version = "0.41.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
