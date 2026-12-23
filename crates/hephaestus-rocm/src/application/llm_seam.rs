@@ -1,5 +1,6 @@
-//! ROCm implementations of [`RmsNormOps`], [`RotaryEmbeddingOps`], and
-//! [`SwiGluOps`] for `f32` and `eunomia::F16` with `f32` internal math.
+//! ROCm implementations of [`hephaestus_core::RmsNormOps`],
+//! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
+//! for `f32` and `eunomia::F16` with `f32` internal math.
 
 use std::any::TypeId;
 

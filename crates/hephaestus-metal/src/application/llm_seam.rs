@@ -7,19 +7,19 @@ use hephaestus_wgpu::{WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps};
 use crate::infrastructure::buffer::MetalBuffer;
 use crate::infrastructure::device::MetalDevice;
 
-/// Provider-owned implementation of [`RmsNormOps`] for Metal.
+/// Provider-owned implementation of [`hephaestus_core::RmsNormOps`] for Metal.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetalRmsNormOps {
     inner: WgpuRmsNormOps,
 }
 
-/// Provider-owned implementation of [`RotaryEmbeddingOps`] for Metal.
+/// Provider-owned implementation of [`hephaestus_core::RotaryEmbeddingOps`] for Metal.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetalRotaryEmbeddingOps {
     inner: WgpuRotaryEmbeddingOps,
 }
 
-/// Provider-owned implementation of [`SwiGluOps`] for Metal.
+/// Provider-owned implementation of [`hephaestus_core::SwiGluOps`] for Metal.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetalSwiGluOps {
     inner: WgpuSwiGluOps,

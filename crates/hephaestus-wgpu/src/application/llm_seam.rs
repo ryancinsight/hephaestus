@@ -1,5 +1,6 @@
-//! WGPU implementations of [`RmsNormOps`], [`RotaryEmbeddingOps`], and
-//! [`SwiGluOps`] for `f32` and `eunomia::F16` with `f32` internal math.
+//! WGPU implementations of [`hephaestus_core::RmsNormOps`],
+//! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
+//! for `f32` and `eunomia::F16` with `f32` internal math.
 
 use std::any::TypeId;
 
@@ -760,15 +761,15 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
     })
 }
 
-/// WGPU device marker implementing [`RmsNormOps`].
+/// WGPU device marker implementing [`hephaestus_core::RmsNormOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuRmsNormOps;
 
-/// WGPU device marker implementing [`RotaryEmbeddingOps`].
+/// WGPU device marker implementing [`hephaestus_core::RotaryEmbeddingOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuRotaryEmbeddingOps;
 
-/// WGPU device marker implementing [`SwiGluOps`].
+/// WGPU device marker implementing [`hephaestus_core::SwiGluOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuSwiGluOps;
 

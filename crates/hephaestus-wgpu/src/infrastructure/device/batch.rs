@@ -2,9 +2,9 @@
 //!
 //! While one or more [`BatchGuard`] scopes are active on a device (or any
 //! clone sharing its queue), compute passes routed through
-//! [`WgpuDevice::submit_or_batch`] accumulate into a single
+//! `WgpuDevice::submit_or_batch` accumulate into a single
 //! `wgpu::CommandEncoder` and submit together when the outermost guard ends,
-//! when the batch hits [`BATCH_AUTO_FLUSH_OPS`], or whenever a host-visible
+//! when the batch hits `BATCH_AUTO_FLUSH_OPS`, or whenever a host-visible
 //! barrier (`download`, `write_buffer`, `synchronize`, raw status reset, or
 //! `WgpuCommandStream::submit_indexed`) calls [`WgpuDevice::flush_batch`].
 //!

@@ -1,5 +1,6 @@
-//! Host reference implementors of [`RmsNormOps`], [`RotaryEmbeddingOps`],
-//! and [`SwiGluOps`] for `f32` and `eunomia::F16` using `f32` math.
+//! Host reference implementors of [`hephaestus_core::RmsNormOps`],
+//! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
+//! for `f32` and `eunomia::F16` using `f32` math.
 
 use eunomia::F16;
 use hephaestus_core::{
