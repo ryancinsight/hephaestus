@@ -295,6 +295,9 @@ contract_cases!(
     h2_kernels_contracts::rms_norm_offset_parity,
     h2_kernels_contracts::flash_decode_parity_splitk_window_sink_and_paged,
     slab_and_batch_contracts::direct_elementwise_owner_double_recycle_and_2049_batch,
+    slab_and_batch_contracts::batch_uniform_arena_multi_op_parity_vs_unbatched,
+    slab_and_batch_contracts::batch_uniform_arena_overflow_auto_flushes_without_corruption,
+    slab_and_batch_contracts::batch_uniform_arena_consecutive_batches_no_clobbering,
     h2_kernels_contracts::h2_review_edge_regressions,
 );
 
@@ -304,7 +307,7 @@ contract_cases!(
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    175 + if cfg!(feature = "decomposition") {
+    178 + if cfg!(feature = "decomposition") {
         44
     } else {
         0

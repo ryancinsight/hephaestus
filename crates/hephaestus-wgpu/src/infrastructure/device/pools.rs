@@ -124,6 +124,7 @@ impl WgpuDevice {
     pub fn clear_transient_pools(&self) {
         self.staging_pool.clear();
         self.uniform_pool.clear();
+        self.clear_uniform_arena_pool();
         // The shadow retained bound must follow the release, or a later decay
         // check would see stale parking (harmless over-clear of an empty
         // pool, but avoidable).

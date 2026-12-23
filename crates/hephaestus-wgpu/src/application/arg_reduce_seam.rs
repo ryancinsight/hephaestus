@@ -487,10 +487,6 @@ where
                 num_tiles_u32,
             ],
         };
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<ArgReduceMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
         let partial_vals = device.alloc_uninitialized::<T>(partial_len)?;
         let partial_idxs = device.alloc_uninitialized::<u32>(partial_len)?;
         let dir_bit = u32::from(matches!(direction, ArgReduceDirection::Min));
@@ -515,6 +511,7 @@ where
             "hephaestus-arg-reduce-stage2",
             || arg_reduce_stage2_shader::<T>(axis, direction),
         );
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let bg1 = device
             .inner()
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -523,7 +520,7 @@ where
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: meta_buffer.as_entire_binding(),
+                        resource: meta_binding.as_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -547,7 +544,7 @@ where
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: meta_buffer.as_entire_binding(),
+                        resource: meta_binding.as_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -564,9 +561,9 @@ where
                 ],
             });
         let lanes_u32 = meta.offsets[2];
-        return device.submit_pass_or_batch(
+        return device.submit_pass_or_batch_retained(
             "hephaestus-arg-reduce-2stage",
-            [meta_buffer],
+            meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&stage1_pipeline);
                 pass.set_bind_group(0, &bg1, &[]);
@@ -605,11 +602,6 @@ where
         ],
     };
 
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<ArgReduceMeta>(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
     let use_parallel = axis_len >= PARALLEL_THRESHOLD;
     let pipeline = if use_parallel {
         cached_pipeline(
@@ -640,10 +632,11 @@ where
         )
     };
 
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let mut entries = BindGroupEntries::with_capacity(3);
     entries.push(wgpu::BindGroupEntry {
         binding: 0,
-        resource: meta_buffer.as_entire_binding(),
+        resource: meta_binding.as_binding(),
     });
     entries.push(wgpu::BindGroupEntry {
         binding: 1,
@@ -667,18 +660,26 @@ where
             message: format!("arg-reduce lane count {lanes} exceeds u32 workgroup range"),
         })?;
         let (groups_x, groups_y) = workgroups_2d(total_groups)?;
-        device.submit_pass_or_batch("hephaestus-arg-reduce-parallel", [meta_buffer], |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups_x, groups_y, 1);
-        })
+        device.submit_pass_or_batch_retained(
+            "hephaestus-arg-reduce-parallel",
+            meta_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            },
+        )
     } else {
         let groups = workgroups(lanes, block_width)?;
-        device.submit_pass_or_batch("hephaestus-arg-reduce", [meta_buffer], |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
-        })
+        device.submit_pass_or_batch_retained(
+            "hephaestus-arg-reduce",
+            meta_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            },
+        )
     }
 }
 

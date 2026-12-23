@@ -1,7 +1,7 @@
 //! Matrix-multiplication dispatch, `M <= 4` GEMV fast paths, and 3D batched matmul.
 
 use super::dispatch::{
-    binary_op_bind_group, upload_binary_op_layouts, validate_binary_op_operands,
+    binary_op_bind_group_resource, stage_binary_op_layouts, validate_binary_op_operands,
 };
 use super::layout::{
     BatchedMatmulKernel, GemvRowMajorKernel, GemvTransposedScalarKernel, GemvTransposedVec4Kernel,
@@ -603,8 +603,6 @@ where
         return Ok(());
     }
 
-    let layout_uniform = upload_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
-
     let (pipeline, workgroups_x, workgroups_y, label) =
         if T::IS_F32_OR_F16 && rows <= GEMV_MAX_ROWS && lhs_shared >= GEMV_MIN_K {
             if rhs.layout.strides()[0] == 1
@@ -671,17 +669,18 @@ where
             )
         };
 
-    let bind_group = binary_op_bind_group(
+    let layout_binding = stage_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
+    let bind_group = binary_op_bind_group_resource(
         device,
         &pipeline,
         label,
         &lhs.buffer.buffer,
         &rhs.buffer.buffer,
         &out.buffer.buffer,
-        &layout_uniform,
+        layout_binding.as_binding(),
     );
 
-    device.submit_pass_or_batch(label, [layout_uniform], |pass| {
+    device.submit_pass_or_batch_retained(label, layout_binding.into_retained(), |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
@@ -876,14 +875,6 @@ where
         b: rhs_meta,
         c: out_meta,
     };
-    let layout_size = WgpuDevice::byte_size::<GpuBatchedMatrixLayouts>(1)?;
-    let layout_uniform = device.get_uniform_buffer(layout_size)?;
-    device.queue().write_buffer(
-        &layout_uniform,
-        0,
-        eunomia::layout::bytes_of(&packed_layouts),
-    );
-
     let key = (
         TypeId::of::<BatchedMatmulKernel<T>>(),
         TypeId::of::<T>(),
@@ -893,21 +884,26 @@ where
         batched_matmul_shader_source::<T>()
     });
 
-    let bind_group = binary_op_bind_group(
+    let layout_binding = device.stage_uniform(eunomia::layout::bytes_of(&packed_layouts))?;
+    let bind_group = binary_op_bind_group_resource(
         device,
         &pipeline,
         "hephaestus-batched-matmul",
         &lhs.buffer.buffer,
         &rhs.buffer.buffer,
         &out.buffer.buffer,
-        &layout_uniform,
+        layout_binding.as_binding(),
     );
 
-    device.submit_pass_or_batch("hephaestus-batched-matmul", [layout_uniform], |pass| {
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
-    })
+    device.submit_pass_or_batch_retained(
+        "hephaestus-batched-matmul",
+        layout_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+        },
+    )
 }
 
 /// Allocate and compute batched matrix multiplication on the GPU.

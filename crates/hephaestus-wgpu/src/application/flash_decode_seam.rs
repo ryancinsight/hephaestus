@@ -475,20 +475,16 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         scale: cfg.scale,
     };
 
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<FlashDecodeMeta>(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
     let p1 = stage1_pipeline::<T>(device, d_cap, is_paged, is_split);
     let batch_u32 = to_u32(cfg.batch, "flash_decode batch")?;
 
     if !is_split {
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 6]> =
             smallvec::SmallVec::new();
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: meta_buffer.as_entire_binding(),
+            resource: meta_binding.as_binding(),
         });
         entries.push(wgpu::BindGroupEntry {
             binding: 1,
@@ -520,9 +516,9 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
                 entries: &entries,
             });
         drop(entries);
-        return device.submit_pass_or_batch(
+        return device.submit_pass_or_batch_retained(
             "hephaestus-flash-decode-single",
-            [meta_buffer],
+            meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&p1);
                 pass.set_bind_group(0, &bg1, &[]);
@@ -551,10 +547,23 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     })?;
     let partials = device.alloc_uninitialized::<f32>(partial_len)?;
 
+    let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
+    let p2 = cached_pipeline(
+        device,
+        (
+            TypeId::of::<FlashDecodeMergeKernel>(),
+            TypeId::of::<T>(),
+            d_cap_u32,
+        ),
+        "hephaestus-flash-decode-merge",
+        || flash_decode_merge_shader::<T>(d_cap),
+    );
+
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 6]> = smallvec::SmallVec::new();
     entries.push(wgpu::BindGroupEntry {
         binding: 0,
-        resource: meta_buffer.as_entire_binding(),
+        resource: meta_binding.as_binding(),
     });
     entries.push(wgpu::BindGroupEntry {
         binding: 1,
@@ -587,17 +596,6 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         });
     drop(entries);
 
-    let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
-    let p2 = cached_pipeline(
-        device,
-        (
-            TypeId::of::<FlashDecodeMergeKernel>(),
-            TypeId::of::<T>(),
-            d_cap_u32,
-        ),
-        "hephaestus-flash-decode-merge",
-        || flash_decode_merge_shader::<T>(d_cap),
-    );
     let bg2 = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -606,7 +604,7 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
+                    resource: meta_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -619,14 +617,18 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
             ],
         });
 
-    device.submit_pass_or_batch("hephaestus-flash-decode-splitk", [meta_buffer], |pass| {
-        pass.set_pipeline(&p1);
-        pass.set_bind_group(0, &bg1, &[]);
-        pass.dispatch_workgroups(meta.num_splits, meta.n_q, batch_u32);
-        pass.set_pipeline(&p2);
-        pass.set_bind_group(0, &bg2, &[]);
-        pass.dispatch_workgroups(meta.n_q, batch_u32, 1);
-    })
+    device.submit_pass_or_batch_retained(
+        "hephaestus-flash-decode-splitk",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&p1);
+            pass.set_bind_group(0, &bg1, &[]);
+            pass.dispatch_workgroups(meta.num_splits, meta.n_q, batch_u32);
+            pass.set_pipeline(&p2);
+            pass.set_bind_group(0, &bg2, &[]);
+            pass.dispatch_workgroups(meta.n_q, batch_u32, 1);
+        },
+    )
 }
 
 macro_rules! impl_wgpu_flash_decode {

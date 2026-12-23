@@ -86,10 +86,7 @@ where
             "hephaestus-seam-unary-contig",
             || contig_unary_shader::<T, Op>(BlockWidth::DEFAULT),
         )?;
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<ContigMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let bind_group = device
             .inner()
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -98,7 +95,7 @@ where
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: meta_buffer.as_entire_binding(),
+                        resource: meta_binding.as_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -110,9 +107,9 @@ where
                     },
                 ],
             });
-        return device.submit_pass_or_batch(
+        return device.submit_pass_or_batch_retained(
             "hephaestus-seam-unary-contig",
-            [meta_buffer],
+            meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
@@ -154,12 +151,7 @@ where
         "hephaestus-seam-unary",
         || unary_shader::<T, Op>(BlockWidth::DEFAULT),
     )?;
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<
-        crate::application::strided::StridedMeta,
-    >(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -168,7 +160,7 @@ where
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
+                    resource: meta_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -180,11 +172,15 @@ where
                 },
             ],
         });
-    device.submit_pass_or_batch("hephaestus-seam-unary", [meta_buffer], |pass| {
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups_x, groups_y, 1);
-    })
+    device.submit_pass_or_batch_retained(
+        "hephaestus-seam-unary",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        },
+    )
 }
 
 fn direct_binary_into<Op, T, const N: usize>(
@@ -242,10 +238,7 @@ where
             "hephaestus-seam-binary-contig",
             || contig_binary_shader::<T>(BlockWidth::DEFAULT, expr),
         )?;
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<ContigMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let bind_group = device
             .inner()
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -254,7 +247,7 @@ where
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: meta_buffer.as_entire_binding(),
+                        resource: meta_binding.as_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -270,9 +263,9 @@ where
                     },
                 ],
             });
-        return device.submit_pass_or_batch(
+        return device.submit_pass_or_batch_retained(
             "hephaestus-seam-binary-contig",
-            [meta_buffer],
+            meta_binding.into_retained(),
             |pass| {
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
@@ -321,12 +314,7 @@ where
         "hephaestus-seam-binary",
         || binary_shader::<T>(BlockWidth::DEFAULT, expr),
     )?;
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<
-        crate::application::strided::StridedMeta,
-    >(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -335,7 +323,7 @@ where
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
+                    resource: meta_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -351,11 +339,15 @@ where
                 },
             ],
         });
-    device.submit_pass_or_batch("hephaestus-seam-binary", [meta_buffer], |pass| {
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups_x, groups_y, 1);
-    })
+    device.submit_pass_or_batch_retained(
+        "hephaestus-seam-binary",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        },
+    )
 }
 
 fn direct_scalar_into<Op, T, const N: usize>(
@@ -407,15 +399,9 @@ where
             "hephaestus-seam-scalar-contig",
             || contig_scalar_shader::<T, Op>(BlockWidth::DEFAULT),
         )?;
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<ContigMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
         let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
-        let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
-        device
-            .queue()
-            .write_buffer(&scalar_buffer, 0, &scalar_bytes);
+        let (meta_binding, scalar_binding) =
+            device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), &scalar_bytes)?;
         let bind_group = device
             .inner()
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -424,7 +410,7 @@ where
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: meta_buffer.as_entire_binding(),
+                        resource: meta_binding.as_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -432,7 +418,7 @@ where
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: scalar_buffer.as_entire_binding(),
+                        resource: scalar_binding.as_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -440,9 +426,11 @@ where
                     },
                 ],
             });
-        return device.submit_pass_or_batch(
+        return device.submit_pass_or_batch_retained(
             "hephaestus-seam-scalar-contig",
-            [meta_buffer, scalar_buffer],
+            [meta_binding.into_retained(), scalar_binding.into_retained()]
+                .into_iter()
+                .flatten(),
             |pass| {
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
@@ -484,17 +472,9 @@ where
         "hephaestus-seam-scalar",
         || scalar_shader::<T, Op>(BlockWidth::DEFAULT),
     )?;
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<
-        crate::application::strided::StridedMeta,
-    >(1)?)?;
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
     let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
-    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
-    device
-        .queue()
-        .write_buffer(&scalar_buffer, 0, &scalar_bytes);
+    let (meta_binding, scalar_binding) =
+        device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), &scalar_bytes)?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -503,7 +483,7 @@ where
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
+                    resource: meta_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -511,7 +491,7 @@ where
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: scalar_buffer.as_entire_binding(),
+                    resource: scalar_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -519,9 +499,11 @@ where
                 },
             ],
         });
-    device.submit_pass_or_batch(
+    device.submit_pass_or_batch_retained(
         "hephaestus-seam-scalar",
-        [meta_buffer, scalar_buffer],
+        [meta_binding.into_retained(), scalar_binding.into_retained()]
+            .into_iter()
+            .flatten(),
         |pass| {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);

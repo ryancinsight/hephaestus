@@ -246,11 +246,6 @@ where
                 u32::MAX,
             ],
         };
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<EmbeddingMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
         let error_flag = device.alloc_zeroed::<u32>(1)?;
 
         let pipeline = cached_pipeline(
@@ -265,10 +260,11 @@ where
         );
 
         let groups = workgroups(rows, block_width)?;
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let mut entries = BindGroupEntries::with_capacity(5);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: meta_buffer.as_entire_binding(),
+            resource: meta_binding.as_binding(),
         });
         entries.push(wgpu::BindGroupEntry {
             binding: 1,
@@ -295,11 +291,15 @@ where
             });
         drop(entries);
 
-        device.submit_pass_or_batch("hephaestus-embedding-gather", [meta_buffer], |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
-        })?;
+        device.submit_pass_or_batch_retained(
+            "hephaestus-embedding-gather",
+            meta_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            },
+        )?;
 
         let mut flag_host = [0u32; 1];
         device.download(&error_flag, &mut flag_host)?;
@@ -357,11 +357,6 @@ where
                 u32::MAX,
             ],
         };
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<EmbeddingMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
         let marker = if use_vec4 {
             TypeId::of::<EmbeddingGatherUncheckedVec4Kernel>()
         } else {
@@ -379,10 +374,11 @@ where
             || gather_unchecked_shader::<T>(block_width, use_vec4),
         );
         let (groups_x, groups_y) = workgroups_2d(workgroups(total, block_width)?)?;
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let mut entries = BindGroupEntries::with_capacity(4);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: meta_buffer.as_entire_binding(),
+            resource: meta_binding.as_binding(),
         });
         entries.push(wgpu::BindGroupEntry {
             binding: 1,
@@ -404,7 +400,7 @@ where
                 entries: &entries,
             });
         drop(entries);
-        device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+        device.submit_pass_or_batch_retained(label, meta_binding.into_retained(), |pass| {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
@@ -466,11 +462,6 @@ where
                 padding_u32,
             ],
         };
-        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<EmbeddingMeta>(1)?)?;
-        device
-            .queue()
-            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
-
         let error_flag = device.alloc_zeroed::<u32>(1)?;
 
         // Pass 1: range-check every index. This also covers the empty-table
@@ -486,10 +477,28 @@ where
             || scatter_check_shader(block_width),
         );
         let check_groups = workgroups(updates, block_width)?;
+        let accumulate_setup = if num_embeddings > 0 {
+            let accumulate_pipeline = cached_pipeline(
+                device,
+                (
+                    TypeId::of::<EmbeddingScatterAccumulateKernel>(),
+                    TypeId::of::<T>(),
+                    block_width.get(),
+                ),
+                "hephaestus-embedding-scatter-accumulate",
+                || scatter_accumulate_shader::<T>(block_width),
+            );
+            let accumulate_groups = workgroups(num_embeddings, block_width)?;
+            Some((accumulate_pipeline, accumulate_groups))
+        } else {
+            None
+        };
+
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
         let mut check_entries = BindGroupEntries::with_capacity(3);
         check_entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: meta_buffer.as_entire_binding(),
+            resource: meta_binding.as_binding(),
         });
         check_entries.push(wgpu::BindGroupEntry {
             binding: 1,
@@ -508,26 +517,15 @@ where
             });
         drop(check_entries);
 
-        // Prepare Pass 2 before submitting Pass 1 so `meta_buffer` always moves
-        // into the single `submit_or_batch` call (including when
+        // Prepare Pass 2 before submitting Pass 1 so `meta_binding` always moves
+        // into the single `submit_or_batch_retained` call (including when
         // `num_embeddings == 0`) and cannot return to the pool while Pass 1 is
         // still unsubmitted.
-        let pass2 = if num_embeddings > 0 {
-            let accumulate_pipeline = cached_pipeline(
-                device,
-                (
-                    TypeId::of::<EmbeddingScatterAccumulateKernel>(),
-                    TypeId::of::<T>(),
-                    block_width.get(),
-                ),
-                "hephaestus-embedding-scatter-accumulate",
-                || scatter_accumulate_shader::<T>(block_width),
-            );
-            let accumulate_groups = workgroups(num_embeddings, block_width)?;
+        let pass2 = accumulate_setup.map(|(accumulate_pipeline, accumulate_groups)| {
             let mut accumulate_entries = BindGroupEntries::with_capacity(4);
             accumulate_entries.push(wgpu::BindGroupEntry {
                 binding: 0,
-                resource: meta_buffer.as_entire_binding(),
+                resource: meta_binding.as_binding(),
             });
             accumulate_entries.push(wgpu::BindGroupEntry {
                 binding: 1,
@@ -550,33 +548,37 @@ where
                         entries: &accumulate_entries,
                     });
             drop(accumulate_entries);
-            Some((
+            (
                 accumulate_pipeline,
                 accumulate_bind_group,
                 accumulate_groups,
-            ))
-        } else {
-            None
-        };
+            )
+        });
 
-        device.submit_or_batch("hephaestus-embedding-scatter", [meta_buffer], |encoder| {
-            encode_compute_pass(
-                encoder,
-                &check_pipeline,
-                &check_bind_group,
-                check_groups,
-                "hephaestus-embedding-scatter-check",
-            );
-            if let Some((accumulate_pipeline, accumulate_bind_group, accumulate_groups)) = &pass2 {
+        device.submit_or_batch_retained(
+            "hephaestus-embedding-scatter",
+            meta_binding.into_retained(),
+            |encoder| {
                 encode_compute_pass(
                     encoder,
-                    accumulate_pipeline,
-                    accumulate_bind_group,
-                    *accumulate_groups,
-                    "hephaestus-embedding-scatter-accumulate",
+                    &check_pipeline,
+                    &check_bind_group,
+                    check_groups,
+                    "hephaestus-embedding-scatter-check",
                 );
-            }
-        })?;
+                if let Some((accumulate_pipeline, accumulate_bind_group, accumulate_groups)) =
+                    &pass2
+                {
+                    encode_compute_pass(
+                        encoder,
+                        accumulate_pipeline,
+                        accumulate_bind_group,
+                        *accumulate_groups,
+                        "hephaestus-embedding-scatter-accumulate",
+                    );
+                }
+            },
+        )?;
 
         let mut flag_host = [0u32; 1];
         device.download(&error_flag, &mut flag_host)?;
