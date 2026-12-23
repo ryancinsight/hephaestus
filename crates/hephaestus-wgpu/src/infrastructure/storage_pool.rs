@@ -105,10 +105,14 @@ impl StorageSlabPool {
     /// Evicts largest idle slabs if needed to stay within `max_bytes`. Drops the
     /// buffer immediately if its size exceeds `max_bytes` or does not match an
     /// exact size class.
-    pub(crate) fn recycle(&self, buffer: wgpu::Buffer) {
+    ///
+    /// Returns `true` when one or more previously pooled idle slabs were evicted
+    /// to enforce `max_bytes` (so callers can drop secondary caches that might
+    /// still retain strong handles to evicted slabs).
+    pub(crate) fn recycle(&self, buffer: wgpu::Buffer) -> bool {
         let size = buffer.size();
         let Some((class_index, class_bytes)) = size_class_bytes(size) else {
-            return;
+            return false;
         };
         if size != class_bytes {
             let mut inner = self
@@ -116,7 +120,7 @@ impl StorageSlabPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-            return;
+            return false;
         }
 
         let evicted = {
@@ -126,7 +130,7 @@ impl StorageSlabPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if size > inner.max_bytes {
                 inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-                return;
+                return false;
             }
             // Guard against double-recycle on cloneable `WgpuBuffer` handles so
             // the same GPU allocation can never be handed out twice and alias.
@@ -135,7 +139,7 @@ impl StorageSlabPool {
                 .get(class_index)
                 .is_some_and(|bucket| bucket.iter().any(|existing| existing == &buffer))
             {
-                return;
+                return false;
             }
             let mut evicted = Vec::new();
             while inner.stats.pooled_bytes.saturating_add(size) > inner.max_bytes {
@@ -156,8 +160,10 @@ impl StorageSlabPool {
             }
             evicted
         };
+        let evicted_any = !evicted.is_empty();
         // Drop evicted GPU buffers outside the pool lock.
         drop(evicted);
+        evicted_any
     }
 
     /// Snapshot current pool telemetry counters.

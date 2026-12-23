@@ -224,6 +224,10 @@ pub(super) fn flash_decode_two_tier_and_paged_tail_parity() {
         (1, 4, 2, 64, 64, 0, None, 0),       // kv2_len == 0
         (1, 4, 2, 64, 0, 24, None, 0),       // kv1_len == 0
         (1, 16, 8, 128, 72, 19, None, 0),    // Qwen3-0.6B GQA shape
+        (2, 4, 2, 37, 64, 19, None, 0),      // batch > 1, non-multiple-of-32 d_head
+        (1, 2, 1, 256, 32, 17, None, 0),     // d_head == 256
+        (1, 4, 2, 64, 3, 20, Some(4), 6),    // sink spanning kv1_len
+        (1, 4, 2, 64, 32, 16, Some(0), 0),   // empty visible window -> zeros
     ];
 
     for &(batch, n_q, n_kv, d_head, kv1_len, kv2_len, window_size, num_sink_tokens) in
@@ -283,7 +287,7 @@ pub(super) fn flash_decode_two_tier_and_paged_tail_parity() {
             );
         }
 
-        if has_f16 && kv1_len == 72 && kv2_len == 19 {
+        if has_f16 && ((kv1_len == 72 && kv2_len == 19) || (kv1_len == 512 && kv2_len == 42)) {
             let q16 = device
                 .upload(&q_h.iter().copied().map(F16::from_f32).collect::<Vec<_>>())
                 .expect("q16");
@@ -316,6 +320,33 @@ pub(super) fn flash_decode_two_tier_and_paged_tail_parity() {
                 );
             }
         }
+    }
+
+    // Contiguous two_tier aliasing rejection (`out == k1`) with matching buffer lengths.
+    {
+        let alias_cfg = FlashDecodeConfig {
+            batch: 1,
+            n_q: 1,
+            n_kv: 1,
+            d_head: 4,
+            kv_stride: 1,
+            kv_len: 1,
+            scale: 0.5,
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        let aq = device.upload(&[1.0_f32; 4]).expect("aq");
+        let ak1 = device.upload(&[1.0_f32; 4]).expect("ak1");
+        let av1 = device.upload(&[1.0_f32; 4]).expect("av1");
+        let ak2 = device.upload(&[1.0_f32; 4]).expect("ak2");
+        let av2 = device.upload(&[1.0_f32; 4]).expect("av2");
+        let alias_err = WgpuFlashAttentionDecodeOps.flash_decode_two_tier_into(
+            &device, &aq, &ak1, &av1, &ak2, &av2, &ak1, alias_cfg, 1, 1,
+        );
+        assert!(matches!(
+            alias_err,
+            Err(hephaestus_core::HephaestusError::InvalidConfiguration { .. })
+        ));
     }
 
     // 2. Paged Tier 1 + contiguous tail cases (requires >= 5 storage buffers).

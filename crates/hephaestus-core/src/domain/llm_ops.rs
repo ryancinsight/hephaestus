@@ -164,6 +164,12 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
     /// `cfg.window_size` and `cfg.num_sink_tokens` are evaluated over the
     /// unified logical timeline `[0..cfg.kv_len + kv2_len)`.
     ///
+    /// # Aliasing
+    ///
+    /// GPU backends (`wgpu`, `metal`) reject `out` aliasing any input buffer
+    /// with [`HephaestusError::InvalidConfiguration`]. Snapshot fallbacks
+    /// (`host`, `cuda`, `rocm`) copy inputs before writing `out`.
+    ///
     /// # Errors
     ///
     /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes,
@@ -199,6 +205,13 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
     ///
     /// `cfg.window_size` and `cfg.num_sink_tokens` are evaluated over the
     /// unified logical timeline `[0..total_paged_tokens + tail_len)`.
+    ///
+    /// # Aliasing
+    ///
+    /// GPU backends (`wgpu`, `metal`) reject `out` aliasing any input buffer
+    /// (including `block_indices`) with
+    /// [`HephaestusError::InvalidConfiguration`]. Snapshot fallbacks
+    /// (`host`, `cuda`, `rocm`) copy inputs before writing `out`.
     ///
     /// # Errors
     ///

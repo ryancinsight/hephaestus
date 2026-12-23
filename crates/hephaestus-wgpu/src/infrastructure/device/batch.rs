@@ -63,7 +63,10 @@ pub(crate) enum RetainedUniform {
 /// uploaded in one `queue.write_buffer` on batch flush.
 #[derive(Debug)]
 pub(crate) enum UniformBinding {
-    Pooled(PooledBuffer),
+    Pooled {
+        buffer: PooledBuffer,
+        size: NonZeroU64,
+    },
     Arena {
         buffer: wgpu::Buffer,
         offset: u64,
@@ -76,7 +79,11 @@ impl UniformBinding {
     #[inline]
     pub(crate) fn as_binding(&self) -> wgpu::BindingResource<'_> {
         match self {
-            Self::Pooled(buffer) => buffer.as_entire_binding(),
+            Self::Pooled { buffer, size } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: Some(*size),
+            }),
             Self::Arena {
                 buffer,
                 offset,
@@ -94,11 +101,13 @@ impl UniformBinding {
     ///
     /// Arena slices are cacheable because the underlying arena buffer stays
     /// stable across dispatches while only the dynamic offset advances.
-    /// Unbatched pooled buffers bypass the cache and bind at dynamic offset `0`.
+    /// Unbatched pooled buffers bypass the cache and bind at dynamic offset `0`
+    /// with the exact padded payload size (so a larger recycled uniform buffer
+    /// never exceeds `max_uniform_buffer_binding_size`).
     #[inline]
     pub(crate) fn dynamic_binding(&self) -> (&wgpu::Buffer, Option<NonZeroU64>, u32, bool) {
         match self {
-            Self::Pooled(buffer) => (buffer, NonZeroU64::new(buffer.size()), 0, false),
+            Self::Pooled { buffer, size } => (buffer, Some(*size), 0, false),
             Self::Arena {
                 buffer,
                 offset,
@@ -117,7 +126,7 @@ impl UniformBinding {
     #[inline]
     pub(crate) fn into_retained(self) -> Option<RetainedUniform> {
         match self {
-            Self::Pooled(buffer) => Some(RetainedUniform::Owned(buffer)),
+            Self::Pooled { buffer, .. } => Some(RetainedUniform::Owned(buffer)),
             Self::Arena { .. } => None,
         }
     }
@@ -412,10 +421,8 @@ impl WgpuDevice {
             uniform_aligned_len(bytes.len()).ok_or_else(|| HephaestusError::AllocationFailed {
                 message: "uniform payload size overflows alignment".to_owned(),
             })?;
-        let padded_u64 =
-            u64::try_from(padded_len).map_err(|_| HephaestusError::AllocationFailed {
-                message: "uniform payload size overflows u64".to_owned(),
-            })?;
+        let size = nonzero_uniform_size(padded_len)?;
+        let padded_u64 = size.get();
         let buffer = self.get_uniform_buffer(padded_u64)?;
         if bytes.len() == padded_len {
             self.queue.write_buffer(&buffer, 0, bytes);
@@ -425,7 +432,7 @@ impl WgpuDevice {
             padded.resize(padded_len, 0);
             self.queue.write_buffer(&buffer, 0, &padded);
         }
-        Ok(UniformBinding::Pooled(buffer))
+        Ok(UniformBinding::Pooled { buffer, size })
     }
 
     fn uniform_offset_alignment(&self) -> usize {

@@ -1009,7 +1009,40 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
         )
         .expect("direct strided binary");
 
-    // 4. Both drain_storage_pool() and clear_transient_pools() clear the cache.
+    // 4. Batched Split-K flash_decode must bypass BindGroupCache because
+    // `partials` is freshly allocated per dispatch.
+    {
+        use hephaestus_core::{FlashAttentionDecodeOps, FlashDecodeConfig};
+        use hephaestus_wgpu::WgpuFlashAttentionDecodeOps;
+
+        let fd_cfg = FlashDecodeConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 32,
+            kv_stride: 600,
+            kv_len: 600,
+            scale: 1.0 / (32.0_f32).sqrt(),
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        let q = device.upload(&vec![0.1_f32; 2 * 32]).expect("fd q");
+        let k = device.upload(&vec![0.05_f32; 600 * 32]).expect("fd k");
+        let v = device.upload(&vec![0.2_f32; 600 * 32]).expect("fd v");
+        let out = device.alloc_uninitialized::<f32>(2 * 32).expect("fd out");
+        let before_splitk = device.bind_group_cache_stats();
+        device
+            .with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps.flash_decode_into(dev, &q, &k, &v, &out, fd_cfg)
+            })
+            .expect("batched splitk flash_decode");
+        let after_splitk = device.bind_group_cache_stats();
+        assert_eq!(after_splitk.entries, before_splitk.entries);
+        assert_eq!(after_splitk.hits, before_splitk.hits);
+        assert_eq!(after_splitk.misses, before_splitk.misses);
+    }
+
+    // 5. Both drain_storage_pool() and clear_transient_pools() clear the cache.
     assert!(device.bind_group_cache_stats().entries > 0);
     device.drain_storage_pool();
     assert_eq!(device.bind_group_cache_stats().entries, 0);

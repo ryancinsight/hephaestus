@@ -748,6 +748,9 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     let _ = to_u32(q.len(), "flash_decode q.len")?;
     let _ = to_u32(k.len(), "flash_decode k.len")?;
     let _ = to_u32(v.len(), "flash_decode v.len")?;
+    if let Some(bt) = block_indices {
+        let _ = to_u32(bt.len(), "flash_decode block_indices.len")?;
+    }
     let _ = to_u32(out.len(), "flash_decode out.len")?;
     let meta = FlashDecodeMeta {
         n_q: to_u32(cfg.n_q, "flash_decode n_q")?,
@@ -848,7 +851,9 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     );
 
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let (u_buf, u_size, u_off, _cacheable) = meta_binding.dynamic_binding();
+    // Bypass BindGroupCache: `partials` is freshly allocated per Split-K call,
+    // so caching would thrash sets and pin ephemeral scratch buffers.
     let bg1 = if let Some(bt) = block_indices {
         device.cached_dynamic_bind_group(
             DynamicLayoutKind::FlashDecodePaged,
@@ -861,7 +866,7 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
                 (&partials.buffer, None),
                 (&bt.buffer, None),
             ],
-            cacheable,
+            false,
         )
     } else {
         device.cached_dynamic_bind_group(
@@ -874,7 +879,7 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
                 (&v.buffer, None),
                 (&partials.buffer, None),
             ],
-            cacheable,
+            false,
         )
     };
 
@@ -886,7 +891,7 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
             (&partials.buffer, None),
             (&out.buffer, None),
         ],
-        cacheable,
+        false,
     );
 
     device.submit_pass_or_batch_retained(
@@ -927,6 +932,7 @@ fn alloc_splitk_partials(
             message: "flash_decode split output scratch overflows usize".to_string(),
         }
     })?;
+    let _ = to_u32(partial_len, "flash_decode partial_len")?;
     device.alloc_uninitialized::<f32>(partial_len)
 }
 
@@ -994,17 +1000,13 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
     let is_paged = block_indices.is_some();
     let max_storage = device.limits().max_storage_buffers_per_shader_stage;
     let fused_min_storage = if is_paged { 7 } else { 6 };
-    if is_paged && max_storage < 5 {
-        return Err(HephaestusError::Unsupported {
-            message: format!(
-                "flash_decode_paged_two_tier requires max_storage_buffers_per_shader_stage >= 5, device has {max_storage}"
-            ),
-        });
-    }
 
     let _ = to_u32(q.len(), "flash_decode_two_tier q.len")?;
     let _ = to_u32(k1.len(), "flash_decode_two_tier k1.len")?;
     let _ = to_u32(v1.len(), "flash_decode_two_tier v1.len")?;
+    if let Some(bt) = block_indices {
+        let _ = to_u32(bt.len(), "flash_decode_two_tier block_indices.len")?;
+    }
     let _ = to_u32(k2.len(), "flash_decode_two_tier k2.len")?;
     let _ = to_u32(v2.len(), "flash_decode_two_tier v2.len")?;
     let _ = to_u32(out.len(), "flash_decode_two_tier out.len")?;
@@ -1111,7 +1113,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             || flash_decode_merge_shader::<T>(d_cap),
         );
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-        let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+        let (u_buf, u_size, u_off, _cacheable) = meta_binding.dynamic_binding();
+        // Bypass BindGroupCache: `partials` is ephemeral per Split-K dispatch.
         let bg1 = if let Some(bt) = block_indices {
             device.cached_dynamic_bind_group(
                 layout_kind,
@@ -1126,7 +1129,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                     (&partials.buffer, None),
                     (&bt.buffer, None),
                 ],
-                cacheable,
+                false,
             )
         } else {
             device.cached_dynamic_bind_group(
@@ -1141,7 +1144,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                     (&v2.buffer, None),
                     (&partials.buffer, None),
                 ],
-                cacheable,
+                false,
             )
         };
         let bg2 = device.cached_dynamic_bind_group(
@@ -1152,7 +1155,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                 (&partials.buffer, None),
                 (&out.buffer, None),
             ],
-            cacheable,
+            false,
         );
         return device.submit_pass_or_batch_retained(
             "hephaestus-flash-decode-two-tier-splitk",
@@ -1197,6 +1200,14 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             block_size,
             tier1_len,
         );
+    }
+
+    if is_paged && max_storage < 5 {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "flash_decode_paged_two_tier requires max_storage_buffers_per_shader_stage >= 5, device has {max_storage}"
+            ),
+        });
     }
 
     let total_splits = plan.t1_splits + plan.t2_splits;
@@ -1267,9 +1278,10 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         eunomia::layout::bytes_of(&meta1),
         eunomia::layout::bytes_of(&meta2),
     )?;
-    let (u1_buf, u1_size, u1_off, c1) = meta1_binding.dynamic_binding();
-    let (u2_buf, u2_size, u2_off, c2) = meta2_binding.dynamic_binding();
+    let (u1_buf, u1_size, u1_off, _c1) = meta1_binding.dynamic_binding();
+    let (u2_buf, u2_size, u2_off, _c2) = meta2_binding.dynamic_binding();
 
+    // Bypass BindGroupCache: `partials` is ephemeral per downlevel 2-pass call.
     let bg1 = if let Some(bt) = block_indices {
         device.cached_dynamic_bind_group(
             DynamicLayoutKind::FlashDecodePaged,
@@ -1282,7 +1294,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                 (&partials.buffer, None),
                 (&bt.buffer, None),
             ],
-            c1,
+            false,
         )
     } else {
         device.cached_dynamic_bind_group(
@@ -1295,7 +1307,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                 (&v1.buffer, None),
                 (&partials.buffer, None),
             ],
-            c1,
+            false,
         )
     };
     let bg2 = device.cached_dynamic_bind_group(
@@ -1308,7 +1320,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             (&v2.buffer, None),
             (&partials.buffer, None),
         ],
-        c2,
+        false,
     );
     let bg_merge = device.cached_dynamic_bind_group(
         DynamicLayoutKind::FlashDecodeMerge,
@@ -1318,7 +1330,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             (&partials.buffer, None),
             (&out.buffer, None),
         ],
-        c1,
+        false,
     );
 
     device.submit_pass_or_batch_retained(
@@ -1542,6 +1554,26 @@ mod tests {
             .flash_decode_paged_into(&device, &q, &k, &v, &bt, &out_aliasing_bt, cfg, 2, 1, 2)
             .expect_err("out aliasing block_indices must be rejected");
         assert!(matches!(err, HephaestusError::InvalidConfiguration { .. }));
+
+        let err2 = WgpuFlashAttentionDecodeOps
+            .flash_decode_paged_two_tier_into(
+                &device,
+                &q,
+                &k,
+                &v,
+                &bt,
+                &k,
+                &v,
+                &out_aliasing_bt,
+                cfg,
+                2,
+                1,
+                2,
+                2,
+                1,
+            )
+            .expect_err("two-tier out aliasing block_indices must be rejected");
+        assert!(matches!(err2, HephaestusError::InvalidConfiguration { .. }));
     }
 
     #[test]

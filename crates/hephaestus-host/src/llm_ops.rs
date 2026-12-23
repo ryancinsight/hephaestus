@@ -403,14 +403,14 @@ fn flash_decode_two_tier_host<T: HostLlmFloat>(
         None => sink_end,
     };
     let total_visible = sink_end + total_len.saturating_sub(win_start);
-    let mut out_guard = out.write();
-    out_guard.fill(T::from_f32_val(0.0));
     if total_visible == 0 {
+        out.write().fill(T::from_f32_val(0.0));
         return Ok(());
     }
 
     let n_rep = cfg.n_q / cfg.n_kv;
     let scale = f64::from(cfg.scale);
+    let mut results = vec![0.0_f64; cfg.batch * cfg.n_q * cfg.d_head];
     let mut scores: Vec<(bool, usize, f64)> = Vec::with_capacity(total_visible);
     let mut acc = vec![0.0_f64; cfg.d_head];
     for b in 0..cfg.batch {
@@ -492,11 +492,15 @@ fn flash_decode_two_tier_host<T: HostLlmFloat>(
             }
             let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
             for d in 0..cfg.d_head {
-                #[allow(clippy::cast_possible_truncation)]
-                let val = (acc[d] * inv) as f32;
-                out_guard[qo_base + d] = T::from_f32_val(val);
+                results[qo_base + d] = acc[d] * inv;
             }
         }
+    }
+    let mut out_guard = out.write();
+    for (dst, &val) in out_guard.iter_mut().zip(results.iter()) {
+        #[allow(clippy::cast_possible_truncation)]
+        let v = val as f32;
+        *dst = T::from_f32_val(v);
     }
     Ok(())
 }
@@ -822,6 +826,36 @@ mod tests {
             .expect("two_tier eq");
         for (a, b) in out_ref.read().iter().zip(out_2t.read().iter()) {
             assert!((a - b).abs() < 1e-6, "two_tier mismatch: {a} vs {b}");
+        }
+
+        // Verify paged_two_tier numerical equivalence against concatenated
+        // logical tokens gathered through non-monotonic `good_bt = [1, 0]` (block_size=2).
+        let mut kp_cat = Vec::new();
+        let mut vp_cat = Vec::new();
+        let k_sl = k.read();
+        let v_sl = v.read();
+        for logical_pos in 0..3_usize {
+            let phys_block = [1_usize, 0_usize][logical_pos / 2];
+            let phys_pos = phys_block * 2 + (logical_pos % 2);
+            kp_cat.extend_from_slice(&k_sl[phys_pos * 4..(phys_pos + 1) * 4]);
+            vp_cat.extend_from_slice(&v_sl[phys_pos * 4..(phys_pos + 1) * 4]);
+        }
+        kp_cat.extend_from_slice(&k2.read()[..8]);
+        vp_cat.extend_from_slice(&v2.read()[..8]);
+        let kp_cat_b = dev.upload(&kp_cat).expect("kp_cat");
+        let vp_cat_b = dev.upload(&vp_cat).expect("vp_cat");
+        let out_pref = dev.alloc_zeroed::<f32>(8).expect("out_pref");
+        let out_p2t = dev.alloc_zeroed::<f32>(8).expect("out_p2t");
+        HostFlashAttentionDecodeOps
+            .flash_decode_into(&dev, &q, &kp_cat_b, &vp_cat_b, &out_pref, cfg_cat)
+            .expect("paged ref concat");
+        HostFlashAttentionDecodeOps
+            .flash_decode_paged_two_tier_into(
+                &dev, &q, &k, &v, &good_bt, &k2, &v2, &out_p2t, cfg2, 2, 2, 3, 3, 2,
+            )
+            .expect("paged_two_tier eq");
+        for (a, b) in out_pref.read().iter().zip(out_p2t.read().iter()) {
+            assert!((a - b).abs() < 1e-6, "paged_two_tier mismatch: {a} vs {b}");
         }
     }
 }

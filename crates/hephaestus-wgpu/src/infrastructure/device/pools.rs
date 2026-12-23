@@ -122,10 +122,12 @@ impl WgpuDevice {
     /// ```
     #[inline]
     pub fn clear_transient_pools(&self) {
+        // Release cached bind groups before dropping pooled uniform/arena buffers
+        // so secondary references do not keep evicted allocations alive.
+        self.bind_group_cache.clear();
         self.staging_pool.clear();
         self.uniform_pool.clear();
         self.clear_uniform_arena_pool();
-        self.bind_group_cache.clear();
         // The shadow retained bound must follow the release, or a later decay
         // check would see stale parking (harmless over-clear of an empty
         // pool, but avoidable).
@@ -198,7 +200,9 @@ impl WgpuDevice {
         if !buffer.belongs_to(&self.pipeline_cache) || buffer.buffer.usage() != STORAGE_USAGES {
             return;
         }
-        self.storage_pool.recycle(buffer.buffer);
+        if self.storage_pool.recycle(buffer.buffer) {
+            self.bind_group_cache.clear();
+        }
     }
 
     /// Snapshot current telemetry counters for the size-class storage slab pool.

@@ -24,6 +24,13 @@ const MAX_SLOTS: usize = 8;
 const DYNAMIC_LAYOUT_COUNT: usize = 17;
 
 /// Snapshot of [`WgpuDevice`]'s dynamic-offset bind-group cache telemetry.
+///
+/// Cached bind groups retain strong `wgpu::Buffer` handles (up to 2,048 entries)
+/// so repeated dispatches reusing the same slab and arena buffers avoid
+/// `create_bind_group` driver calls. Call
+/// [`WgpuDevice::clear_bind_group_cache`] at model or phase boundaries (in
+/// addition to automatic clears on pool drains and slab cap evictions) to
+/// release retained handles promptly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BindGroupCacheStats {
     /// Number of cache lookups that matched an existing bind group.
@@ -198,6 +205,8 @@ impl CacheEntry {
 struct BindGroupCacheInner {
     sets: Vec<[Option<CacheEntry>; NUM_WAYS]>,
     cursors: [u8; NUM_SETS],
+    ref_bits: [u8; NUM_SETS],
+    generation: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -213,6 +222,8 @@ impl Default for BindGroupCacheInner {
         Self {
             sets,
             cursors: [0; NUM_SETS],
+            ref_bits: [0; NUM_SETS],
+            generation: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -331,6 +342,8 @@ impl BindGroupCache {
                 }
             }
             inner.cursors = [0; NUM_SETS];
+            inner.ref_bits = [0; NUM_SETS];
+            inner.generation = inner.generation.wrapping_add(1);
             inner.entries = 0;
             drained
         };
@@ -358,24 +371,33 @@ impl BindGroupCache {
             key_buf[idx] = (buf, size.map_or(0, NonZeroU64::get));
         }
         let key = &key_buf[..bindings.len()];
-        let set_idx = usize::try_from(hash_key(kind, key)).unwrap_or(0) & (NUM_SETS - 1);
+        let h = hash_key(kind, key);
+        #[allow(clippy::cast_possible_truncation)]
+        let set_idx = ((h ^ (h >> 32)) as usize) & (NUM_SETS - 1);
 
-        {
+        let observed_gen = {
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(bg) = inner.sets[set_idx]
-                .iter()
-                .flatten()
-                .find(|entry| entry.matches(kind, key))
-                .map(|entry| entry.bind_group.clone())
+            if let Some((way, bg)) =
+                inner.sets[set_idx]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(way, slot)| {
+                        let entry = slot.as_ref()?;
+                        entry
+                            .matches(kind, key)
+                            .then(|| (way, entry.bind_group.clone()))
+                    })
             {
+                inner.ref_bits[set_idx] |= 1_u8 << way;
                 inner.hits = inner.hits.saturating_add(1);
                 return bg;
             }
             inner.misses = inner.misses.saturating_add(1);
-        }
+            inner.generation
+        };
 
         let bind_group = build_bind_group(device, layout, label, bindings);
         let mut slots = [const { None }; MAX_SLOTS];
@@ -394,25 +416,46 @@ impl BindGroupCache {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut existing = None;
-            for entry in inner.sets[set_idx].iter().flatten() {
-                if entry.matches(kind, key) {
-                    existing = Some(entry.bind_group.clone());
-                    break;
+            if inner.generation == observed_gen {
+                let mut existing = None;
+                for (way, entry) in inner.sets[set_idx].iter().enumerate() {
+                    if let Some(e) = entry
+                        && e.matches(kind, key)
+                    {
+                        existing = Some((way, e.bind_group.clone()));
+                        break;
+                    }
                 }
-            }
-            if let Some(bg) = existing {
-                (bg, Some(candidate))
-            } else if let Some(empty_idx) = inner.sets[set_idx].iter().position(Option::is_none) {
-                inner.sets[set_idx][empty_idx] = Some(candidate);
-                inner.entries = inner.entries.saturating_add(1);
-                (bind_group, None)
+                if let Some((way, bg)) = existing {
+                    inner.ref_bits[set_idx] |= 1_u8 << way;
+                    (bg, Some(candidate))
+                } else if let Some(empty_idx) = inner.sets[set_idx].iter().position(Option::is_none)
+                {
+                    inner.sets[set_idx][empty_idx] = Some(candidate);
+                    inner.ref_bits[set_idx] |= 1_u8 << empty_idx;
+                    inner.entries = inner.entries.saturating_add(1);
+                    (bind_group, None)
+                } else {
+                    let mut hand = usize::from(inner.cursors[set_idx]);
+                    let victim = loop {
+                        let bit = 1_u8 << hand;
+                        if (inner.ref_bits[set_idx] & bit) == 0 {
+                            break hand;
+                        }
+                        inner.ref_bits[set_idx] &= !bit;
+                        hand = (hand + 1) & 3;
+                    };
+                    inner.cursors[set_idx] =
+                        u8::try_from((victim + 1) & 3).expect("invariant: victim < 4");
+                    inner.ref_bits[set_idx] |= 1_u8 << victim;
+                    inner.evictions = inner.evictions.saturating_add(1);
+                    let evicted = inner.sets[set_idx][victim].replace(candidate);
+                    (bind_group, evicted)
+                }
             } else {
-                let victim = usize::from(inner.cursors[set_idx]);
-                inner.cursors[set_idx] = (inner.cursors[set_idx] + 1) & 3;
-                inner.evictions = inner.evictions.saturating_add(1);
-                let evicted = inner.sets[set_idx][victim].replace(candidate);
-                (bind_group, evicted)
+                // If `clear()` ran while we were building the bind group outside
+                // the lock, do not re-insert potentially stale/evicted buffer handles.
+                (bind_group, Some(candidate))
             }
         };
         drop(dropped);
@@ -445,6 +488,10 @@ impl WgpuDevice {
     }
 
     /// Snapshot current telemetry counters for the dynamic-offset bind-group cache.
+    ///
+    /// Note: cached bind groups retain strong `wgpu::Buffer` handles (up to
+    /// 2,048 entries). Call [`Self::clear_bind_group_cache`] at model or phase
+    /// boundaries to release memory eagerly.
     #[must_use]
     #[inline]
     pub fn bind_group_cache_stats(&self) -> BindGroupCacheStats {
@@ -453,6 +500,11 @@ impl WgpuDevice {
 
     /// Drop every cached dynamic-offset `wgpu::BindGroup` so retained slab or
     /// arena buffers are released promptly.
+    ///
+    /// Safe to call at model or phase boundaries; subsequent dispatches rebuild
+    /// bind groups lazily on demand. Also invoked automatically by
+    /// [`Self::drain_storage_pool`], [`Self::clear_transient_pools`], and when
+    /// storage slab recycling evicts idle slabs past the byte cap.
     #[inline]
     pub fn clear_bind_group_cache(&self) {
         self.bind_group_cache.clear();
