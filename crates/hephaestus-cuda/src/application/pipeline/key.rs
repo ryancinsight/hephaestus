@@ -165,6 +165,17 @@ pub(crate) enum PipelineKey {
         scalar: TypeId,
         width: u32,
     },
+    RmsNorm {
+        scalar: TypeId,
+    },
+    Rope {
+        scalar: TypeId,
+        width: u32,
+    },
+    SwiGlu {
+        scalar: TypeId,
+        width: u32,
+    },
     EmbeddingScatter {
         scalar: TypeId,
         width: u32,

@@ -105,6 +105,8 @@ mod embedding_contracts;
 mod batch_contracts;
 #[path = "f16_and_grid_contracts.rs"]
 mod f16_and_grid_contracts;
+#[path = "llm_contracts.rs"]
+mod llm_contracts;
 
 #[path = "full_reduction_contracts.rs"]
 mod full_reduction_contracts;

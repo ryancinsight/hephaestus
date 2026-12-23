@@ -46,6 +46,8 @@ pub mod interpolation_seam;
 pub mod linalg;
 /// Fluent dense-matrix traits.
 pub mod linalg_traits;
+/// Device-neutral fused LLM kernel seam implementations.
+pub mod llm_seam;
 /// Zero-copy mean cross-entropy delegation to Metal-selected WGPU.
 pub mod loss;
 /// Device-neutral masked-fill seam implementation.

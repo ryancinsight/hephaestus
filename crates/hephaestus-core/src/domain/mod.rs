@@ -57,6 +57,8 @@ pub mod interpolation;
 pub mod kernel;
 /// Launch-shape vocabulary for occupancy-planned dispatch.
 pub mod launch;
+/// Device-neutral fused LLM kernel seams (RMSNorm, RoPE, SwiGLU).
+pub mod llm_ops;
 /// Device-neutral classification-loss operands, planning, and dispatch seam.
 pub mod loss;
 /// Device-neutral n-D masked-fill seam.

@@ -49,6 +49,8 @@ pub mod index_put;
 pub mod index_select;
 /// Leto-backed rank-2 axis resampling (nearest / linear) seam implementor.
 pub mod interpolation;
+/// Host reference fused LLM kernel seam implementors (RMSNorm, RoPE, SwiGLU).
+pub mod llm_ops;
 /// Direct-loop n-D masked-fill seam implementor.
 pub mod masked_fill;
 /// Direct-loop nonzero-coordinate extraction implementor.
@@ -125,6 +127,7 @@ pub use gather::HostGatherOps;
 pub use index_put::HostIndexPutOps;
 pub use index_select::HostIndexSelectOps;
 pub use interpolation::HostInterpolationOps;
+pub use llm_ops::{HostRmsNormOps, HostRotaryEmbeddingOps, HostSwiGluOps};
 pub use masked_fill::HostMaskedFillOps;
 pub use nonzero::HostNonzeroOps;
 pub use pad::HostPadOps;

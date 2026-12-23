@@ -48,6 +48,7 @@ pub mod index_select_seam;
 pub mod interpolation_seam;
 /// Rank-2 matrix multiplication over strided layouts.
 pub mod linalg;
+pub mod llm_seam;
 /// Native HIP mean cross-entropy.
 pub mod loss;
 /// Device-neutral n-D masked-fill seam implementation.

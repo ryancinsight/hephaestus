@@ -56,6 +56,7 @@ pub mod index_put_seam;
 pub mod index_select_seam;
 /// Device-neutral rank-2 axis resampling (nearest / linear) seam.
 pub mod interpolation_seam;
+pub mod llm_seam;
 /// Native WGSL mean cross-entropy.
 pub mod loss;
 /// Device-neutral n-D masked-fill seam.

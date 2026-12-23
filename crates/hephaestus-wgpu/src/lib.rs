@@ -68,6 +68,7 @@ pub use application::linalg::{
 };
 #[cfg(any(feature = "decomposition", feature = "sparse"))]
 pub use application::linalg::{matexp, pinv};
+pub use application::llm_seam::{WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps};
 pub use application::loss::{
     CtcKernel, PreparedCrossEntropyBackward, PreparedCrossEntropyForward, WgpuCrossEntropyOps,
     WgpuCtcOps,

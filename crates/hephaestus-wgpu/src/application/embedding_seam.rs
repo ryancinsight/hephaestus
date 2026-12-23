@@ -30,7 +30,9 @@ use hephaestus_core::{
 };
 
 use crate::application::bindings::BindGroupEntries;
-use crate::application::pipeline::{cached_pipeline, encode_compute_pass, workgroups};
+use crate::application::pipeline::{
+    cached_pipeline, encode_compute_pass, encode_compute_pass_2d, workgroups, workgroups_2d,
+};
 use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -51,6 +53,63 @@ const WGSL_EMBEDDING_META: &str = r"struct EmbeddingMeta {
 ";
 
 struct EmbeddingGatherKernel;
+struct EmbeddingGatherUncheckedKernel;
+struct EmbeddingGatherUncheckedVec4Kernel;
+
+fn gather_unchecked_shader<T: DialectScalar<Wgsl>>(width: BlockWidth, use_vec4: bool) -> String {
+    let (decl_ty, dim_expr, idx_guard) = if use_vec4 {
+        (
+            format!("vec4<{}>", T::TYPE_TOKEN),
+            "gmeta.offsets.x >> 2u",
+            "idx >= num_embeddings",
+        )
+    } else {
+        (
+            T::TYPE_TOKEN.to_string(),
+            "gmeta.offsets.x",
+            "idx >= num_embeddings",
+        )
+    };
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> gmeta: EmbeddingMeta;
+@group(0) @binding(1) var<storage, read> emb_table: array<{decl_ty}>;
+@group(0) @binding(2) var<storage, read> indices: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<{decl_ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let dim_items = {dim_expr};
+    let rows = gmeta.offsets.z;
+    let total = rows * dim_items;
+    let max_g = total / {wg}u + select(0u, 1u, (total % {wg}u) != 0u);
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= max_g) {{
+        return;
+    }}
+    let linear = g * {wg}u + lid.x;
+    if (linear >= total) {{
+        return;
+    }}
+    let row = linear / dim_items;
+    let d = linear % dim_items;
+    let num_embeddings = gmeta.offsets.y;
+    let idx = indices[row];
+    if ({idx_guard}) {{
+        return;
+    }}
+    out[linear] = emb_table[idx * dim_items + d];
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_EMBEDDING_META,
+        wg = width.get(),
+    )
+}
 
 fn gather_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
@@ -257,6 +316,100 @@ where
             });
         }
         Ok(())
+    }
+
+    fn gather_into_unchecked(
+        &self,
+        device: &WgpuDevice,
+        table: &WgpuBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &WgpuBuffer<u32>,
+        output: &WgpuBuffer<T>,
+    ) -> Result<()> {
+        let rows = validate_embedding_gather_shape(
+            table.len(),
+            num_embeddings,
+            embedding_dim,
+            indices.len(),
+            output.len(),
+        )?;
+        if rows == 0 || embedding_dim == 0 {
+            return Ok(());
+        }
+        let block_width = BlockWidth::DEFAULT;
+        let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
+        let use_vec4 = embedding_dim.is_multiple_of(4)
+            && table.buffer.size().is_multiple_of(vec4_bytes)
+            && output.buffer.size().is_multiple_of(vec4_bytes);
+        let dim_items = if use_vec4 {
+            embedding_dim / 4
+        } else {
+            embedding_dim
+        };
+        let total = rows
+            .checked_mul(dim_items)
+            .ok_or_else(|| HephaestusError::DispatchFailed {
+                message: "embedding gather total item count overflows usize".to_string(),
+            })?;
+        let meta = EmbeddingMeta {
+            offsets: [
+                to_u32(embedding_dim, "embedding dimension")?,
+                to_u32(num_embeddings, "embedding count")?,
+                to_u32(rows, "dispatch size")?,
+                u32::MAX,
+            ],
+        };
+        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<EmbeddingMeta>(1)?)?;
+        device
+            .queue()
+            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+
+        let marker = if use_vec4 {
+            TypeId::of::<EmbeddingGatherUncheckedVec4Kernel>()
+        } else {
+            TypeId::of::<EmbeddingGatherUncheckedKernel>()
+        };
+        let label = if use_vec4 {
+            "hephaestus-embedding-gather-unchecked-vec4"
+        } else {
+            "hephaestus-embedding-gather-unchecked"
+        };
+        let pipeline = cached_pipeline(
+            device,
+            (marker, TypeId::of::<T>(), block_width.get()),
+            label,
+            || gather_unchecked_shader::<T>(block_width, use_vec4),
+        );
+        let (groups_x, groups_y) = workgroups_2d(workgroups(total, block_width)?)?;
+        let mut entries = BindGroupEntries::with_capacity(4);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: meta_buffer.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: table.buffer.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: indices.buffer.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: output.buffer.as_entire_binding(),
+        });
+        let bind_group = device
+            .inner()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &entries,
+            });
+        drop(entries);
+        device.submit_or_batch(label, [meta_buffer], |encoder| {
+            encode_compute_pass_2d(encoder, &pipeline, &bind_group, groups_x, groups_y, label);
+        })
     }
 
     fn scatter_add_into(

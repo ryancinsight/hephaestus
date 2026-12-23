@@ -45,6 +45,7 @@ pub mod index_select_seam;
 pub mod interpolation_seam;
 /// Linear algebra operations (matmul, batch matmul, trace, dot, norms).
 pub mod linalg;
+pub mod llm_seam;
 /// Native mean cross-entropy operations.
 pub mod loss;
 /// Device-neutral n-D masked-fill seam implementation.

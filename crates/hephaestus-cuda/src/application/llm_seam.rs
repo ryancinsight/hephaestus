@@ -1,0 +1,362 @@
+//! CUDA implementations of [`RmsNormOps`], [`RotaryEmbeddingOps`], and
+//! [`SwiGluOps`] for `f32` and `eunomia::F16` with `f32` internal math.
+
+use std::any::TypeId;
+
+use eunomia::{F16, Pod};
+use hephaestus_core::{
+    BlockWidth, DeviceBuffer, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
+    validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
+};
+
+use crate::application::pipeline::{
+    LaunchConfig, PipelineKey, cached_kernel, grid_size, launch_kernel,
+};
+use crate::device_ptr::DevicePtr;
+use crate::infrastructure::buffer::CudaBuffer;
+use crate::infrastructure::device::CudaDevice;
+
+trait CudaLlmScalar: Pod {
+    const PRELUDE: &'static str;
+    const TYPE_TOKEN: &'static str;
+    const TO_F32_OPEN: &'static str;
+    const TO_F32_CLOSE: &'static str;
+    const FROM_F32_OPEN: &'static str;
+    const FROM_F32_CLOSE: &'static str;
+}
+
+impl CudaLlmScalar for f32 {
+    const PRELUDE: &'static str = "";
+    const TYPE_TOKEN: &'static str = "float";
+    const TO_F32_OPEN: &'static str = "";
+    const TO_F32_CLOSE: &'static str = "";
+    const FROM_F32_OPEN: &'static str = "";
+    const FROM_F32_CLOSE: &'static str = "";
+}
+
+impl CudaLlmScalar for F16 {
+    const PRELUDE: &'static str = "#include <cuda_fp16.h>\n";
+    const TYPE_TOKEN: &'static str = "__half";
+    const TO_F32_OPEN: &'static str = "__half2float(";
+    const TO_F32_CLOSE: &'static str = ")";
+    const FROM_F32_OPEN: &'static str = "__float2half(";
+    const FROM_F32_CLOSE: &'static str = ")";
+}
+
+fn rms_norm_source<T: CudaLlmScalar>() -> String {
+    format!(
+        r#"{prelude}extern "C" __global__ void rms_norm_kernel(
+    const {ty}* x,
+    const {ty}* weight,
+    {ty}* out,
+    unsigned int rows,
+    unsigned int hidden,
+    float eps
+) {{
+    unsigned int row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ float smem[256];
+    unsigned int tid = threadIdx.x;
+    unsigned int base = row * hidden;
+    float sum_sq = 0.0f;
+    for (unsigned int i = tid; i < hidden; i += 256u) {{
+        float v = {to_o}x[base + i]{to_c};
+        sum_sq += v * v;
+    }}
+    smem[tid] = sum_sq;
+    __syncthreads();
+    for (unsigned int s = 128u; s > 0u; s >>= 1u) {{
+        if (tid < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }}
+    float scale = rsqrtf(smem[0] / (float)hidden + eps);
+    for (unsigned int i = tid; i < hidden; i += 256u) {{
+        float v = {to_o}x[base + i]{to_c};
+        float w = {to_o}weight[i]{to_c};
+        out[base + i] = {from_o}(v * scale * w){from_c};
+    }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        ty = T::TYPE_TOKEN,
+        to_o = T::TO_F32_OPEN,
+        to_c = T::TO_F32_CLOSE,
+        from_o = T::FROM_F32_OPEN,
+        from_c = T::FROM_F32_CLOSE,
+    )
+}
+
+fn rope_source<T: CudaLlmScalar>() -> String {
+    format!(
+        r#"{prelude}extern "C" __global__ void rope_kernel(
+    const {ty}* x,
+    const {ty}* cos_tbl,
+    const {ty}* sin_tbl,
+    {ty}* out,
+    unsigned int seq_len,
+    unsigned int half_dim,
+    unsigned int pos_offset,
+    unsigned int total_pairs
+) {{
+    unsigned int pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= total_pairs) return;
+    unsigned int d = pair % half_dim;
+    unsigned int tmp = pair / half_dim;
+    unsigned int s = tmp % seq_len;
+    unsigned int bh = tmp / seq_len;
+    unsigned int base = bh * (seq_len * half_dim * 2u) + s * (half_dim * 2u) + d;
+    unsigned int tbl_idx = (pos_offset + s) * half_dim + d;
+    float x0 = {to_o}x[base]{to_c};
+    float x1 = {to_o}x[base + half_dim]{to_c};
+    float c = {to_o}cos_tbl[tbl_idx]{to_c};
+    float sn = {to_o}sin_tbl[tbl_idx]{to_c};
+    out[base] = {from_o}(x0 * c - x1 * sn){from_c};
+    out[base + half_dim] = {from_o}(x0 * sn + x1 * c){from_c};
+}}
+"#,
+        prelude = T::PRELUDE,
+        ty = T::TYPE_TOKEN,
+        to_o = T::TO_F32_OPEN,
+        to_c = T::TO_F32_CLOSE,
+        from_o = T::FROM_F32_OPEN,
+        from_c = T::FROM_F32_CLOSE,
+    )
+}
+
+fn swiglu_source<T: CudaLlmScalar>() -> String {
+    format!(
+        r#"{prelude}extern "C" __global__ void swiglu_kernel(
+    const {ty}* gate,
+    const {ty}* up,
+    {ty}* out,
+    unsigned int len
+) {{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len) return;
+    float g = {to_o}gate[i]{to_c};
+    float u = {to_o}up[i]{to_c};
+    float e = expf(-fabsf(g));
+    float sig = (g >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+    float silu = (g < -3.402823466e+38f) ? -0.0f : (g * sig);
+    out[i] = {from_o}(silu * u){from_c};
+}}
+"#,
+        prelude = T::PRELUDE,
+        ty = T::TYPE_TOKEN,
+        to_o = T::TO_F32_OPEN,
+        to_c = T::TO_F32_CLOSE,
+        from_o = T::FROM_F32_OPEN,
+        from_c = T::FROM_F32_CLOSE,
+    )
+}
+
+fn dispatch_rms_norm<T: CudaLlmScalar>(
+    device: &CudaDevice,
+    x: &CudaBuffer<T>,
+    weight: &CudaBuffer<T>,
+    out: &CudaBuffer<T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    validate_rms_norm_shape(x.len(), weight.len(), out.len(), rows, hidden, eps)?;
+    if rows == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let mut rows_u32 = to_u32(rows, "rms_norm rows")?;
+    let mut hidden_u32 = to_u32(hidden, "rms_norm hidden")?;
+    let mut eps_val = eps;
+    let mut x_ptr = x.raw();
+    let mut w_ptr = weight.raw();
+    let mut o_ptr = out.raw();
+    let kernel = cached_kernel(
+        device,
+        PipelineKey::RmsNorm {
+            scalar: TypeId::of::<T>(),
+        },
+        "rms_norm_kernel",
+        rms_norm_source::<T>,
+    )?;
+    let mut args = [
+        core::ptr::addr_of_mut!(x_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(w_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(o_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(rows_u32).cast::<u32>().cast(),
+        core::ptr::addr_of_mut!(hidden_u32).cast::<u32>().cast(),
+        core::ptr::addr_of_mut!(eps_val).cast::<f32>().cast(),
+    ];
+    launch_kernel(
+        device,
+        &kernel,
+        LaunchConfig::linear(rows_u32, BlockWidth::DEFAULT),
+        &mut args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rope<T: CudaLlmScalar>(
+    device: &CudaDevice,
+    x: &CudaBuffer<T>,
+    cos: &CudaBuffer<T>,
+    sin: &CudaBuffer<T>,
+    out: &CudaBuffer<T>,
+    batch: usize,
+    heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+    pos_offset: usize,
+) -> Result<()> {
+    let total_pairs = validate_rope_shape(
+        x.len(),
+        cos.len(),
+        sin.len(),
+        out.len(),
+        batch,
+        heads,
+        seq_len,
+        head_dim,
+        pos_offset,
+    )?;
+    if total_pairs == 0 {
+        return Ok(());
+    }
+    let width = BlockWidth::DEFAULT;
+    let mut seq_u32 = to_u32(seq_len, "rope seq_len")?;
+    let mut half_u32 = to_u32(head_dim / 2, "rope half_dim")?;
+    let mut pos_u32 = to_u32(pos_offset, "rope pos_offset")?;
+    let mut pairs_u32 = to_u32(total_pairs, "rope total_pairs")?;
+    let mut x_ptr = x.raw();
+    let mut c_ptr = cos.raw();
+    let mut s_ptr = sin.raw();
+    let mut o_ptr = out.raw();
+    let kernel = cached_kernel(
+        device,
+        PipelineKey::Rope {
+            scalar: TypeId::of::<T>(),
+            width: width.get(),
+        },
+        "rope_kernel",
+        rope_source::<T>,
+    )?;
+    let mut args = [
+        core::ptr::addr_of_mut!(x_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(c_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(s_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(o_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(seq_u32).cast::<u32>().cast(),
+        core::ptr::addr_of_mut!(half_u32).cast::<u32>().cast(),
+        core::ptr::addr_of_mut!(pos_u32).cast::<u32>().cast(),
+        core::ptr::addr_of_mut!(pairs_u32).cast::<u32>().cast(),
+    ];
+    launch_kernel(
+        device,
+        &kernel,
+        LaunchConfig::linear(grid_size(total_pairs, width)?, width),
+        &mut args,
+    )
+}
+
+fn dispatch_swiglu<T: CudaLlmScalar>(
+    device: &CudaDevice,
+    gate: &CudaBuffer<T>,
+    up: &CudaBuffer<T>,
+    out: &CudaBuffer<T>,
+    len: usize,
+) -> Result<()> {
+    validate_swiglu_shape(gate.len(), up.len(), out.len(), len)?;
+    if len == 0 {
+        return Ok(());
+    }
+    let width = BlockWidth::DEFAULT;
+    let mut len_u32 = to_u32(len, "swiglu len")?;
+    let mut g_ptr = gate.raw();
+    let mut u_ptr = up.raw();
+    let mut o_ptr = out.raw();
+    let kernel = cached_kernel(
+        device,
+        PipelineKey::SwiGlu {
+            scalar: TypeId::of::<T>(),
+            width: width.get(),
+        },
+        "swiglu_kernel",
+        swiglu_source::<T>,
+    )?;
+    let mut args = [
+        core::ptr::addr_of_mut!(g_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(u_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(o_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(len_u32).cast::<u32>().cast(),
+    ];
+    launch_kernel(
+        device,
+        &kernel,
+        LaunchConfig::linear(grid_size(len, width)?, width),
+        &mut args,
+    )
+}
+
+/// CUDA device marker implementing [`RmsNormOps`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaRmsNormOps;
+
+/// CUDA device marker implementing [`RotaryEmbeddingOps`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaRotaryEmbeddingOps;
+
+/// CUDA device marker implementing [`SwiGluOps`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaSwiGluOps;
+
+macro_rules! impl_cuda_llm_ops {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl RmsNormOps<CudaDevice, $ty> for CudaRmsNormOps {
+                fn rms_norm_into(
+                    &self,
+                    device: &CudaDevice,
+                    x: &CudaBuffer<$ty>,
+                    weight: &CudaBuffer<$ty>,
+                    out: &CudaBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    dispatch_rms_norm(device, x, weight, out, rows, hidden, eps)
+                }
+            }
+
+            impl RotaryEmbeddingOps<CudaDevice, $ty> for CudaRotaryEmbeddingOps {
+                fn rope_into(
+                    &self,
+                    device: &CudaDevice,
+                    x: &CudaBuffer<$ty>,
+                    cos: &CudaBuffer<$ty>,
+                    sin: &CudaBuffer<$ty>,
+                    out: &CudaBuffer<$ty>,
+                    batch: usize,
+                    heads: usize,
+                    seq_len: usize,
+                    head_dim: usize,
+                    pos_offset: usize,
+                ) -> Result<()> {
+                    dispatch_rope(device, x, cos, sin, out, batch, heads, seq_len, head_dim, pos_offset)
+                }
+            }
+
+            impl SwiGluOps<CudaDevice, $ty> for CudaSwiGluOps {
+                fn swiglu_into(
+                    &self,
+                    device: &CudaDevice,
+                    gate: &CudaBuffer<$ty>,
+                    up: &CudaBuffer<$ty>,
+                    out: &CudaBuffer<$ty>,
+                    len: usize,
+                ) -> Result<()> {
+                    dispatch_swiglu(device, gate, up, out, len)
+                }
+            }
+        )+
+    };
+}
+
+impl_cuda_llm_ops!(f32, F16);

@@ -194,6 +194,7 @@ contract_cases!(
     f16_and_grid_contracts::f16_kernels_execute_end_to_end_on_metal,
     f16_and_grid_contracts::gemv_and_batched_matmul_parity_f32_and_f16,
     f16_and_grid_contracts::strided_identity_2d_grid_scales_past_16_7m_elements,
+    llm_contracts::llm_fused_ops_and_unchecked_gather_parity_on_metal,
     fusion_contracts::runtime_rank_elementwise_broadcast_matches_reference,
     fusion_contracts::runtime_rank_reduction_matches_reference,
     fusion_contracts::runtime_rank_empty_sum_uses_identity_and_mean_rejects_empty_axis,
@@ -291,7 +292,7 @@ contract_cases!(
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    162 + if cfg!(feature = "decomposition") {
+    163 + if cfg!(feature = "decomposition") {
         44
     } else {
         0
