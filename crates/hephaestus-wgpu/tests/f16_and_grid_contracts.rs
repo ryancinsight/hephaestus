@@ -3,13 +3,15 @@
 use super::device_features::device_with_optional_features;
 use eunomia::F16;
 use hephaestus_core::{
-    AddOp, AxisReductionOps, BlockWidth, CatOps, ComputeDevice, DeviceFeature, ElementwiseOps,
-    EmbeddingOps, IdentityOp, MulOp, StridedView, SumOp,
+    AddOp, ArgReduceOps, AxisReductionOps, BlockWidth, CatOps, ComputeDevice, DeviceFeature,
+    ElementwiseOps, EmbeddingOps, GeluTanhGradOp, GeluTanhOp, IdentityOp, MulOp, SiluGradOp, SiluOp,
+    StridedView, SumOp,
 };
 use hephaestus_wgpu::{
-    StridedOperand, WgpuAxisReductionOps, WgpuCatOps, WgpuDevice, WgpuElementwiseOps,
-    WgpuEmbeddingOps, binary_elementwise_into, matmul_into, scalar_elementwise_into,
-    scalar_elementwise_strided_into, unary_elementwise_into, unary_elementwise_strided_into,
+    StridedOperand, WgpuArgReduceOps, WgpuAxisReductionOps, WgpuCatOps, WgpuDevice,
+    WgpuElementwiseOps, WgpuEmbeddingOps, binary_elementwise_into, matmul_into,
+    scalar_elementwise_into, scalar_elementwise_strided_into, unary_elementwise_into,
+    unary_elementwise_strided_into,
 };
 use leto::Layout;
 
@@ -290,6 +292,76 @@ pub(crate) fn f16_kernels_execute_end_to_end_on_metal() {
         bits(&device.download_owned(&r3_out).expect("dl")),
         bits(&[neg_inf, three])
     );
+
+    // 9. F16 SiluOp / GeluTanhOp / SiluGradOp / GeluTanhGradOp compile and run cleanly
+    let act_in = device
+        .upload(&[
+            neg_inf,
+            F16::from_bits(0xC000), // -2.0
+            F16::ZERO,
+            two,
+        ])
+        .expect("act in");
+    let act_out = device.alloc_zeroed::<F16>(4).expect("act out");
+    unary_elementwise_into::<SiluOp, F16>(&device, &act_in, &act_out, BlockWidth::DEFAULT)
+        .expect("f16 SiluOp");
+    let silu = device.download_owned(&act_out).expect("dl silu");
+    assert_eq!(silu[0].to_f32(), 0.0);
+    assert!((silu[2].to_f32() - 0.0).abs() < 1e-3);
+    assert!((silu[3].to_f32() - (2.0 / (1.0 + (-2.0_f32).exp()))).abs() < 1e-2);
+
+    unary_elementwise_into::<SiluGradOp, F16>(&device, &act_in, &act_out, BlockWidth::DEFAULT)
+        .expect("f16 SiluGradOp");
+    let silu_g = device.download_owned(&act_out).expect("dl silu_g");
+    assert_eq!(silu_g[0].to_f32(), 0.0);
+    assert!((silu_g[2].to_f32() - 0.5).abs() < 1e-2);
+
+    unary_elementwise_into::<GeluTanhOp, F16>(&device, &act_in, &act_out, BlockWidth::DEFAULT)
+        .expect("f16 GeluTanhOp");
+    let gelu = device.download_owned(&act_out).expect("dl gelu");
+    assert_eq!(gelu[0].to_f32(), 0.0);
+    assert!((gelu[2].to_f32() - 0.0).abs() < 1e-3);
+    assert!(gelu[3].to_f32() > 1.9);
+
+    unary_elementwise_into::<GeluTanhGradOp, F16>(&device, &act_in, &act_out, BlockWidth::DEFAULT)
+        .expect("f16 GeluTanhGradOp");
+    let gelu_g = device.download_owned(&act_out).expect("dl gelu_g");
+    assert_eq!(gelu_g[0].to_f32(), 0.0);
+    assert!((gelu_g[2].to_f32() - 0.5).abs() < 1e-2);
+
+    // 10. F16 parallel argmax/argmin (axis_len >= 256) with exact lowest-index tie-breaking
+    let axis_len = 513_usize;
+    let mut arg_host = vec![F16::ZERO; 2 * axis_len];
+    // Row 0: tie for max at indices 17 and 400 (value 3.0); tie for min at 5 and 300 (-2.0).
+    arg_host[17] = three;
+    arg_host[400] = three;
+    arg_host[5] = F16::from_bits(0xC000); // -2.0
+    arg_host[300] = F16::from_bits(0xC000);
+    // Row 1: unique max at 512 (4.0), unique min at 257 (-2.0)
+    arg_host[axis_len + 512] = four;
+    arg_host[axis_len + 257] = F16::from_bits(0xC000);
+    let arg_buf = device.upload(&arg_host).expect("arg upload");
+    let arg_in_layout = Layout::c_contiguous([2, axis_len]).expect("arg in layout");
+    let arg_out_layout = Layout::c_contiguous([2, 1]).expect("arg out layout");
+    let arg_out = device.alloc_zeroed::<u32>(2).expect("arg out");
+    WgpuArgReduceOps
+        .argmax_axis_into(
+            &device,
+            StridedView::new(&arg_buf, &arg_in_layout),
+            1,
+            StridedView::new(&arg_out, &arg_out_layout),
+        )
+        .expect("f16 parallel argmax");
+    assert_eq!(device.download_owned(&arg_out).expect("dl argmax"), vec![17, 512]);
+    WgpuArgReduceOps
+        .argmin_axis_into(
+            &device,
+            StridedView::new(&arg_buf, &arg_in_layout),
+            1,
+            StridedView::new(&arg_out, &arg_out_layout),
+        )
+        .expect("f16 parallel argmin");
+    assert_eq!(device.download_owned(&arg_out).expect("dl argmin"), vec![5, 257]);
 }
 
 pub(crate) fn strided_identity_2d_grid_scales_past_16_7m_elements() {

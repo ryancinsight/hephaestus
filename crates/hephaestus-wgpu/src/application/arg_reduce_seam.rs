@@ -20,7 +20,9 @@ use hephaestus_core::{
 };
 
 use crate::application::bindings::BindGroupEntries;
-use crate::application::pipeline::{cached_pipeline, encode_compute_pass, workgroups};
+use crate::application::pipeline::{
+    cached_pipeline, encode_compute_pass, encode_compute_pass_2d, workgroups, workgroups_2d,
+};
 use crate::application::strided::{map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -62,7 +64,10 @@ enum ArgReduceDirection {
     Min,
 }
 
+const PARALLEL_THRESHOLD: usize = 256;
+
 struct ArgReduceKernel;
+struct ArgReduceParallelKernel;
 
 fn arg_reduce_shader<T: DialectScalar<Wgsl>>(
     width: BlockWidth,
@@ -75,7 +80,7 @@ fn arg_reduce_shader<T: DialectScalar<Wgsl>>(
         ArgReduceDirection::Min => "candidate < best_val",
     };
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> ameta: ArgReduceMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<u32>;
@@ -101,12 +106,96 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(out_off)] = best_idx;
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_ARG_REDUCE_META,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         axis = axis,
         other = other,
         better = better,
+    )
+}
+
+fn arg_reduce_parallel_shader<T: DialectScalar<Wgsl>>(
+    axis: usize,
+    direction: ArgReduceDirection,
+) -> String {
+    let other = 1 - axis;
+    let (better_strided, better_merge) = match direction {
+        ArgReduceDirection::Max => (
+            "cand > best_val || (cand == best_val && a < best_idx)",
+            "cand > best_val || (cand == best_val && cand_idx < best_idx)",
+        ),
+        ArgReduceDirection::Min => (
+            "cand < best_val || (cand == best_val && a < best_idx)",
+            "cand < best_val || (cand == best_val && cand_idx < best_idx)",
+        ),
+    };
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> ameta: ArgReduceMeta;
+@group(0) @binding(1) var<storage, read> input: array<{ty}>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+
+var<workgroup> shared_val: array<{ty}, 256>;
+var<workgroup> shared_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let lane = wid.y * nwg.x + wid.x;
+    if (lane >= ameta.offsets.z) {{
+        return;
+    }}
+    let tid = lid.x;
+    let axis_len = ameta.in_shape[{axis}];
+    let axis_stride = ameta.in_strides[{axis}];
+    let lane_base = i32(ameta.offsets.x) + i32(lane) * ameta.in_strides[{other}];
+
+    var best_val: {ty} = input[u32(lane_base + i32(tid) * axis_stride)];
+    var best_idx: u32 = tid;
+    for (var a: u32 = tid + 256u; a < axis_len; a = a + 256u) {{
+        let cand = input[u32(lane_base + i32(a) * axis_stride)];
+        if ({better_strided}) {{
+            best_val = cand;
+            best_idx = a;
+        }}
+    }}
+
+    shared_val[tid] = best_val;
+    shared_idx[tid] = best_idx;
+    workgroupBarrier();
+
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {{
+        if (tid < stride) {{
+            let cand = shared_val[tid + stride];
+            let cand_idx = shared_idx[tid + stride];
+            if ({better_merge}) {{
+                best_val = cand;
+                best_idx = cand_idx;
+                shared_val[tid] = best_val;
+                shared_idx[tid] = best_idx;
+            }}
+        }}
+        workgroupBarrier();
+    }}
+
+    if (tid == 0u) {{
+        let out_off = i32(ameta.offsets.y) + i32(lane) * ameta.out_strides[{other}];
+        out[u32(out_off)] = best_idx;
+    }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_ARG_REDUCE_META,
+        ty = T::TYPE_TOKEN,
+        axis = axis,
+        other = other,
+        better_strided = better_strided,
+        better_merge = better_merge,
     )
 }
 
@@ -166,7 +255,7 @@ where
 {
     let in_layout = input.layout;
     let out_layout = output.layout;
-    let (lanes, _axis_len) =
+    let (lanes, axis_len) =
         validate_arg_reduce_shape(axis, in_layout.shape(), out_layout.shape())?;
 
     in_layout
@@ -219,23 +308,36 @@ where
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
 
-    let pipeline = cached_pipeline(
-        device,
-        (
-            TypeId::of::<ArgReduceKernel>(),
-            TypeId::of::<T>(),
-            // `axis` and `direction` fold into the block-width slot of the
-            // shared `(TypeId, TypeId, u32)` cache key: distinct axes/
-            // directions must never collide on one cached pipeline.
-            block_width.get() * 4
-                + (axis as u32) * 2
-                + matches!(direction, ArgReduceDirection::Min) as u32,
-        ),
-        "hephaestus-arg-reduce",
-        || arg_reduce_shader::<T>(block_width, axis, direction),
-    );
+    let use_parallel = axis_len >= PARALLEL_THRESHOLD;
+    let pipeline = if use_parallel {
+        cached_pipeline(
+            device,
+            (
+                TypeId::of::<ArgReduceParallelKernel>(),
+                TypeId::of::<T>(),
+                (axis as u32) * 2 + u32::from(matches!(direction, ArgReduceDirection::Min)),
+            ),
+            "hephaestus-arg-reduce-parallel",
+            || arg_reduce_parallel_shader::<T>(axis, direction),
+        )
+    } else {
+        cached_pipeline(
+            device,
+            (
+                TypeId::of::<ArgReduceKernel>(),
+                TypeId::of::<T>(),
+                // `axis` and `direction` fold into the block-width slot of the
+                // shared `(TypeId, TypeId, u32)` cache key: distinct axes/
+                // directions must never collide on one cached pipeline.
+                block_width.get() * 4
+                    + (axis as u32) * 2
+                    + u32::from(matches!(direction, ArgReduceDirection::Min)),
+            ),
+            "hephaestus-arg-reduce",
+            || arg_reduce_shader::<T>(block_width, axis, direction),
+        )
+    };
 
-    let groups = workgroups(lanes, block_width)?;
     let mut entries = BindGroupEntries::with_capacity(3);
     entries.push(wgpu::BindGroupEntry {
         binding: 0,
@@ -262,13 +364,59 @@ where
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hephaestus-arg-reduce"),
         });
-    encode_compute_pass(
-        &mut encoder,
-        &pipeline,
-        &bind_group,
-        groups,
-        "hephaestus-arg-reduce",
-    );
+    if use_parallel {
+        let total_groups = u32::try_from(lanes).map_err(|_| HephaestusError::DispatchFailed {
+            message: format!("arg-reduce lane count {lanes} exceeds u32 workgroup range"),
+        })?;
+        let (groups_x, groups_y) = workgroups_2d(total_groups)?;
+        encode_compute_pass_2d(
+            &mut encoder,
+            &pipeline,
+            &bind_group,
+            groups_x,
+            groups_y,
+            "hephaestus-arg-reduce-parallel",
+        );
+    } else {
+        let groups = workgroups(lanes, block_width)?;
+        encode_compute_pass(
+            &mut encoder,
+            &pipeline,
+            &bind_group,
+            groups,
+            "hephaestus-arg-reduce",
+        );
+    }
     device.queue().submit(Some(encoder.finish()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arg_reduce_shaders_emit_f16_prelude_and_tie_break() {
+        let scalar = arg_reduce_shader::<eunomia::F16>(
+            BlockWidth::DEFAULT,
+            1,
+            ArgReduceDirection::Max,
+        );
+        assert!(scalar.starts_with("enable f16;"), "{scalar}");
+
+        let parallel_max = arg_reduce_parallel_shader::<eunomia::F16>(1, ArgReduceDirection::Max);
+        assert!(parallel_max.starts_with("enable f16;"), "{parallel_max}");
+        assert!(parallel_max.contains("@workgroup_size(256)"), "{parallel_max}");
+        assert!(
+            parallel_max.contains("cand > best_val || (cand == best_val && cand_idx < best_idx)"),
+            "{parallel_max}"
+        );
+
+        let parallel_min = arg_reduce_parallel_shader::<f32>(0, ArgReduceDirection::Min);
+        assert!(parallel_min.starts_with("struct ArgReduceMeta"), "{parallel_min}");
+        assert!(
+            parallel_min.contains("cand < best_val || (cand == best_val && cand_idx < best_idx)"),
+            "{parallel_min}"
+        );
+    }
 }

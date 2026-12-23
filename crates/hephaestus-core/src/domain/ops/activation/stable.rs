@@ -201,7 +201,7 @@ macro_rules! c_gelu_tanh_grad_expr {
 // stay past `-FLT_MAX`); `+inf` needs none (`inf·1`), and NaN propagates
 // through the failed comparisons.
 impl UnaryExpr<Wgsl> for SiluOp {
-    const EXPR: &'static str = "select(x / (1.0 + exp(-x)), -0.0, (x) < -3.402823466e+38)";
+    const EXPR: &'static str = "select(x / (1.0 + exp(-x)), -0.0, f32(x) < -3.402823466e+38f)";
 }
 impl UnaryExpr<CudaC> for SiluOp {
     const EXPR: &'static str = c_silu_expr!();
@@ -214,7 +214,7 @@ impl UnaryExpr<HipC> for SiluOp {
 // direct below `x = 2.63` and independent above (`SILU_GRAD_CROSSOVER`).
 // Both infinities guard explicitly (`±inf·0` unguarded); NaN propagates.
 impl UnaryExpr<Wgsl> for SiluGradOp {
-    const EXPR: &'static str = "select(select((1.0 / (1.0 + exp(-x))) * (1.0 + x * (1.0 - (1.0 / (1.0 + exp(-x))))), 1.0, (x) > 3.402823466e+38), 0.0, (x) < -3.402823466e+38)";
+    const EXPR: &'static str = "select(select((1.0 / (1.0 + exp(-x))) * (1.0 + x * (1.0 - (1.0 / (1.0 + exp(-x))))), 1.0, f32(x) > 3.402823466e+38f), 0.0, f32(x) < -3.402823466e+38f)";
 }
 impl UnaryExpr<CudaC> for SiluGradOp {
     const EXPR: &'static str = c_silu_grad_expr!();
@@ -248,7 +248,7 @@ impl UnaryExpr<HipC> for MishGradOp {
 // `x·σ(2z)` via `0.5·(1 + tanh(z)) = σ(2z)` (ADR 0061 Decision 6): the
 // retired `1 + tanh(z)` cancelled past `z = -4.4`. Same `-inf` guard as SiLU.
 impl UnaryExpr<Wgsl> for GeluTanhOp {
-    const EXPR: &'static str = "select(x / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x)))), -0.0, (x) < -3.402823466e+38)";
+    const EXPR: &'static str = "select(x / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x)))), -0.0, f32(x) < -3.402823466e+38f)";
 }
 impl UnaryExpr<CudaC> for GeluTanhOp {
     const EXPR: &'static str = c_gelu_tanh_expr!();
@@ -264,7 +264,7 @@ impl UnaryExpr<HipC> for GeluTanhOp {
 // product would make `0·inf` (the value function's early-out, mirrored
 // here). Both infinities guard explicitly.
 impl UnaryExpr<Wgsl> for GeluTanhGradOp {
-    const EXPR: &'static str = "select(select((1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) + 2.0 * x * (1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * (1.0 / (1.0 + exp(2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * 0.7978845608 * (1.0 + 0.134145 * x * x), 1.0, (x) > 3.402823466e+38), 0.0, (x) < -3.402823466e+38)";
+    const EXPR: &'static str = "select(select((1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) + 2.0 * x * (1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * (1.0 / (1.0 + exp(2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * 0.7978845608 * (1.0 + 0.134145 * x * x), 1.0, f32(x) > 3.402823466e+38f), 0.0, f32(x) < -3.402823466e+38f)";
 }
 impl UnaryExpr<CudaC> for GeluTanhGradOp {
     const EXPR: &'static str = c_gelu_tanh_grad_expr!();
