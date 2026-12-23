@@ -266,6 +266,7 @@ where
         groups,
         "hephaestus-where",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

@@ -77,6 +77,7 @@ impl WgpuCommandStream<'_> {
     /// caller can wait on exactly this submission (index-scoped poll)
     /// instead of draining the whole queue.
     pub(crate) fn submit_indexed(self) -> Result<wgpu::SubmissionIndex> {
+        self.device.flush_batch()?;
         let submission_index =
             checked_submit_indexed(self.device, "hephaestus-command-stream", self.encoder)?;
         // Subsequent queue writes to recycled uniforms follow this submission.

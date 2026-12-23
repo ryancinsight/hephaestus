@@ -68,6 +68,7 @@ pub use application::linalg::{
 };
 #[cfg(any(feature = "decomposition", feature = "sparse"))]
 pub use application::linalg::{matexp, pinv};
+pub use application::llm_seam::{WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps};
 pub use application::loss::{
     CtcKernel, PreparedCrossEntropyBackward, PreparedCrossEntropyForward, WgpuCrossEntropyOps,
     WgpuCtcOps,
@@ -145,7 +146,7 @@ pub use application::window::{
 pub use wgpu;
 
 pub use infrastructure::buffer::WgpuBuffer;
-pub use infrastructure::device::WgpuDevice;
+pub use infrastructure::device::{BatchGuard, WgpuDevice};
 
 #[cfg(feature = "decomposition")]
 pub use application::decomposition::{

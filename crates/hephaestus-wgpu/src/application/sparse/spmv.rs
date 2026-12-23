@@ -63,6 +63,7 @@ impl<T> PreparedSpmv<T> {
                     label: Some("hephaestus-spmv-prepared"),
                 });
         self.encode(&mut encoder);
+        let _flush_result = self.device.flush_batch();
         self.device.queue().submit(Some(encoder.finish()));
     }
 }

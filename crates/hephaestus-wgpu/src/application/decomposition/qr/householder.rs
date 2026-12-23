@@ -208,6 +208,7 @@ pub(crate) fn householder_trailing_update(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(dimension(spec.trail_cols, "HH workgroup count")?, 1, 1);
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

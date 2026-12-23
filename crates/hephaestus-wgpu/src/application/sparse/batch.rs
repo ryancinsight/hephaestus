@@ -86,6 +86,7 @@ pub fn submit_prepared_sparse_batch_iter<'op, T: DialectScalar<Wgsl> + Pod>(
     for operation in operations {
         operation.borrow().encode(&mut encoder);
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

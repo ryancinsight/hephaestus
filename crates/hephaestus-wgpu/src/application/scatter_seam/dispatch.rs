@@ -216,6 +216,7 @@ where
         groups,
         "hephaestus-scatter",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     let mut flag_host = [0u32; 1];
@@ -308,6 +309,7 @@ where
         groups,
         "hephaestus-scatter-copy",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

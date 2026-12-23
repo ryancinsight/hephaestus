@@ -412,6 +412,7 @@ pub(crate) fn write_matrix_region_compact_reusable(
             label: Some("hephaestus-matrix-region-upload-compact"),
         });
     encode_scatter(&mut encoder, &pipeline, &transfer)?;
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

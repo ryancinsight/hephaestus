@@ -172,24 +172,18 @@ where
         || cat_shader::<T>(block_width),
     );
 
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hephaestus-cat"),
-        });
-
     // The rank-8 lane holding `axis`: shapes pack leading ones, so the
     // operation rank occupies the trailing lanes.
     let padded_axis = to_u32(8 - N + axis, "cat axis lane")?;
     let out_strides = pad_strides(out_layout.strides())?;
     let out_offset = to_u32(out_layout.offset(), "output offset")?;
 
-    // Every pass keeps its uniform buffer alive until the shared submit:
-    // dropping a pooled buffer returns it to the recycle pool, so rebinding
-    // one handle per pass would hand every bind group the same buffer with
-    // the last pass's metadata. Holding them here forces distinct buffers,
-    // exactly as the pad seam holds its fill buffer past dispatch.
+    // Every pass keeps its uniform buffer alive until the shared submit (or
+    // deferred batch flush): dropping a pooled buffer returns it to the
+    // recycle pool, so rebinding one handle per pass would hand every bind
+    // group the same buffer with the last pass's metadata.
     let mut meta_buffers = Vec::with_capacity(inputs.len());
+    let mut passes = Vec::with_capacity(inputs.len());
 
     for (input, base) in inputs.iter().zip(bases.iter()) {
         let in_layout = input.layout;
@@ -248,18 +242,17 @@ where
                 })
         };
 
-        encode_compute_pass(
-            &mut encoder,
-            &pipeline,
-            &bind_group,
-            groups,
-            "hephaestus-cat",
-        );
+        passes.push((bind_group, groups));
         meta_buffers.push(meta_buffer);
     }
-    device.queue().submit(Some(encoder.finish()));
-    drop(meta_buffers);
-    Ok(())
+    if passes.is_empty() {
+        return Ok(());
+    }
+    device.submit_or_batch("hephaestus-cat", meta_buffers, |encoder| {
+        for (bind_group, groups) in &passes {
+            encode_compute_pass(encoder, &pipeline, bind_group, *groups, "hephaestus-cat");
+        }
+    })
 }
 
 #[cfg(test)]

@@ -268,6 +268,7 @@ where
         groups,
         "hephaestus-dot",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

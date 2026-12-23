@@ -148,9 +148,9 @@ impl StagingPoolAccounting {
         self.retained_bytes.store(0, Ordering::Relaxed);
     }
 }
-// Uniforms: metadata blocks of ≲256 B; ops acquire up to three per call
-// (`matmul_into`, `kron_into`), so 2/shard (the old 8/4) forced an
-// allocate-evict cycle on every 3-uniform call from one thread. 32 (8/shard)
-// retains at most ~8 KiB of uniforms per shard against the 1 MiB/4 budget.
-pub(super) const UNIFORM_POOL_MAX_BUFFERS: usize = 32;
+// Uniforms: metadata blocks of ≲256 B; deferred batching can retain up to
+// `BATCH_AUTO_FLUSH_OPS` (256) ops in flight (up to 3 uniforms per `matmul_into`).
+// 512 avoids pool churn inside wide batched decode loops while staying well
+// inside the 1 MiB/4 budget (~128 KiB worst case).
+pub(super) const UNIFORM_POOL_MAX_BUFFERS: usize = 512;
 pub(super) const UNIFORM_POOL_MAX_BYTES: u64 = 1024 * 1024;

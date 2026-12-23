@@ -380,6 +380,7 @@ pub(crate) fn device_solve(
             pass.dispatch_workgroups(dispatch.workgroups, 1, 1);
         }
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     // The uniform guards return their buffers to the pool on drop; the
     // submitted command buffer already holds its own references.

@@ -116,14 +116,9 @@ impl<T> PreparedReduction<T> {
         if self.work.is_empty() {
             return Ok(());
         }
-        let mut encoder = device
-            .inner()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hephaestus-prepared-reduction"),
-            });
-        self.encode(&mut encoder)?;
-        device.queue().submit(Some(encoder.finish()));
-        Ok(())
+        device.submit_or_batch("hephaestus-prepared-reduction", [], |encoder| {
+            self.work.encode(encoder, &self.output().buffer);
+        })
     }
 
     /// Return the 1-element output buffer holding the most recent dispatch result.
@@ -257,6 +252,7 @@ pub fn submit_prepared_mixed_reduction_batch<ScalarT, AxisT>(
         }
     }
 
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

@@ -89,6 +89,7 @@ impl WgpuDevice {
         timeout: Duration,
         label: &str,
     ) -> Result<()> {
+        self.flush_batch()?;
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index,

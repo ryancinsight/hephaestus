@@ -272,6 +272,7 @@ where
         );
         meta_buffers.push(meta_buffer);
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     drop(meta_buffers);
     Ok(())

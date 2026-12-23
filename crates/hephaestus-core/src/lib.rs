@@ -105,6 +105,10 @@ pub use domain::kernel::{
     MultiStorageKernel, UnaryStorageKernel,
 };
 pub use domain::launch::{BlockWidth, ceiling_quotient_source};
+pub use domain::llm_ops::{
+    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
+};
 pub use domain::loss::{
     CrossEntropyBackwardOperands, CrossEntropyForwardOperands, CrossEntropyOps, CrossEntropyPlan,
     CrossEntropyScalar, CrossEntropyStatus, plan_cross_entropy_backward,

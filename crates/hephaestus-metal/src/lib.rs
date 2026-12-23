@@ -52,6 +52,7 @@ pub use application::linalg_traits::MatrixDecompose;
 pub use application::linalg_traits::{
     AsGpuMatrixOperand, MatrixFunction, MatrixNorm, MatrixProduct, MatrixProperties, MatrixSolve,
 };
+pub use application::llm_seam::{MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalSwiGluOps};
 pub use application::loss::{CtcKernel, MetalCrossEntropyOps, MetalCtcOps};
 pub use application::masked_fill_seam::MetalMaskedFillOps;
 pub use application::nonzero_seam::MetalNonzeroOps;
@@ -119,6 +120,7 @@ pub use hephaestus_core::{
     CeluGradOp, CeluOp, HardshrinkGradOp, HardshrinkOp, HardtanhGradOp, HardtanhOp,
     LeakyReluGradOp, LeakyReluOp, SoftshrinkGradOp, SoftshrinkOp, ThresholdGradOp, ThresholdOp,
 };
+pub use hephaestus_wgpu::BatchGuard;
 pub use infrastructure::buffer::MetalBuffer;
 pub use infrastructure::device::MetalDevice;
 

@@ -242,6 +242,7 @@ where
         groups,
         "hephaestus-roll",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
     Ok(())
 }

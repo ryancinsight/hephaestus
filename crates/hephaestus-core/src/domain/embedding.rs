@@ -48,6 +48,37 @@ pub trait EmbeddingOps<D: ComputeDevice, T: Pod> {
         output: &D::Buffer<T>,
     ) -> Result<()>;
 
+    /// Gather `output[i] = table[indices[i]]` without device-to-host
+    /// out-of-range index readback.
+    ///
+    /// Callers must guarantee every index in `indices` is `< num_embeddings`.
+    /// The default implementation delegates to [`Self::gather_into`]; GPU
+    /// backends may override this with a zero-readback, fully parallel
+    /// `(row, dim)` gather suitable for command-encoder batching.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when buffer lengths do not agree with
+    /// `num_embeddings`/`embedding_dim` or when the backend dispatch fails.
+    fn gather_into_unchecked(
+        &self,
+        device: &D,
+        table: &D::Buffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &D::Buffer<u32>,
+        output: &D::Buffer<T>,
+    ) -> Result<()> {
+        self.gather_into(
+            device,
+            table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            output,
+        )
+    }
+
     /// Scatter-add the upstream gradient into the table gradient, in place:
     /// `grad_table[indices[i]] += grad_output[i]` (each a row of
     /// `embedding_dim` elements) for every `i`, accumulating into whatever

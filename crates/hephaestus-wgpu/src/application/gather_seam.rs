@@ -304,6 +304,7 @@ where
         groups,
         "hephaestus-gather",
     );
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     let mut flag_host = [0u32; 1];

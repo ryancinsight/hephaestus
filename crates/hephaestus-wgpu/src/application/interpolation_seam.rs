@@ -241,6 +241,7 @@ where
             groups,
             "hephaestus-interpolation",
         );
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

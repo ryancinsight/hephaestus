@@ -78,6 +78,7 @@ pub(crate) fn checked_submit_indexed(
     label: &'static str,
     encoder: wgpu::CommandEncoder,
 ) -> Result<wgpu::SubmissionIndex> {
+    device.flush_batch()?;
     device
         .scoped_operation(label, || Ok(device.queue().submit(Some(encoder.finish()))))
         .map_err(|error| match error {

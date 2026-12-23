@@ -70,10 +70,7 @@ pub(crate) fn encode_elementwise(
             entries,
         });
 
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    encode_compute_pass(&mut encoder, pipeline, &bind_group, groups, label);
-    device.queue().submit(Some(encoder.finish()));
-    Ok(())
+    device.submit_or_batch(label, [], |encoder| {
+        encode_compute_pass(encoder, pipeline, &bind_group, groups, label);
+    })
 }

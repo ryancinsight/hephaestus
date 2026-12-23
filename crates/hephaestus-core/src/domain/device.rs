@@ -33,6 +33,8 @@ pub enum DeviceFeature {
     MappablePrimaryBuffers,
     /// Immediate shader-data support.
     ImmediateData,
+    /// Subgroup (warp/wavefront/SIMD-group) arithmetic and reductions.
+    Subgroups,
 }
 
 /// Backend-neutral compute-resource limits.

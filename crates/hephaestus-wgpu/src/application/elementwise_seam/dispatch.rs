@@ -1,7 +1,7 @@
 use hephaestus_core::Result;
 
 use crate::application::pipeline::encode_compute_pass_2d;
-use crate::application::prepared::{checked_submit, validate_device_owner};
+use crate::application::prepared::validate_device_owner;
 use crate::infrastructure::device::WgpuDevice;
 
 use super::types::PreparedElementwise;
@@ -32,9 +32,7 @@ pub(crate) fn dispatch_prepared(
         return Ok(());
     }
 
-    let mut encoder = device
-        .inner()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    prepared.encode(&mut encoder, label);
-    checked_submit(device, label, encoder)
+    device.submit_or_batch(label, [], |encoder| {
+        prepared.encode(encoder, label);
+    })
 }

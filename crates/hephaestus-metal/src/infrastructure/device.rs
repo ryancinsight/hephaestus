@@ -3,7 +3,7 @@ use hephaestus_core::{
     ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceFeature,
     DeviceLimits, DevicePreference, Result,
 };
-use hephaestus_wgpu::WgpuDevice;
+use hephaestus_wgpu::{BatchGuard, WgpuDevice};
 
 use crate::infrastructure::buffer::MetalBuffer;
 
@@ -38,6 +38,40 @@ impl MetalDevice {
     #[inline]
     pub fn topology(&self) -> Option<&themis::GpuTopology> {
         self.inner.topology()
+    }
+
+    /// Open a deferred command-encoder batching scope on this device.
+    #[inline]
+    pub fn begin_batch(&self) -> BatchGuard<'_> {
+        self.inner.begin_batch()
+    }
+
+    /// Flush any pending deferred command-encoder batch without closing active
+    /// batch guards.
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by the flush.
+    #[inline]
+    pub fn flush_batch(&self) -> Result<()> {
+        self.inner.flush_batch()
+    }
+
+    /// Execute `f` inside a deferred command-encoder batching scope and flush
+    /// when `f` completes (if this is the outermost batch scope).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `f`, or the flush error if `f` succeeded
+    /// and flushing the outermost batch failed.
+    #[inline]
+    pub fn with_batch<R>(&self, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+        let guard = self.begin_batch();
+        let result = f(self);
+        let end_result = guard.finish();
+        let value = result?;
+        end_result?;
+        Ok(value)
     }
 }
 

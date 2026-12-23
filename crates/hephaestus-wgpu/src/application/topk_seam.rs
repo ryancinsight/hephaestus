@@ -275,6 +275,7 @@ where
             groups,
             "hephaestus-topk",
         );
+        device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
     }

@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.41.0] - 2026-12-23
+
+### Added
+
+- [minor] `hephaestus-core` 0.41.0 (with `hephaestus-{wgpu,cuda,rocm,metal}` 0.39.0 and `hephaestus-host` 0.38.0) adds `DeviceFeature::Subgroups` mapped to `wgpu::Features::SUBGROUP` (optional on WGPU/Metal; `false` on CUDA/ROCm).
+
+- [minor] High-bandwidth `M <= 4 && K >= 64` GEMV auto-routing in `hephaestus-wgpu::matmul_into` for `f32` and `F16`: `@workgroup_size(32, 4, 1)` coalesced `vec4` K-reduction (with strict host alignment guard and scalar fallback) for transposed `B` using native `subgroupAdd` (without `enable subgroups;` on `naga 30.0`, automatic shared-memory tree fallback) and `@workgroup_size(256)` output-parallel row-major `B` GEMV sharing an `M x 256` `f32` tile of `A`, plus `f32` accumulation across `F16` tiled GEMM and single-dispatch 3D `batched_matmul_into` (`GpuBatchedMatrixLayout`, with grid-limit and injective-stride validation).
+
+- [minor] Thread-safe deferred command-encoder batching on `WgpuDevice` and `MetalDevice`: `BatchGuard`, `begin_batch`, `flush_batch`, `with_batch`, and internal `submit_or_batch` (mutex never held across `queue.submit()`, panic-safe encoder ownership, pooled uniforms retained past submit with `UNIFORM_POOL_MAX_BUFFERS = 512`, auto-flush at 256 ops). Hot seams (`matmul`, `cat`, `elementwise`, `elementwise_seam`, `strided`, `reduction`, `arg_reduce`, `embedding`, `attention`, `fusion`, `llm`) route through `submit_or_batch`, and all 40 direct `queue().submit` / `queue.submit` sites (including `read_staging`, `write_bytes`, `wait_for_queue`, `WgpuCommandStream::submit_indexed`, `checked_submit_indexed`, and raw `status` resets) flush pending batches first.
+
+- [minor] Zero-readback parallel `EmbeddingOps::gather_into_unchecked` (defaulted in `hephaestus-core`; overridden in `hephaestus-wgpu`/`metal` with `vec4` fast path, scalar fallback, zero `error_flag` alloc/download, and `submit_or_batch`).
+
+- [minor] Single-role fused LLM seams in `hephaestus-core` (`RmsNormOps`, `RotaryEmbeddingOps`, `SwiGluOps` plus shape validators) implemented for `f32` and `F16` with `f32` internal math in `hephaestus-wgpu`/`metal` (including `vec4` fast paths, `subgroupAdd` with `sg_size <= 256u` guard and shared-memory fallback, illegal `weight`/`cos`/`sin` alias rejection, and zero-copy single-binding `read_write` in-place variants), `hephaestus-host`, `hephaestus-cuda`, and `hephaestus-rocm`.
+
+### Fixed
+
+- [patch] Fix `F16` literal overflow (`-3.402823466e+38`) in `SiluOp`, `SiluGradOp`, `GeluTanhOp`, and `GeluTanhGradOp` WGSL (`f32(x)` tail comparisons) and guard `GeluTanhGradOp` polynomial inputs for `|f32(x)| > 12.0` so `|x| >= 256.0` in `F16` returns exact `0.0`/`1.0` instead of `NaN` while preserving `NaN` propagation.
+
+- [patch] Emit `{prelude}` (`enable f16;`) at byte 0 in `ArgReduceOps` and add a 256-thread workgroup tree reduction kernel for `axis_len >= 256` preserving exact lowest-index tie-breaking.
+
+- [patch] Retain `meta_buffer` across both passes of `embedding_seam::scatter_add_into_with_padding` by encoding Pass 1 and Pass 2 in a single `submit_or_batch` call (preventing premature recycling when `num_embeddings == 0`).
+
+- [patch] Validate `rows * dim_items` (`embedding_seam`) and `total_pairs * 2` (`llm_seam`) fit in `u32`.
+
 ## [0.40.0] - 2026-12-22
 
 ### Breaking

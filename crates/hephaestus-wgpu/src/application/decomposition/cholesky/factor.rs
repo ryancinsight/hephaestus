@@ -382,6 +382,7 @@ pub(crate) fn zero_strict_upper(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
+    device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));
 
     Ok(())

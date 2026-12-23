@@ -1,5 +1,6 @@
 //! Device construction and adapter metadata.
 
+use super::batch::BatchState;
 use super::{
     STAGING_POOL_MAX_BUFFERS, STAGING_POOL_MAX_BYTES, StagingPoolAccounting,
     UNIFORM_POOL_MAX_BUFFERS, UNIFORM_POOL_MAX_BYTES, WgpuDevice,
@@ -42,6 +43,7 @@ impl WgpuDevice {
             // One completion slot per retained staging buffer: retaining more
             // callback state cannot improve the staging pool's warm capacity.
             map_completion_pool: Arc::new(MapCompletionPool::new(STAGING_POOL_MAX_BUFFERS)),
+            batch_state: Arc::new(BatchState::default()),
         }
     }
 

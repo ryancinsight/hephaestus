@@ -77,6 +77,7 @@ impl WgpuDevice {
             })?;
         // Acquire both owners before submission. If the callback is delivered
         // on another polling thread, its slot stays claimed until both exit.
+        self.flush_batch()?;
         let (completion, callback) = self.map_completion_pool.acquire();
         let submission = self.scoped_operation(label, || {
             let mut encoder = self

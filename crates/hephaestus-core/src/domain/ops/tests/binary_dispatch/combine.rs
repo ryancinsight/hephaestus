@@ -12,7 +12,7 @@ fn combine_and_identity_agree_per_dialect() {
     assert_eq!(<NegOp as UnaryExpr<HipC>>::EXPR, "-x");
     assert_eq!(
         <GeluTanhOp as UnaryExpr<Wgsl>>::EXPR,
-        "select(x / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x)))), -0.0, (x) < -3.402823466e+38)"
+        "select(x / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x)))), -0.0, f32(x) < -3.402823466e+38f)"
     );
     assert_eq!(
         <GeluTanhOp as UnaryExpr<CudaC>>::EXPR,
@@ -142,7 +142,7 @@ fn combine_and_identity_agree_per_dialect() {
     assert!(<GeluGradOp as UnaryExpr<Wgsl>>::EXPR.contains("(x) > 3.402823466e+38"));
     assert_eq!(
         <GeluTanhGradOp as UnaryExpr<Wgsl>>::EXPR,
-        "select(select((1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) + 2.0 * x * (1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * (1.0 / (1.0 + exp(2.0 * (0.7978845608 * (x + 0.044715 * x * x * x))))) * 0.7978845608 * (1.0 + 0.134145 * x * x), 1.0, (x) > 3.402823466e+38), 0.0, (x) < -3.402823466e+38)"
+        "select(select((1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (select(x, 0.0, abs(f32(x)) > 12.0) + 0.044715 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)))))) + 2.0 * select(x, 0.0, abs(f32(x)) > 12.0) * (1.0 / (1.0 + exp(-2.0 * (0.7978845608 * (select(x, 0.0, abs(f32(x)) > 12.0) + 0.044715 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)))))) * (1.0 / (1.0 + exp(2.0 * (0.7978845608 * (select(x, 0.0, abs(f32(x)) > 12.0) + 0.044715 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)))))) * 0.7978845608 * (1.0 + 0.134145 * select(x, 0.0, abs(f32(x)) > 12.0) * select(x, 0.0, abs(f32(x)) > 12.0)), 1.0, f32(x) > 12.0), 0.0, f32(x) < -12.0)"
     );
     assert_eq!(
         <GeluTanhGradOp as UnaryExpr<CudaC>>::EXPR,

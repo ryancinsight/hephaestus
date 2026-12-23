@@ -36,6 +36,25 @@ where
         )
     }
 
+    fn gather_into_unchecked(
+        &self,
+        device: &MetalDevice,
+        table: &MetalBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &MetalBuffer<u32>,
+        output: &MetalBuffer<T>,
+    ) -> Result<()> {
+        self.inner.gather_into_unchecked(
+            device.wgpu_device(),
+            &table.inner,
+            num_embeddings,
+            embedding_dim,
+            &indices.inner,
+            &output.inner,
+        )
+    }
+
     fn scatter_add_into(
         &self,
         device: &MetalDevice,
