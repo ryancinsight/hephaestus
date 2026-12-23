@@ -196,11 +196,9 @@ impl WgpuDevice {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.depth == 0 {
                 drop(state);
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some(label),
-                        });
+                let mut encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
                 encode(&mut encoder);
                 let uniforms_vec: Vec<PooledBuffer> = uniforms.into_iter().collect();
                 return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);

@@ -9,7 +9,9 @@ pub(super) fn batch_uniform_non_clobber_and_ordering() {
     };
 
     // 1. Uniform non-clobber across many batched ops using pooled uniforms.
-    let base = device.upload(&[1.0_f32, 2.0, 3.0, 4.0]).expect("upload base");
+    let base = device
+        .upload(&[1.0_f32, 2.0, 3.0, 4.0])
+        .expect("upload base");
     let mut outs = Vec::with_capacity(32);
     for _ in 0..32 {
         outs.push(device.alloc_zeroed::<f32>(4).expect("alloc out"));

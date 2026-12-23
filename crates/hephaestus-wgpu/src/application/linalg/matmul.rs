@@ -8,9 +8,7 @@ use super::layout::{
     GpuBatchedMatrixLayout, MatmulKernel,
 };
 use super::scalars::MatmulZero;
-use crate::application::pipeline::{
-    MAX_WORKGROUPS_PER_DIM, cached_pipeline, try_cached_pipeline,
-};
+use crate::application::pipeline::{MAX_WORKGROUPS_PER_DIM, cached_pipeline, try_cached_pipeline};
 use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -214,8 +212,14 @@ fn gemv_transposed_shader_source<T: MatmulZero>(use_vec4: bool, use_subgroups: b
     // `wgpu::Features::SUBGROUP` is enabled on the device.
     let (a_decl, b_decl, k_loop) = if use_vec4 {
         (
-            format!("@group(0) @binding(0) var<storage, read> a: array<vec4<{}>>;", T::TYPE_TOKEN),
-            format!("@group(0) @binding(1) var<storage, read> b: array<vec4<{}>>;", T::TYPE_TOKEN),
+            format!(
+                "@group(0) @binding(0) var<storage, read> a: array<vec4<{}>>;",
+                T::TYPE_TOKEN
+            ),
+            format!(
+                "@group(0) @binding(1) var<storage, read> b: array<vec4<{}>>;",
+                T::TYPE_TOKEN
+            ),
             r"    let k_vec = k >> 2u;
     if (col < n) {
         let a_base4 = u32((i32(a_layout.offset) + i32(row) * a_layout.strides.x) >> 2);
@@ -225,19 +229,27 @@ fn gemv_transposed_shader_source<T: MatmulZero>(use_vec4: bool, use_subgroups: b
             let bv = vec4<f32>(b[b_base4 + k4]);
             acc = acc + dot(av, bv);
         }
-    }".to_string(),
+    }"
+            .to_string(),
         )
     } else {
         (
-            format!("@group(0) @binding(0) var<storage, read> a: array<{}>;", T::TYPE_TOKEN),
-            format!("@group(0) @binding(1) var<storage, read> b: array<{}>;", T::TYPE_TOKEN),
+            format!(
+                "@group(0) @binding(0) var<storage, read> a: array<{}>;",
+                T::TYPE_TOKEN
+            ),
+            format!(
+                "@group(0) @binding(1) var<storage, read> b: array<{}>;",
+                T::TYPE_TOKEN
+            ),
             r"    if (col < n) {
         let a_base = i32(a_layout.offset) + i32(row) * a_layout.strides.x;
         let b_base = i32(b_layout.offset) + i32(col) * b_layout.strides.y;
         for (var kk: u32 = tid; kk < k; kk = kk + 32u) {
             acc = acc + f32(a[u32(a_base + i32(kk))]) * f32(b[u32(b_base + i32(kk))]);
         }
-    }".to_string(),
+    }"
+            .to_string(),
         )
     };
     let (smem_decl, sg_builtins, reduce_block) = if use_subgroups {
@@ -534,7 +546,11 @@ where
             } else if rhs.layout.strides()[1] == 1
                 && cols.div_ceil(256) <= MAX_WORKGROUPS_PER_DIM as usize
             {
-                let key = (TypeId::of::<GemvRowMajorKernel<T>>(), TypeId::of::<T>(), 256);
+                let key = (
+                    TypeId::of::<GemvRowMajorKernel<T>>(),
+                    TypeId::of::<T>(),
+                    256,
+                );
                 let pipeline = cached_pipeline(device, key, "hephaestus-gemv-rm", || {
                     gemv_row_major_shader_source::<T>()
                 });
@@ -781,7 +797,11 @@ where
         .queue()
         .write_buffer(&layout_uniforms[2], 0, eunomia::layout::bytes_of(&out_meta));
 
-    let key = (TypeId::of::<BatchedMatmulKernel<T>>(), TypeId::of::<T>(), 16);
+    let key = (
+        TypeId::of::<BatchedMatmulKernel<T>>(),
+        TypeId::of::<T>(),
+        16,
+    );
     let pipeline = cached_pipeline(device, key, "hephaestus-batched-matmul", || {
         batched_matmul_shader_source::<T>()
     });
@@ -884,12 +904,14 @@ mod tests {
 
     #[test]
     fn subgroup_gemv_shader_compiles_when_supported() {
-        let Ok(device) = WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
-            "hephaestus-subgroup-probe",
-            hephaestus_core::DevicePreference::HighPerformance,
-            &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
-            WgpuDevice::default_device_limits(),
-        ) else {
+        let Ok(device) =
+            WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
+                "hephaestus-subgroup-probe",
+                hephaestus_core::DevicePreference::HighPerformance,
+                &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
+                WgpuDevice::default_device_limits(),
+            )
+        else {
             return;
         };
         let has_sg = device.supports_device_feature(DeviceFeature::Subgroups);

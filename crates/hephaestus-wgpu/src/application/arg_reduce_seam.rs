@@ -255,8 +255,7 @@ where
 {
     let in_layout = input.layout;
     let out_layout = output.layout;
-    let (lanes, axis_len) =
-        validate_arg_reduce_shape(axis, in_layout.shape(), out_layout.shape())?;
+    let (lanes, axis_len) = validate_arg_reduce_shape(axis, in_layout.shape(), out_layout.shape())?;
 
     in_layout
         .validate_storage_len(input.buffer.len)
@@ -395,23 +394,26 @@ mod tests {
 
     #[test]
     fn arg_reduce_shaders_emit_f16_prelude_and_tie_break() {
-        let scalar = arg_reduce_shader::<eunomia::F16>(
-            BlockWidth::DEFAULT,
-            1,
-            ArgReduceDirection::Max,
-        );
+        let scalar =
+            arg_reduce_shader::<eunomia::F16>(BlockWidth::DEFAULT, 1, ArgReduceDirection::Max);
         assert!(scalar.starts_with("enable f16;"), "{scalar}");
 
         let parallel_max = arg_reduce_parallel_shader::<eunomia::F16>(1, ArgReduceDirection::Max);
         assert!(parallel_max.starts_with("enable f16;"), "{parallel_max}");
-        assert!(parallel_max.contains("@workgroup_size(256)"), "{parallel_max}");
+        assert!(
+            parallel_max.contains("@workgroup_size(256)"),
+            "{parallel_max}"
+        );
         assert!(
             parallel_max.contains("cand > best_val || (cand == best_val && cand_idx < best_idx)"),
             "{parallel_max}"
         );
 
         let parallel_min = arg_reduce_parallel_shader::<f32>(0, ArgReduceDirection::Min);
-        assert!(parallel_min.starts_with("struct ArgReduceMeta"), "{parallel_min}");
+        assert!(
+            parallel_min.starts_with("struct ArgReduceMeta"),
+            "{parallel_min}"
+        );
         assert!(
             parallel_min.contains("cand < best_val || (cand == best_val && cand_idx < best_idx)"),
             "{parallel_min}"
