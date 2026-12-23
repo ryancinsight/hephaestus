@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.42.0] - 2026-12-23
+
+`hephaestus-core` 0.42.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.40.0, `hephaestus-host` 0.39.0.
+
+### Added
+
+- [minor] Coalesced single open `ComputePass` deferred batching (`BatchInner::compute_pass` via `ComputePass::forget_lifetime()`, strictly closed before raw encoder ops, clears, flushes, and auto-flush), `BATCH_AUTO_FLUSH_OPS` raised `256 -> 2048`, `UNIFORM_POOL_MAX_BUFFERS` raised `512 -> 8192` (`UNIFORM_POOL_MAX_BYTES` `1 MiB -> 2 MiB`), and batch-aware `WgpuDevice::clear_buffer_zero` / `MetalDevice::clear_buffer_zero`.
+- [minor] 16-byte-aligned 4-sub-bin log2 size-class storage slab pooling (`StorageSlabPool`, min 64 B, default 256 MiB cap, double-recycle guard, OOM retry draining storage/staging/uniform pools) exposed via `StoragePoolStats`, `allocate_uninitialized_slab`, `recycle_storage_buffer`, `storage_pool_stats`, and `drain_storage_pool` on `WgpuDevice`/`MetalDevice`, plus `WgpuBuffer::logical_binding`.
+- [minor] Direct `ElementwiseOps::{unary_into, binary_into, scalar_into, typed_binary_into}` overrides on `WgpuElementwiseOps` (bypassing `PreparedElementwise`, `Arc::new`, and bind-group error scopes) with fast contiguous 1D WGSL kernels (explicit `len` uniform and `max_g` guard) and pure-CPU `validate_buffer_owner` checks.
+- [minor] Packed 96-byte `GpuMatrixLayouts` / `GpuBatchedMatrixLayouts` uniform buffer across `matmul`, `batched_matmul`, and `kron` (3x fewer uniform allocations and `write_buffer` calls).
+- [minor] 16B-wide `F16` GEMV (`GemvTransposedVec8Kernel` using `array<vec4<u32>>` + `unpack2x16float` with `f32` accumulation and `vec4`/scalar fallbacks) and 2-stage multi-workgroup `argmax`/`argmin` (`lanes <= 8 && axis_len >= 4096`) preserving exact lowest-index tie-breaking.
+- [minor] `RmsNormOps::rms_norm_offset_into` (defaulted in `hephaestus-core`, native on `hephaestus-wgpu`/`metal`, reference on `hephaestus-host`) plus `FlashAttentionDecodeOps<D, T>` and `FlashDecodeConfig` (single-pass and Split-K, native GQA, `f32` online-softmax accumulation, `Full`/`SlidingWindow`/`Sink+Window` contiguous mode within 4 storage buffers, and paged/block-sparse mode with checked block-table bounds) across all 5 backends.
+
+### Fixed
+
+- [patch] Fix oversized-slab safety before pooling: explicit `ReductionMeta` (`num_elements` uniform) for full-buffer reductions (prevents odd-length `F16` tail corruption), `logical_binding()` on `arrayLength(&...)` shaders, `stream::copy` copies `padded_size::<T>(src.len())?`, and `fill_zero` clears `Some(padded_size)`.
+- [patch] Replace $O(S^3 \cdot D)$ `sdp_attention` score-gradient recomputation with an $O(S \cdot D)$ `BackwardStage::RowDot` pre-pass packed into `score_workspace[score_elements..]` (stays within 4 storage buffers and validates `address_limit()`).
+- [patch] Harden `flash_decode` (`out.aliases(block_indices)` rejection, guarded `q_reg` load, `-inf`-safe online softmax update, workgroup/`u32` limits, `n_kv == 0` rejection, `kv_len > kv_stride` permitted for paged mode) and `rms_norm_offset_into` (`u32` end check, `weight`/nonzero-offset `x` aliasing rejection).
+
 ## [hephaestus-wgpu 0.39.1] - 2026-12-23
 
 ### Fixed
