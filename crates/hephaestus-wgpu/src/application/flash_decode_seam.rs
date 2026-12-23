@@ -196,6 +196,9 @@ fn flash_decode_stage1_shader<T: DialectScalar<Wgsl>>(
             if (tid == 0u) { smem[0] = smem[0] + smem[1]; }
             workgroupBarrier();
             full_dot = smem[0];
+            // Wait for every lane to read `smem[0]` before the next token
+            // iteration overwrites `smem[tid]` (WAR hazard on <32-wide SIMD).
+            workgroupBarrier();
         }",
         )
     } else {
@@ -213,7 +216,10 @@ fn flash_decode_stage1_shader<T: DialectScalar<Wgsl>>(
         workgroupBarrier();
         if (tid == 0u) { smem[0] = smem[0] + smem[1]; }
         workgroupBarrier();
-        let full_dot: f32 = smem[0];",
+        let full_dot: f32 = smem[0];
+        // Wait for every lane to read `smem[0]` before the next token
+        // iteration overwrites `smem[tid]` (WAR hazard on <32-wide SIMD).
+        workgroupBarrier();",
         )
     };
 
