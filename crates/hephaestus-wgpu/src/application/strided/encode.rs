@@ -3,15 +3,21 @@ use hephaestus_core::{BlockWidth, Result, StridedMeta};
 use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{workgroups, workgroups_2d};
 use crate::infrastructure::device::WgpuDevice;
+use crate::infrastructure::pool::PooledBuffer;
 
 /// Upload the meta uniform, bind `buffers` after it at consecutive slots, and
 /// dispatch `len` invocations across a 2D workgroup grid: the single encode path
 /// shared by every strided kernel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared strided encode helper threads extra pooled uniforms alongside metadata"
+)]
 pub(crate) fn encode_strided(
     device: &WgpuDevice,
     pipeline: &wgpu::ComputePipeline,
     meta: &StridedMeta,
     buffers: &[&wgpu::Buffer],
+    extra_uniforms: impl IntoIterator<Item = PooledBuffer>,
     len: usize,
     width: BlockWidth,
     label: &str,
@@ -46,13 +52,17 @@ pub(crate) fn encode_strided(
         });
     drop(entries);
 
-    device.submit_or_batch("hephaestus-strided", [meta_buffer], |encoder| {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(label),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups_x, groups_y, 1);
-    })
+    device.submit_or_batch(
+        "hephaestus-strided",
+        [meta_buffer].into_iter().chain(extra_uniforms),
+        |encoder| {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        },
+    )
 }

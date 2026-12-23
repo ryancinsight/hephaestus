@@ -89,7 +89,7 @@ jobs:
       cohort-json: >-
         {
           "hephaestus-host":"0.38.0",
-          "hephaestus-wgpu":"0.39.0",
+          "hephaestus-wgpu":"0.39.1",
           "hephaestus-cuda":"0.39.0",
           "hephaestus-rocm":"0.39.0"
         }

@@ -17,7 +17,19 @@
 use super::WgpuDevice;
 use crate::infrastructure::pool::PooledBuffer;
 use hephaestus_core::Result;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Pooled uniform buffer kept alive until strictly after `queue.submit()`
+/// returns.
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "inner pooled buffers are retained solely for Drop ordering after queue.submit()"
+)]
+pub(crate) enum RetainedUniform {
+    Owned(PooledBuffer),
+    Shared(Arc<PooledBuffer>),
+}
 
 /// Maximum recorded ops before an open batch automatically flushes.
 pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 256;
@@ -27,7 +39,7 @@ pub(super) struct BatchInner {
     depth: usize,
     encoder: Option<wgpu::CommandEncoder>,
     op_count: usize,
-    uniforms: Vec<PooledBuffer>,
+    uniforms: Vec<RetainedUniform>,
 }
 
 /// Shared deferred command-encoder batching state for a [`WgpuDevice`].
@@ -162,7 +174,7 @@ impl WgpuDevice {
         &self,
         label: &'static str,
         encoder: wgpu::CommandEncoder,
-        uniforms: Vec<PooledBuffer>,
+        uniforms: Vec<RetainedUniform>,
     ) -> Result<()> {
         let submit_result = self.scoped_operation(label, || {
             let _index = self.queue.submit(Some(encoder.finish()));
@@ -188,6 +200,39 @@ impl WgpuDevice {
         uniforms: impl IntoIterator<Item = PooledBuffer>,
         encode: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> Result<()> {
+        self.submit_or_batch_retained(
+            label,
+            uniforms.into_iter().map(RetainedUniform::Owned),
+            encode,
+        )
+    }
+
+    /// Variant of [`Self::submit_or_batch`] retaining shared [`Arc`] pooled
+    /// uniform handles owned by reusable `Prepared*` dispatch objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by immediate
+    /// submission or auto-flush.
+    pub(crate) fn submit_or_batch_shared(
+        &self,
+        label: &'static str,
+        uniforms: impl IntoIterator<Item = Arc<PooledBuffer>>,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> Result<()> {
+        self.submit_or_batch_retained(
+            label,
+            uniforms.into_iter().map(RetainedUniform::Shared),
+            encode,
+        )
+    }
+
+    fn submit_or_batch_retained(
+        &self,
+        label: &'static str,
+        uniforms: impl IntoIterator<Item = RetainedUniform>,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder),
+    ) -> Result<()> {
         let flush_pair = {
             let mut state = self
                 .batch_state
@@ -200,7 +245,7 @@ impl WgpuDevice {
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
                 encode(&mut encoder);
-                let uniforms_vec: Vec<PooledBuffer> = uniforms.into_iter().collect();
+                let uniforms_vec: Vec<RetainedUniform> = uniforms.into_iter().collect();
                 return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);
             }
             let mut encoder = state.encoder.take().unwrap_or_else(|| {

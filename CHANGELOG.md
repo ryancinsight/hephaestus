@@ -1,5 +1,18 @@
 # Changelog
 
+## [hephaestus-wgpu 0.39.1] - 2026-12-23
+
+### Fixed
+
+- [patch] Retain pooled uniform buffers strictly past `queue.submit()` across all six deferred command-encoder batching paths (`begin_batch()` / `with_batch()`) via `RetainedUniform::{Owned, Shared}` and `submit_or_batch_shared`:
+  - `elementwise_seam`: `PreparedElementwise::{_meta_buffer, _scalar_buffer}` stored as `Option<Arc<PooledBuffer>>` and cloned into `submit_or_batch_shared`.
+  - `elementwise/dispatch`, `parameterized_elementwise`, and `stateful_update`: `encode_elementwise` accepts and retains pooled uniforms (`[meta_buffer, parameter_buffer]` for parameterized unary and 1-/2-state stateful updates).
+  - `strided/encode` and `strided/scalar`: `encode_strided` chains `extra_uniforms` with `[meta_buffer]` (`[scalar_buffer]` for strided scalar dispatches).
+  - `reduction/dispatch`: `PreparedAxisReduction::_meta_buffer` stored as `Option<Arc<PooledBuffer>>` and cloned into `submit_or_batch_shared`.
+  - `attention/prepared`: `PreparedKernelState::Ready::_metadata` stored as `Arc<PooledBuffer>` and cloned in `dispatch_kernels`.
+- [patch] Guard `llm_seam` subgroup reduction with `sg_size > 0u && sg_size <= 256u && (256u % sg_size) == 0u` so non-divisor subgroup sizes fall back cleanly to the workgroup tree reduction.
+- [patch] Clarify `UNIFORM_POOL_MAX_BUFFERS` per-shard effective capacity comment (`512` nominal = `128` buffers / `256 KiB` per shard after `/4` split).
+
 ## [0.41.0] - 2026-12-23
 
 ### Added

@@ -118,7 +118,7 @@ where
         bind_group: Some(bind_group),
         groups_x,
         groups_y,
-        _meta_buffer: Some(meta_buffer),
+        _meta_buffer: Some(std::sync::Arc::new(meta_buffer)),
         _scalar_buffer: None,
     })
 }

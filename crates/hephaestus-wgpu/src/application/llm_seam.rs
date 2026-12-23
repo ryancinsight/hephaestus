@@ -148,7 +148,7 @@ fn rms_norm_shader<T: DialectScalar<Wgsl>>(
             "\n    @builtin(subgroup_size) sg_size: u32,\n    @builtin(subgroup_invocation_id) sg_id: u32,",
             r"    let sg_sum = subgroupAdd(sum_sq);
     var total_sq: f32 = 0.0;
-    if (sg_size <= 256u) {
+    if (sg_size > 0u && sg_size <= 256u && (256u % sg_size) == 0u) {
         let num_sgs = 256u / sg_size;
         if (sg_id == 0u) {
             smem[tid / sg_size] = sg_sum;
