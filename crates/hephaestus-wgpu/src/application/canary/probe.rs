@@ -242,7 +242,7 @@ fn probe_with<T: ScalarProbe<Reference = f64>>(
         probe_source::<T>(builtin)
     })?;
     let groups = workgroups(PROBE_LEN, BlockWidth::DEFAULT)?;
-    encode_elementwise(device, &pipeline, "hephaestus-canary", &entries, groups)?;
+    encode_elementwise(device, &pipeline, "hephaestus-canary", &entries, [], groups)?;
     let actual = device.download_owned(&output)?;
     Ok(report(builtin, width, &actual))
 }

@@ -88,11 +88,13 @@ where
         "hephaestus-strided-scalar",
         || scalar_shader::<Op, T>(width),
     );
+    let scalar_handle = wgpu::Buffer::clone(&scalar_buffer);
     encode_strided(
         device,
         &pipeline,
         &meta,
-        &[&a.buffer.buffer, &scalar_buffer, &out.buffer.buffer],
+        &[&a.buffer.buffer, &scalar_handle, &out.buffer.buffer],
+        [scalar_buffer],
         len,
         width,
         "hephaestus-strided-scalar",

@@ -96,6 +96,7 @@ where
                 resource: out.buffer.as_entire_binding(),
             },
         ],
+        [],
         groups,
     )
 }

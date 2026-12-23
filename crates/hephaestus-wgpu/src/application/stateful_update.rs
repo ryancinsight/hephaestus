@@ -178,14 +178,16 @@ where
         .states
         .first()
         .expect("invariant: planner validated state zero");
+    let meta_handle = wgpu::Buffer::clone(&meta_buffer);
+    let parameter_handle = wgpu::Buffer::clone(&parameter_buffer);
     let common = [
         wgpu::BindGroupEntry {
             binding: 0,
-            resource: meta_buffer.as_entire_binding(),
+            resource: meta_handle.as_entire_binding(),
         },
         wgpu::BindGroupEntry {
             binding: 1,
-            resource: parameter_buffer.as_entire_binding(),
+            resource: parameter_handle.as_entire_binding(),
         },
         wgpu::BindGroupEntry {
             binding: 2,
@@ -217,6 +219,7 @@ where
             &pipeline,
             "hephaestus-stateful-update",
             &entries,
+            [meta_buffer, parameter_buffer],
             workgroups(plan.len(), width)?,
         )
     } else {
@@ -225,6 +228,7 @@ where
             &pipeline,
             "hephaestus-stateful-update",
             &common,
+            [meta_buffer, parameter_buffer],
             workgroups(plan.len(), width)?,
         )
     }

@@ -32,7 +32,7 @@ pub(crate) fn dispatch_prepared(
         return Ok(());
     }
 
-    device.submit_or_batch(label, [], |encoder| {
+    device.submit_or_batch_shared(label, prepared.retained_uniforms(), |encoder| {
         prepared.encode(encoder, label);
     })
 }

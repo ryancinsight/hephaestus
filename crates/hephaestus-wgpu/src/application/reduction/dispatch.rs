@@ -46,7 +46,7 @@ pub struct PreparedAxisReduction<T> {
     /// it recycles back to the pool on drop (the bind group also keeps the
     /// underlying buffer alive; without the guard the buffer would escape the
     /// pool permanently).
-    _meta_buffer: Option<crate::infrastructure::pool::PooledBuffer>,
+    _meta_buffer: Option<std::sync::Arc<crate::infrastructure::pool::PooledBuffer>>,
     /// Storage binding used when the reduced input axis is empty. WGPU rejects
     /// zero-byte storage bindings even though the kernel only needs the output
     /// identity for that case.
@@ -68,15 +68,19 @@ impl<T> PreparedAxisReduction<T> {
         let Some(bind_group) = self.bind_group.as_ref() else {
             return Ok(());
         };
-        device.submit_or_batch("hephaestus-prepared-axis-reduction", [], |encoder| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hephaestus-prepared-axis-reduction"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(self.groups, 1, 1);
-        })
+        device.submit_or_batch_shared(
+            "hephaestus-prepared-axis-reduction",
+            self._meta_buffer.iter().cloned(),
+            |encoder| {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hephaestus-prepared-axis-reduction"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.dispatch_workgroups(self.groups, 1, 1);
+            },
+        )
     }
 }
 
@@ -231,7 +235,7 @@ where
         pipeline: Some(pipeline),
         bind_group: Some(bind_group),
         groups: dispatch.groups,
-        _meta_buffer: Some(meta_buffer),
+        _meta_buffer: Some(std::sync::Arc::new(meta_buffer)),
         _empty_input_buffer: empty_input_buffer,
         _marker: PhantomData,
     })

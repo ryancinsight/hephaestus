@@ -6,6 +6,7 @@ use hephaestus_core::{DialectScalar, HephaestusError, Result, UnaryExpr, Wgsl};
 use crate::application::pipeline::encode_compute_pass;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
+use crate::infrastructure::pool::PooledBuffer;
 
 pub(super) fn reject_output_alias<T, U>(
     input_label: &'static str,
@@ -60,6 +61,7 @@ pub(crate) fn encode_elementwise(
     pipeline: &wgpu::ComputePipeline,
     label: &'static str,
     entries: &[wgpu::BindGroupEntry<'_>],
+    uniforms: impl IntoIterator<Item = PooledBuffer>,
     groups: u32,
 ) -> Result<()> {
     let bind_group = device
@@ -70,7 +72,7 @@ pub(crate) fn encode_elementwise(
             entries,
         });
 
-    device.submit_or_batch(label, [], |encoder| {
+    device.submit_or_batch(label, uniforms, |encoder| {
         encode_compute_pass(encoder, pipeline, &bind_group, groups, label);
     })
 }

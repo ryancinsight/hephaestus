@@ -144,6 +144,7 @@ pub(super) fn evaluate(device: &WgpuDevice, inputs: &[f64]) -> Result<Vec<f64>> 
         &pipeline,
         "hephaestus-exp-routine",
         &entries,
+        [],
         groups,
     )?;
     device.download_owned(&output)

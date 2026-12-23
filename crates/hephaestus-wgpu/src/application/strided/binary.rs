@@ -86,6 +86,7 @@ where
         &pipeline,
         &meta,
         &[&a.buffer.buffer, &b.buffer.buffer, &out.buffer.buffer],
+        [],
         len,
         width,
         "hephaestus-strided-binary",

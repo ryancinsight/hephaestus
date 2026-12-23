@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use hephaestus_core::{AttentionSemanticStatus, ComputeDevice, Result};
 
 use crate::application::pipeline::encode_compute_pass;
@@ -16,7 +18,7 @@ enum PreparedKernelState {
     Ready {
         pipeline: wgpu::ComputePipeline,
         bind_group: wgpu::BindGroup,
-        _metadata: PooledBuffer,
+        _metadata: Arc<PooledBuffer>,
         groups: u32,
         label: &'static str,
     },
@@ -43,7 +45,7 @@ impl PreparedAttentionKernel {
             state: PreparedKernelState::Ready {
                 pipeline,
                 bind_group,
-                _metadata: metadata,
+                _metadata: Arc::new(metadata),
                 groups,
                 label,
             },
@@ -66,6 +68,13 @@ impl PreparedAttentionKernel {
             return;
         };
         encode_compute_pass(encoder, pipeline, bind_group, *groups, label);
+    }
+
+    fn retained_uniform(&self) -> Option<Arc<PooledBuffer>> {
+        match &self.state {
+            PreparedKernelState::Empty => None,
+            PreparedKernelState::Ready { _metadata, .. } => Some(Arc::clone(_metadata)),
+        }
     }
 
     const fn label(&self) -> Option<&'static str> {
@@ -189,7 +198,11 @@ fn dispatch_kernels<'a>(
     let Some(label) = kernels.iter().find_map(|kernel| kernel.label()) else {
         return Ok(());
     };
-    device.submit_or_batch(label, [], |encoder| {
+    let uniforms: smallvec::SmallVec<[Arc<PooledBuffer>; 10]> = kernels
+        .iter()
+        .filter_map(|kernel| kernel.retained_uniform())
+        .collect();
+    device.submit_or_batch_shared(label, uniforms, |encoder| {
         for kernel in kernels {
             kernel.encode(encoder);
         }
