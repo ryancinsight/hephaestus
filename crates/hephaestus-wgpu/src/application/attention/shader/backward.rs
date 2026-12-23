@@ -3,6 +3,7 @@ use super::prelude::prelude;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::application::attention) enum BackwardStage {
+    RowDot,
     Score,
     Query,
     Key,
@@ -15,6 +16,7 @@ pub(in crate::application::attention) fn backward_shader<T: WgslAttentionScalar>
 ) -> String {
     let prelude = prelude::<T>(width);
     let (bindings, body) = match stage {
+        BackwardStage::RowDot => (row_dot_bindings::<T>(), row_dot_body::<T>()),
         BackwardStage::Score => (score_bindings::<T>(), score_body::<T>()),
         BackwardStage::Query => (query_bindings::<T>(), query_body::<T>()),
         BackwardStage::Key => (key_bindings::<T>(), key_body::<T>()),
@@ -29,6 +31,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
 }}
 "#
     )
+}
+
+fn row_dot_bindings<T: WgslAttentionScalar>() -> String {
+    score_bindings::<T>()
 }
 
 fn score_bindings<T: WgslAttentionScalar>() -> String {
@@ -72,6 +78,37 @@ fn value_bindings<T: WgslAttentionScalar>() -> String {
     )
 }
 
+fn row_dot_body<T: WgslAttentionScalar>() -> String {
+    format!(
+        r#"
+    let rows = parameters.dimensions.x * parameters.dimensions.y;
+    if (id.x >= rows) {{ return; }}
+    let elements = rows * parameters.dimensions.z;
+    let query_index = id.x % parameters.dimensions.y;
+    let batch = id.x / parameters.dimensions.y;
+    var projection: {ty} = 0.0;
+    var feature = 0u;
+    loop {{
+        if (feature >= parameters.value_and_flags.x) {{ break; }}
+        var out_feat: {ty} = 0.0;
+        var candidate = 0u;
+        loop {{
+            if (candidate >= parameters.dimensions.z) {{ break; }}
+            out_feat += weights[physical(parameters.weights, batch, query_index, candidate)] *
+                value[physical(parameters.value, batch, candidate, feature)];
+            candidate += 1u;
+        }}
+        projection += grad_output[
+            physical(parameters.grad_output, batch, query_index, feature)
+        ] * out_feat;
+        feature += 1u;
+    }}
+    score_gradient[elements + id.x] = projection;
+"#,
+        ty = T::TYPE_TOKEN,
+    )
+}
+
 fn score_body<T: WgslAttentionScalar>() -> String {
     format!(
         r#"
@@ -81,23 +118,7 @@ fn score_body<T: WgslAttentionScalar>() -> String {
     let row = id.x / parameters.dimensions.z;
     let query_index = row % parameters.dimensions.y;
     let batch = row / parameters.dimensions.y;
-    var projection: {ty} = 0.0;
-    var candidate = 0u;
-    loop {{
-        if (candidate >= parameters.dimensions.z) {{ break; }}
-        var candidate_gradient: {ty} = 0.0;
-        var feature = 0u;
-        loop {{
-            if (feature >= parameters.value_and_flags.x) {{ break; }}
-            candidate_gradient += grad_output[
-                physical(parameters.grad_output, batch, query_index, feature)
-            ] * value[physical(parameters.value, batch, candidate, feature)];
-            feature += 1u;
-        }}
-        projection += weights[physical(parameters.weights, batch, query_index, candidate)] *
-            candidate_gradient;
-        candidate += 1u;
-    }}
+    let projection = score_gradient[elements + row];
     var current_gradient: {ty} = 0.0;
     var feature = 0u;
     loop {{

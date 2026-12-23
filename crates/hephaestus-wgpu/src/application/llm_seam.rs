@@ -7,13 +7,13 @@ use std::any::TypeId;
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
     BlockWidth, DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError, Result, RmsNormOps,
-    RotaryEmbeddingOps, SwiGluOps, Wgsl, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape,
+    RotaryEmbeddingOps, SwiGluOps, Wgsl, validate_rms_norm_offset_shape, validate_rms_norm_shape,
+    validate_rope_shape, validate_swiglu_shape,
 };
 
 use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{
-    cached_pipeline, encode_compute_pass_2d, try_cached_pipeline, workgroups, workgroups_2d,
+    cached_pipeline, try_cached_pipeline, workgroups, workgroups_2d,
 };
 use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -27,7 +27,7 @@ struct RmsNormMeta {
     rows: u32,
     hidden: u32,
     eps: f32,
-    _pad: u32,
+    x_offset: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<RmsNormMeta>() == 16);
@@ -102,18 +102,24 @@ fn rms_norm_shader<T: DialectScalar<Wgsl>>(
         )
     };
     let (sum_sq_body, write_body) = if use_vec4 {
+        let x_base_expr = if in_place {
+            "let x_base = base;"
+        } else {
+            "let x_base = (params.x_offset >> 2u) + base;"
+        };
         (
             format!(
                 r"    let h_vec = params.hidden >> 2u;
     let base = row * h_vec;
+    {x_base_expr}
     for (var i: u32 = tid; i < h_vec; i = i + 256u) {{
-        let v = vec4<f32>({x_name}[base + i]);
+        let v = vec4<f32>({x_name}[x_base + i]);
         sum_sq = sum_sq + dot(v, v);
     }}"
             ),
             format!(
                 r"    for (var i: u32 = tid; i < h_vec; i = i + 256u) {{
-        let v = vec4<f32>({x_name}[base + i]);
+        let v = vec4<f32>({x_name}[x_base + i]);
         let w = vec4<f32>(weight[i]);
         {out_name}[base + i] = vec4<{ty}>(v * scale * w);
     }}",
@@ -121,18 +127,24 @@ fn rms_norm_shader<T: DialectScalar<Wgsl>>(
             ),
         )
     } else {
+        let x_base_expr = if in_place {
+            "let x_base = base;"
+        } else {
+            "let x_base = params.x_offset + base;"
+        };
         (
             format!(
                 r"    let h = params.hidden;
     let base = row * h;
+    {x_base_expr}
     for (var i: u32 = tid; i < h; i = i + 256u) {{
-        let v = f32({x_name}[base + i]);
+        let v = f32({x_name}[x_base + i]);
         sum_sq = sum_sq + v * v;
     }}"
             ),
             format!(
                 r"    for (var i: u32 = tid; i < h; i = i + 256u) {{
-        let v = f32({x_name}[base + i]);
+        let v = f32({x_name}[x_base + i]);
         let w = f32(weight[i]);
         {out_name}[base + i] = {ty}(v * scale * w);
     }}",
@@ -192,7 +204,7 @@ struct RmsNormMeta {{
     rows: u32,
     hidden: u32,
     eps: f32,
-    _pad: u32,
+    x_offset: u32,
 }}
 
 {bindings}
@@ -453,6 +465,49 @@ fn dispatch_rms_norm<T: DialectScalar<Wgsl> + Pod>(
     eps: f32,
 ) -> Result<()> {
     validate_rms_norm_shape(x.len(), weight.len(), out.len(), rows, hidden, eps)?;
+    dispatch_rms_norm_offset_unchecked(device, x, 0, weight, out, rows, hidden, eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rms_norm_offset<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    x: &WgpuBuffer<T>,
+    x_offset: usize,
+    weight: &WgpuBuffer<T>,
+    out: &WgpuBuffer<T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    validate_rms_norm_offset_shape(
+        x.len(),
+        x_offset,
+        weight.len(),
+        out.len(),
+        rows,
+        hidden,
+        eps,
+    )?;
+    if x_offset != 0 && x.aliases(out) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rms_norm_offset_into does not support in-place aliasing when x_offset > 0"
+                .to_string(),
+        });
+    }
+    dispatch_rms_norm_offset_unchecked(device, x, x_offset, weight, out, rows, hidden, eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rms_norm_offset_unchecked<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    x: &WgpuBuffer<T>,
+    x_offset: usize,
+    weight: &WgpuBuffer<T>,
+    out: &WgpuBuffer<T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
     if weight.aliases(out) {
         return Err(HephaestusError::InvalidConfiguration {
             message: "rms_norm output buffer must not alias weight buffer".to_string(),
@@ -464,14 +519,22 @@ fn dispatch_rms_norm<T: DialectScalar<Wgsl> + Pod>(
     let in_place = x.aliases(out);
     let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
     let use_vec4 = hidden.is_multiple_of(4)
+        && x_offset.is_multiple_of(4)
         && x.buffer.size().is_multiple_of(vec4_bytes)
         && weight.buffer.size().is_multiple_of(vec4_bytes)
         && out.buffer.size().is_multiple_of(vec4_bytes);
+    let x_end = rows
+        .checked_mul(hidden)
+        .and_then(|n| x_offset.checked_add(n))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "rms_norm x_offset + rows * hidden overflows usize".to_string(),
+        })?;
+    let _ = to_u32(x_end, "rms_norm x end")?;
     let meta = RmsNormMeta {
         rows: to_u32(rows, "rms_norm rows")?,
         hidden: to_u32(hidden, "rms_norm hidden")?,
         eps,
-        _pad: 0,
+        x_offset: to_u32(x_offset, "rms_norm x_offset")?,
     };
     let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<RmsNormMeta>(1)?)?;
     device
@@ -520,8 +583,10 @@ fn dispatch_rms_norm<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_or_batch(label, [meta_buffer], |encoder| {
-        encode_compute_pass_2d(encoder, &pipeline, &bind_group, groups_x, groups_y, label);
+    device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
 
@@ -635,15 +700,10 @@ fn dispatch_rope<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_or_batch("hephaestus-rope", [meta_buffer], |encoder| {
-        encode_compute_pass_2d(
-            encoder,
-            &pipeline,
-            &bind_group,
-            groups_x,
-            groups_y,
-            "hephaestus-rope",
-        );
+    device.submit_pass_or_batch("hephaestus-rope", [meta_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
 
@@ -756,8 +816,10 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
             entries: &entries,
         });
     drop(entries);
-    device.submit_or_batch(label, [meta_buffer], |encoder| {
-        encode_compute_pass_2d(encoder, &pipeline, &bind_group, groups_x, groups_y, label);
+    device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups_x, groups_y, 1);
     })
 }
 
@@ -788,6 +850,20 @@ macro_rules! impl_wgpu_llm_ops {
                     eps: f32,
                 ) -> Result<()> {
                     dispatch_rms_norm(device, x, weight, out, rows, hidden, eps)
+                }
+
+                fn rms_norm_offset_into(
+                    &self,
+                    device: &WgpuDevice,
+                    x: &WgpuBuffer<$ty>,
+                    x_offset: usize,
+                    weight: &WgpuBuffer<$ty>,
+                    out: &WgpuBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    dispatch_rms_norm_offset(device, x, x_offset, weight, out, rows, hidden, eps)
                 }
             }
 

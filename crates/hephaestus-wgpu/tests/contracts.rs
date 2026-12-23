@@ -105,8 +105,12 @@ mod embedding_contracts;
 mod batch_contracts;
 #[path = "f16_and_grid_contracts.rs"]
 mod f16_and_grid_contracts;
+#[path = "h2_kernels_contracts.rs"]
+mod h2_kernels_contracts;
 #[path = "llm_contracts.rs"]
 mod llm_contracts;
+#[path = "slab_and_batch_contracts.rs"]
+mod slab_and_batch_contracts;
 
 #[path = "full_reduction_contracts.rs"]
 mod full_reduction_contracts;

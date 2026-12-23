@@ -3,7 +3,6 @@
 
 use hephaestus_core::{DialectScalar, HephaestusError, Result, UnaryExpr, Wgsl};
 
-use crate::application::pipeline::encode_compute_pass;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 use crate::infrastructure::pool::PooledBuffer;
@@ -72,7 +71,9 @@ pub(crate) fn encode_elementwise(
             entries,
         });
 
-    device.submit_or_batch(label, uniforms, |encoder| {
-        encode_compute_pass(encoder, pipeline, &bind_group, groups, label);
+    device.submit_pass_or_batch(label, uniforms, |pass| {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
     })
 }

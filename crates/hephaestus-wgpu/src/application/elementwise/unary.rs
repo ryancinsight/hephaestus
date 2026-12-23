@@ -90,11 +90,11 @@ where
         &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: a.buffer.as_entire_binding(),
+                resource: a.logical_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: out.buffer.as_entire_binding(),
+                resource: out.logical_binding(),
             },
         ],
         [],

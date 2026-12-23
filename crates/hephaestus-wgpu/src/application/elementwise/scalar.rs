@@ -85,7 +85,7 @@ where
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: a.buffer.as_entire_binding(),
+                    resource: a.logical_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -93,18 +93,14 @@ where
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: out.buffer.as_entire_binding(),
+                    resource: out.logical_binding(),
                 },
             ],
         });
-    device.submit_or_batch("hephaestus-scalar", [scalar_buffer], |encoder| {
-        crate::application::pipeline::encode_compute_pass(
-            encoder,
-            &pipeline,
-            &bind_group,
-            groups,
-            "hephaestus-scalar",
-        );
+    device.submit_pass_or_batch("hephaestus-scalar", [scalar_buffer], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
     })
 }
 

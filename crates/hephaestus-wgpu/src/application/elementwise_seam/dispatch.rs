@@ -28,11 +28,13 @@ pub(crate) fn dispatch_prepared(
     label: &'static str,
 ) -> Result<()> {
     validate_device_owner(&prepared.owner, device, "elementwise operation")?;
-    if prepared.pipeline.is_none() {
+    let (Some(pipeline), Some(bind_group)) = (&prepared.pipeline, &prepared.bind_group) else {
         return Ok(());
-    }
+    };
 
-    device.submit_or_batch_shared(label, prepared.retained_uniforms(), |encoder| {
-        prepared.encode(encoder, label);
+    device.submit_pass_or_batch_shared(label, prepared.retained_uniforms(), |pass| {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(prepared.groups_x, prepared.groups_y, 1);
     })
 }

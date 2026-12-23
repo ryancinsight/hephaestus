@@ -1,10 +1,18 @@
 //! Staging and uniform transient pools.
 
 use super::WgpuDevice;
+use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::pool::{BufferOrigin, PooledBuffer};
-use hephaestus_core::Result;
+use crate::infrastructure::storage_pool::{StoragePoolStats, size_class_bytes};
+use core::marker::PhantomData;
+use eunomia::Pod;
+use hephaestus_core::{Result, validate_buffer_size};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+const STORAGE_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_SRC)
+    .union(wgpu::BufferUsages::COPY_DST);
 
 impl WgpuDevice {
     /// Retrieve a staging buffer of size >= size from the bounded pool, or
@@ -120,5 +128,87 @@ impl WgpuDevice {
         // check would see stale parking (harmless over-clear of an empty
         // pool, but avoidable).
         self.staging_accounting.reset_retained();
+    }
+
+    pub(super) fn clear_staging_pool(&self) {
+        self.staging_pool.clear();
+        self.staging_accounting.reset_retained();
+    }
+
+    /// Allocate an uninitialized storage buffer backed by the 16-byte-aligned
+    /// size-class slab pool.
+    ///
+    /// The returned [`WgpuBuffer<T>`] always reports the exact requested
+    /// logical length `buf.len() == len`, while its underlying `wgpu::Buffer`
+    /// may be rounded up to a size-class slab `buf.raw().size() >= padded_size(len)`.
+    /// Contents are **not** guaranteed to be zeroed when served from a recycled
+    /// slab; overwrite every element before reading or call
+    /// [`Self::clear_buffer_zero`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`hephaestus_core::HephaestusError::AllocationFailed`] if `len` overflows byte
+    /// size, exceeds `max_buffer_size`, or GPU allocation fails even after
+    /// draining idle storage and staging pools.
+    pub fn allocate_uninitialized_slab<T: Pod>(&self, len: usize) -> Result<WgpuBuffer<T>> {
+        validate_buffer_size::<T>(len)?;
+        let padded_bytes = self.storage_size::<T>(len)?;
+        let max_buf = self.device.limits().max_buffer_size;
+        let buffer = match size_class_bytes(padded_bytes) {
+            Some((class_index, slab_bytes)) if slab_bytes <= max_buf => {
+                if let Some(reused) = self.storage_pool.take(class_index) {
+                    reused
+                } else {
+                    self.allocate_buffer(&wgpu::BufferDescriptor {
+                        label: Some("hephaestus-storage-slab"),
+                        size: slab_bytes,
+                        usage: STORAGE_USAGES,
+                        mapped_at_creation: false,
+                    })?
+                }
+            }
+            _ => self.allocate_storage("hephaestus-storage", padded_bytes, None)?,
+        };
+        Ok(WgpuBuffer {
+            buffer,
+            len,
+            tier: themis::MemoryTier::Device,
+            owner: self.pipeline_cache.clone(),
+            marker: PhantomData,
+        })
+    }
+
+    /// Return a uniquely owned storage buffer to the device's size-class slab
+    /// pool for reuse.
+    ///
+    /// Foreign buffers, buffers with non-standard usage flags, and buffers
+    /// whose physical size does not match an exact size class are dropped
+    /// immediately rather than pooled.
+    ///
+    /// # Aliasing Safety
+    ///
+    /// Only call this once no other clone of `buffer` will be read or written,
+    /// and no other owner retains or has queued future mutations on it;
+    /// `WgpuBuffer::clone` shares the underlying GPU handle. Duplicate recycles
+    /// of a handle already sitting in the pool are ignored rather than
+    /// double-inserted.
+    pub fn recycle_storage_buffer<T: Pod>(&self, buffer: WgpuBuffer<T>) {
+        if !buffer.belongs_to(&self.pipeline_cache) || buffer.buffer.usage() != STORAGE_USAGES {
+            return;
+        }
+        self.storage_pool.recycle(buffer.buffer);
+    }
+
+    /// Snapshot current telemetry counters for the size-class storage slab pool.
+    #[must_use]
+    #[inline]
+    pub fn storage_pool_stats(&self) -> StoragePoolStats {
+        self.storage_pool.stats()
+    }
+
+    /// Drop every idle buffer currently retained in the size-class storage slab pool.
+    #[inline]
+    pub fn drain_storage_pool(&self) {
+        self.storage_pool.drain();
     }
 }

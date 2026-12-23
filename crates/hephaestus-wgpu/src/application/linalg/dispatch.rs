@@ -1,6 +1,6 @@
 //! Shared binary-op dispatch helpers.
 
-use super::layout::GpuMatrixLayout;
+use super::layout::{GpuMatrixLayout, GpuMatrixLayouts};
 use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32};
 use crate::infrastructure::device::WgpuDevice;
 use crate::infrastructure::pool::PooledBuffer;
@@ -28,26 +28,18 @@ pub(crate) fn upload_binary_op_layouts(
     lhs: &Layout<2>,
     rhs: &Layout<2>,
     out: &Layout<2>,
-) -> Result<[PooledBuffer; 3]> {
-    let lhs_meta = map_layout(lhs)?;
-    let rhs_meta = map_layout(rhs)?;
-    let out_meta = map_layout(out)?;
-    let layout_size = WgpuDevice::byte_size::<GpuMatrixLayout>(1)?;
-    let lhs_layout = device.get_uniform_buffer(layout_size)?;
-    let rhs_layout = device.get_uniform_buffer(layout_size)?;
-    let out_layout = device.get_uniform_buffer(layout_size)?;
-
+) -> Result<PooledBuffer> {
+    let packed = GpuMatrixLayouts {
+        a: map_layout(lhs)?,
+        b: map_layout(rhs)?,
+        c: map_layout(out)?,
+    };
+    let layout_size = WgpuDevice::byte_size::<GpuMatrixLayouts>(1)?;
+    let layout_uniform = device.get_uniform_buffer(layout_size)?;
     device
         .queue()
-        .write_buffer(&lhs_layout, 0, eunomia::layout::bytes_of(&lhs_meta));
-    device
-        .queue()
-        .write_buffer(&rhs_layout, 0, eunomia::layout::bytes_of(&rhs_meta));
-    device
-        .queue()
-        .write_buffer(&out_layout, 0, eunomia::layout::bytes_of(&out_meta));
-
-    Ok([lhs_layout, rhs_layout, out_layout])
+        .write_buffer(&layout_uniform, 0, eunomia::layout::bytes_of(&packed));
+    Ok(layout_uniform)
 }
 
 #[inline]
@@ -58,7 +50,7 @@ pub(crate) fn binary_op_bind_group(
     lhs: &wgpu::Buffer,
     rhs: &wgpu::Buffer,
     out: &wgpu::Buffer,
-    layouts: &[PooledBuffer; 3],
+    layouts: &PooledBuffer,
 ) -> wgpu::BindGroup {
     device
         .inner()
@@ -80,15 +72,7 @@ pub(crate) fn binary_op_bind_group(
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: layouts[0].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: layouts[1].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: layouts[2].as_entire_binding(),
+                    resource: layouts.as_entire_binding(),
                 },
             ],
         })

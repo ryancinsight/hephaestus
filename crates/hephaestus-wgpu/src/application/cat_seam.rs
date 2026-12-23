@@ -21,7 +21,7 @@ use hephaestus_core::{
 };
 
 use crate::application::bindings::BindGroupEntries;
-use crate::application::pipeline::{cached_pipeline, encode_compute_pass, workgroups};
+use crate::application::pipeline::{cached_pipeline, workgroups};
 use crate::application::strided::{
     MAX_STRIDED_RANK, map_layout_err, pad_shape, pad_strides, to_u32,
 };
@@ -248,9 +248,11 @@ where
     if passes.is_empty() {
         return Ok(());
     }
-    device.submit_or_batch("hephaestus-cat", meta_buffers, |encoder| {
+    device.submit_pass_or_batch("hephaestus-cat", meta_buffers, |pass| {
+        pass.set_pipeline(&pipeline);
         for (bind_group, groups) in &passes {
-            encode_compute_pass(encoder, &pipeline, bind_group, *groups, "hephaestus-cat");
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(*groups, 1, 1);
         }
     })
 }

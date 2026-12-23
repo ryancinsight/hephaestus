@@ -1,8 +1,12 @@
 //! Provider-owned fused LLM kernel seams for Metal.
 
 use eunomia::F16;
-use hephaestus_core::{Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps};
-use hephaestus_wgpu::{WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps};
+use hephaestus_core::{
+    FlashAttentionDecodeOps, FlashDecodeConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+};
+use hephaestus_wgpu::{
+    WgpuFlashAttentionDecodeOps, WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps,
+};
 
 use crate::infrastructure::buffer::MetalBuffer;
 use crate::infrastructure::device::MetalDevice;
@@ -25,6 +29,13 @@ pub struct MetalSwiGluOps {
     inner: WgpuSwiGluOps,
 }
 
+/// Provider-owned implementation of
+/// [`hephaestus_core::FlashAttentionDecodeOps`] for Metal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalFlashAttentionDecodeOps {
+    inner: WgpuFlashAttentionDecodeOps,
+}
+
 macro_rules! impl_metal_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -42,6 +53,29 @@ macro_rules! impl_metal_llm_ops {
                     self.inner.rms_norm_into(
                         device.wgpu_device(),
                         &x.inner,
+                        &weight.inner,
+                        &out.inner,
+                        rows,
+                        hidden,
+                        eps,
+                    )
+                }
+
+                fn rms_norm_offset_into(
+                    &self,
+                    device: &MetalDevice,
+                    x: &MetalBuffer<$ty>,
+                    x_offset: usize,
+                    weight: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    self.inner.rms_norm_offset_into(
+                        device.wgpu_device(),
+                        &x.inner,
+                        x_offset,
                         &weight.inner,
                         &out.inner,
                         rows,
@@ -95,6 +129,54 @@ macro_rules! impl_metal_llm_ops {
                         &up.inner,
                         &out.inner,
                         len,
+                    )
+                }
+            }
+
+            impl FlashAttentionDecodeOps<MetalDevice, $ty> for MetalFlashAttentionDecodeOps {
+                fn flash_decode_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k: &MetalBuffer<$ty>,
+                    v: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                ) -> Result<()> {
+                    self.inner.flash_decode_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &k.inner,
+                        &v.inner,
+                        &out.inner,
+                        cfg,
+                    )
+                }
+
+                fn flash_decode_paged_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k_blocks: &MetalBuffer<$ty>,
+                    v_blocks: &MetalBuffer<$ty>,
+                    block_indices: &MetalBuffer<u32>,
+                    out: &MetalBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_valid_tokens: usize,
+                ) -> Result<()> {
+                    self.inner.flash_decode_paged_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &k_blocks.inner,
+                        &v_blocks.inner,
+                        &block_indices.inner,
+                        &out.inner,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
                     )
                 }
             }

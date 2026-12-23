@@ -6,6 +6,7 @@ use super::{
     UNIFORM_POOL_MAX_BUFFERS, UNIFORM_POOL_MAX_BYTES, WgpuDevice,
 };
 use crate::infrastructure::pool::MapCompletionPool;
+use crate::infrastructure::storage_pool::StorageSlabPool;
 use hephaestus_core::{HephaestusError, Result};
 use moirai_sync::ShardedResourcePool;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ impl WgpuDevice {
                 UNIFORM_POOL_MAX_BUFFERS,
                 UNIFORM_POOL_MAX_BYTES,
             )),
+            storage_pool: Arc::new(StorageSlabPool::new()),
             // One completion slot per retained staging buffer: retaining more
             // callback state cannot improve the staging pool's warm capacity.
             map_completion_pool: Arc::new(MapCompletionPool::new(STAGING_POOL_MAX_BUFFERS)),

@@ -31,7 +31,7 @@ use hephaestus_core::{
 
 use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{
-    cached_pipeline, encode_compute_pass, encode_compute_pass_2d, workgroups, workgroups_2d,
+    cached_pipeline, encode_compute_pass, workgroups, workgroups_2d,
 };
 use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -295,14 +295,10 @@ where
             });
         drop(entries);
 
-        device.submit_or_batch("hephaestus-embedding-gather", [meta_buffer], |encoder| {
-            encode_compute_pass(
-                encoder,
-                &pipeline,
-                &bind_group,
-                groups,
-                "hephaestus-embedding-gather",
-            );
+        device.submit_pass_or_batch("hephaestus-embedding-gather", [meta_buffer], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
         })?;
 
         let mut flag_host = [0u32; 1];
@@ -408,8 +404,10 @@ where
                 entries: &entries,
             });
         drop(entries);
-        device.submit_or_batch(label, [meta_buffer], |encoder| {
-            encode_compute_pass_2d(encoder, &pipeline, &bind_group, groups_x, groups_y, label);
+        device.submit_pass_or_batch(label, [meta_buffer], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
         })
     }
 

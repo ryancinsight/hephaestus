@@ -127,7 +127,9 @@ pub use gather::HostGatherOps;
 pub use index_put::HostIndexPutOps;
 pub use index_select::HostIndexSelectOps;
 pub use interpolation::HostInterpolationOps;
-pub use llm_ops::{HostRmsNormOps, HostRotaryEmbeddingOps, HostSwiGluOps};
+pub use llm_ops::{
+    HostFlashAttentionDecodeOps, HostRmsNormOps, HostRotaryEmbeddingOps, HostSwiGluOps,
+};
 pub use masked_fill::HostMaskedFillOps;
 pub use nonzero::HostNonzeroOps;
 pub use pad::HostPadOps;

@@ -1,8 +1,9 @@
 //! Prepared scalar reductions over fixed device buffers.
 
 use std::any::TypeId;
+use std::sync::Arc;
 
-use eunomia::Pod;
+use eunomia::{Pod, Zeroable};
 use hephaestus_core::{
     BlockWidth, CombineExpr, ComputeDevice, DialectScalar, IdentityToken, OpIdentity, Result, Wgsl,
     reduction_pass_count, validate_reduction_width,
@@ -15,8 +16,19 @@ use super::shaders::{
 use crate::application::canary;
 use crate::application::pipeline::{encode_compute_pass, try_cached_pipeline, workgroups};
 use crate::application::prepared::{checked_bind_group, validate_buffer_owner};
+use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
+use crate::infrastructure::pool::PooledBuffer;
+
+/// Explicit logical element count passed to full-buffer reduction passes so
+/// oversized slabs and sub-4B odd-length `F16` buffers never reduce tail bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ReductionMeta {
+    num_elements: u32,
+    _pad: [u32; 3],
+}
 
 /// Prepared scalar reduction over a fixed input buffer.
 ///
@@ -26,6 +38,7 @@ use crate::infrastructure::device::WgpuDevice;
 pub struct PreparedReduction<T> {
     work: PreparedWork,
     temp_buffers: Vec<WgpuBuffer<T>>,
+    meta_buffers: Vec<Arc<PooledBuffer>>,
 }
 
 struct PreparedPass {
@@ -116,9 +129,13 @@ impl<T> PreparedReduction<T> {
         if self.work.is_empty() {
             return Ok(());
         }
-        device.submit_or_batch("hephaestus-prepared-reduction", [], |encoder| {
-            self.work.encode(encoder, &self.output().buffer);
-        })
+        device.submit_or_batch_shared(
+            "hephaestus-prepared-reduction",
+            self.meta_buffers.iter().cloned(),
+            |encoder| {
+                self.work.encode(encoder, &self.output().buffer);
+            },
+        )
     }
 
     /// Return the 1-element output buffer holding the most recent dispatch result.
@@ -281,6 +298,7 @@ where
         return Ok(PreparedReduction {
             work: PreparedWork::Empty,
             temp_buffers: vec![output],
+            meta_buffers: Vec::new(),
         });
     }
     if input.len == 1 {
@@ -291,6 +309,7 @@ where
                 byte_size: WgpuDevice::byte_size::<T>(1)?,
             },
             temp_buffers: vec![output],
+            meta_buffers: Vec::new(),
         });
     }
 
@@ -318,7 +337,9 @@ where
         .expect("invariant: supported WGPU targets have at least 32-bit usize");
     let pass_count = reduction_pass_count(input.len, width);
     let mut temp_buffers: Vec<WgpuBuffer<T>> = Vec::with_capacity(pass_count);
+    let mut meta_buffers: Vec<Arc<PooledBuffer>> = Vec::with_capacity(pass_count);
     let mut passes = Vec::with_capacity(pass_count);
+    let meta_size = WgpuDevice::byte_size::<ReductionMeta>(1)?;
 
     while current_len > 1 {
         let final_pass = current_len <= width_usize * width_usize;
@@ -351,6 +372,14 @@ where
                 .buffer
                 .as_entire_binding()
         };
+        let meta = ReductionMeta {
+            num_elements: to_u32(current_len, "reduction num_elements")?,
+            _pad: [0; 3],
+        };
+        let meta_buffer = device.get_uniform_buffer(meta_size)?;
+        device
+            .queue()
+            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
         let bind_group = checked_bind_group(
             device,
             pipeline,
@@ -364,6 +393,10 @@ where
                     binding: 1,
                     resource: out_buffer.buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: meta_buffer.as_entire_binding(),
+                },
             ],
         )?;
         passes.push(PreparedPass {
@@ -371,6 +404,7 @@ where
             bind_group,
             groups,
         });
+        meta_buffers.push(Arc::new(meta_buffer));
         temp_buffers.push(out_buffer);
         current_len = out_len;
     }
@@ -378,6 +412,7 @@ where
     Ok(PreparedReduction {
         work: PreparedWork::Tree(passes.into_boxed_slice()),
         temp_buffers,
+        meta_buffers,
     })
 }
 

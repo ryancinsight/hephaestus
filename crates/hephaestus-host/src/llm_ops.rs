@@ -4,7 +4,9 @@
 
 use eunomia::F16;
 use hephaestus_core::{
-    Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, validate_rms_norm_shape,
+    FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, Result, RmsNormOps,
+    RotaryEmbeddingOps, SwiGluOps, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_rms_norm_offset_shape, validate_rms_norm_shape,
     validate_rope_shape, validate_swiglu_shape,
 };
 
@@ -50,6 +52,58 @@ pub struct HostRotaryEmbeddingOps;
 /// Host reference implementation of [`hephaestus_core::SwiGluOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostSwiGluOps;
+
+/// Host reference implementation of [`hephaestus_core::FlashAttentionDecodeOps`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostFlashAttentionDecodeOps;
+
+fn rms_norm_offset_host<T: HostLlmFloat>(
+    x: &HostBuffer<T>,
+    x_offset: usize,
+    weight: &HostBuffer<T>,
+    out: &HostBuffer<T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    if weight.aliases(out) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rms_norm output buffer must not alias weight buffer".to_string(),
+        });
+    }
+    if x_offset > 0 && x.aliases(out) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rms_norm_offset_into does not support in-place aliasing when x_offset > 0"
+                .to_string(),
+        });
+    }
+    let x_vals: Vec<f32> = x.read().iter().copied().map(T::to_f32_val).collect();
+    let w_vals: Vec<f32> = weight.read().iter().copied().map(T::to_f32_val).collect();
+    let out_len = out.read().len();
+    validate_rms_norm_offset_shape(
+        x_vals.len(),
+        x_offset,
+        w_vals.len(),
+        out_len,
+        rows,
+        hidden,
+        eps,
+    )?;
+    if rows == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let mut out_guard = out.write();
+    for r in 0..rows {
+        let out_base = r * hidden;
+        let x_base = x_offset + out_base;
+        let sum_sq: f32 = x_vals[x_base..x_base + hidden].iter().map(|v| v * v).sum();
+        let scale = 1.0_f32 / (sum_sq / hidden as f32 + eps).sqrt();
+        for d in 0..hidden {
+            out_guard[out_base + d] = T::from_f32_val(x_vals[x_base + d] * scale * w_vals[d]);
+        }
+    }
+    Ok(())
+}
 
 fn rms_norm_host<T: HostLlmFloat>(
     x: &HostBuffer<T>,
@@ -155,6 +209,136 @@ fn swiglu_host<T: HostLlmFloat>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_host<T: HostLlmFloat>(
+    q: &HostBuffer<T>,
+    k: &HostBuffer<T>,
+    v: &HostBuffer<T>,
+    block_indices: Option<&HostBuffer<u32>>,
+    out: &HostBuffer<T>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    effective_len: usize,
+) -> Result<()> {
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    let q_vals: Vec<f32> = q.read().iter().copied().map(T::to_f32_val).collect();
+    let k_vals: Vec<f32> = k.read().iter().copied().map(T::to_f32_val).collect();
+    let v_vals: Vec<f32> = v.read().iter().copied().map(T::to_f32_val).collect();
+    let bt_vals = block_indices.map(|bt| bt.read().clone());
+    let sink_end = cfg.num_sink_tokens.min(effective_len);
+    let win_start = match cfg.window_size {
+        Some(w) => effective_len.saturating_sub(w).max(sink_end),
+        None => sink_end,
+    };
+    let total_visible = sink_end + effective_len.saturating_sub(win_start);
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let mut out_guard = out.write();
+    out_guard.fill(T::from_f32_val(0.0));
+    if total_visible == 0 {
+        return Ok(());
+    }
+    let mut scores = Vec::with_capacity(total_visible);
+    let mut acc = vec![0.0_f32; cfg.d_head];
+    for b in 0..cfg.batch {
+        for q_head in 0..cfg.n_q {
+            let kv_head = q_head / n_rep;
+            let qo_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let kv_base = (b * cfg.n_kv + kv_head) * cfg.kv_stride * cfg.d_head;
+            let bt_base = (b * cfg.n_kv + kv_head) * blocks_per_head;
+            scores.clear();
+            let mut max_s = f32::NEG_INFINITY;
+            for vi in 0..total_visible {
+                let pos = if vi < sink_end {
+                    vi
+                } else {
+                    win_start + (vi - sink_end)
+                };
+                let phys_pos = if let Some(ref bt) = bt_vals {
+                    let block_slot = pos / block_size;
+                    let off_in_block = pos % block_size;
+                    let bt_idx = bt_base.checked_add(block_slot).ok_or_else(|| {
+                        HephaestusError::InvalidConfiguration {
+                            message: "flash_decode_paged block table index overflow".to_string(),
+                        }
+                    })?;
+                    let phys_block =
+                        *bt.get(bt_idx)
+                            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                                message: format!(
+                                    "flash_decode_paged block table index {bt_idx} out of bounds (len {})",
+                                    bt.len()
+                                ),
+                            })? as usize;
+                    let p = phys_block
+                        .checked_mul(block_size)
+                        .and_then(|v| v.checked_add(off_in_block))
+                        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                            message: "flash_decode_paged physical token offset overflow"
+                                .to_string(),
+                        })?;
+                    if p >= cfg.kv_stride {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: format!(
+                                "flash_decode_paged physical block {phys_block} produces token offset {p} >= kv_stride {}",
+                                cfg.kv_stride
+                            ),
+                        });
+                    }
+                    p
+                } else {
+                    pos
+                };
+                let kv_row = phys_pos
+                    .checked_mul(cfg.d_head)
+                    .and_then(|v| kv_base.checked_add(v))
+                    .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                        message: "flash_decode kv row offset overflow".to_string(),
+                    })?;
+                let kv_end = kv_row.checked_add(cfg.d_head).ok_or_else(|| {
+                    HephaestusError::InvalidConfiguration {
+                        message: "flash_decode kv row end overflow".to_string(),
+                    }
+                })?;
+                if kv_end > k_vals.len() || kv_end > v_vals.len() {
+                    return Err(HephaestusError::InvalidConfiguration {
+                        message: format!(
+                            "flash_decode kv row range {kv_row}..{kv_end} out of bounds (k_len={}, v_len={})",
+                            k_vals.len(),
+                            v_vals.len()
+                        ),
+                    });
+                }
+                let mut dot = 0.0_f32;
+                for d in 0..cfg.d_head {
+                    dot += q_vals[qo_base + d] * k_vals[kv_row + d];
+                }
+                let s = dot * cfg.scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push((kv_row, s));
+            }
+            acc.fill(0.0);
+            let mut sum_w = 0.0_f32;
+            for &(kv_row, s) in &scores {
+                let w = (s - max_s).exp();
+                sum_w += w;
+                for d in 0..cfg.d_head {
+                    acc[d] += w * v_vals[kv_row + d];
+                }
+            }
+            let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+            for d in 0..cfg.d_head {
+                out_guard[qo_base + d] = T::from_f32_val(acc[d] * inv);
+            }
+        }
+    }
+    Ok(())
+}
+
 macro_rules! impl_host_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -170,6 +354,20 @@ macro_rules! impl_host_llm_ops {
                     eps: f32,
                 ) -> Result<()> {
                     rms_norm_host(x, weight, out, rows, hidden, eps)
+                }
+
+                fn rms_norm_offset_into(
+                    &self,
+                    _device: &HostDevice,
+                    x: &HostBuffer<$ty>,
+                    x_offset: usize,
+                    weight: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    rms_norm_offset_host(x, x_offset, weight, out, rows, hidden, eps)
                 }
             }
 
@@ -203,8 +401,119 @@ macro_rules! impl_host_llm_ops {
                     swiglu_host(gate, up, out, len)
                 }
             }
+
+            impl FlashAttentionDecodeOps<HostDevice, $ty> for HostFlashAttentionDecodeOps {
+                fn flash_decode_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                ) -> Result<()> {
+                    validate_flash_decode_config(
+                        q.read().len(),
+                        k.read().len(),
+                        v.read().len(),
+                        out.read().len(),
+                        cfg,
+                    )?;
+                    flash_decode_host(q, k, v, None, out, cfg, 0, 1, cfg.kv_len)
+                }
+
+                fn flash_decode_paged_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k_blocks: &HostBuffer<$ty>,
+                    v_blocks: &HostBuffer<$ty>,
+                    block_indices: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_valid_tokens: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_paged_config(
+                        q.read().len(),
+                        k_blocks.read().len(),
+                        v_blocks.read().len(),
+                        block_indices.read().len(),
+                        out.read().len(),
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
+                    )?;
+                    flash_decode_host(
+                        q,
+                        k_blocks,
+                        v_blocks,
+                        Some(block_indices),
+                        out,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
+                    )
+                }
+            }
         )+
     };
 }
 
 impl_host_llm_ops!(f32, F16);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hephaestus_core::ComputeDevice;
+
+    #[test]
+    fn host_paged_flash_decode_rejects_out_of_range_block_id() {
+        let dev = HostDevice;
+        let cfg = FlashDecodeConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 4,
+            kv_stride: 4,
+            kv_len: 10, // intentionally > kv_stride; paged mode uses total_valid_tokens
+            scale: 0.5,
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        let q = dev.upload(&[1.0_f32; 8]).expect("q");
+        let k = dev.upload(&[1.0_f32; 16]).expect("k");
+        let v = dev.upload(&[1.0_f32; 16]).expect("v");
+        let out = dev.alloc_zeroed::<f32>(8).expect("out");
+        let bad_bt = dev.upload(&[99_u32, 0]).expect("bad_bt");
+        assert!(matches!(
+            HostFlashAttentionDecodeOps
+                .flash_decode_paged_into(&dev, &q, &k, &v, &bad_bt, &out, cfg, 2, 2, 4,),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+
+        let zero_kv_cfg = FlashDecodeConfig { n_kv: 0, ..cfg };
+        assert!(matches!(
+            validate_flash_decode_config(8, 0, 0, 8, zero_kv_cfg),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+
+        let x = dev.upload(&[1.0_f32; 8]).expect("x");
+        let w = dev.upload(&[1.0_f32; 4]).expect("w");
+        let r_out = dev.alloc_zeroed::<f32>(4).expect("r_out");
+        assert!(matches!(
+            HostRmsNormOps.rms_norm_offset_into(&dev, &x, 1, &w, &x, 1, 4, 1e-5),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+        assert!(matches!(
+            HostRmsNormOps.rms_norm_offset_into(&dev, &x, 0, &w, &w, 1, 4, 1e-5),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+        HostRmsNormOps
+            .rms_norm_offset_into(&dev, &x, 4, &w, &r_out, 1, 4, 1e-5)
+            .expect("valid offset rms_norm");
+    }
+}

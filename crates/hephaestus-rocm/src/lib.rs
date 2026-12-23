@@ -89,7 +89,9 @@ pub use application::linalg::{
     batched_matmul_into, det, dot, kron, kron_into, matexp, matmul, matmul_into, matpow,
     matrix_rank, matrix_rank_with_tolerance, norm_l1, norm_l2, norm_max, pinv, trace,
 };
-pub use application::llm_seam::{RocmRmsNormOps, RocmRotaryEmbeddingOps, RocmSwiGluOps};
+pub use application::llm_seam::{
+    RocmFlashAttentionDecodeOps, RocmRmsNormOps, RocmRotaryEmbeddingOps, RocmSwiGluOps,
+};
 pub use application::loss::{
     CtcKernel, PreparedRocmCrossEntropyBackward, PreparedRocmCrossEntropyForward,
     RocmCrossEntropyOps, RocmCtcOps,

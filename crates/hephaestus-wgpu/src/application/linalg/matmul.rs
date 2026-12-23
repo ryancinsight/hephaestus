@@ -1,18 +1,17 @@
 //! Matrix-multiplication dispatch, `M <= 4` GEMV fast paths, and 3D batched matmul.
 
 use super::dispatch::{
-    binary_op_bind_group, encode_dispatch_2d, upload_binary_op_layouts, validate_binary_op_operands,
+    binary_op_bind_group, upload_binary_op_layouts, validate_binary_op_operands,
 };
 use super::layout::{
     BatchedMatmulKernel, GemvRowMajorKernel, GemvTransposedScalarKernel, GemvTransposedVec4Kernel,
-    GpuBatchedMatrixLayout, MatmulKernel,
+    GemvTransposedVec8Kernel, GpuBatchedMatrixLayout, GpuBatchedMatrixLayouts, MatmulKernel,
 };
 use super::scalars::MatmulZero;
 use crate::application::pipeline::{MAX_WORKGROUPS_PER_DIM, cached_pipeline, try_cached_pipeline};
 use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
-use crate::infrastructure::pool::PooledBuffer;
 use eunomia::Pod;
 use hephaestus_core::{
     ComputeDevice, DeviceFeature, DialectScalar, HephaestusError, Result, Wgsl,
@@ -31,14 +30,21 @@ struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
     offset: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}}
+
+struct MatrixLayouts {{
+    a: MatrixLayout,
+    b: MatrixLayout,
+    c: MatrixLayout,
 }}
 
 @group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read> b: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: MatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: MatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: MatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: MatrixLayouts;
 
 var<workgroup> A_shared: array<array<{ty}, 16>, 16>;
 var<workgroup> B_shared: array<array<{ty}, 16>, 16>;
@@ -48,6 +54,9 @@ fn main(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let row = global_id.y;
     let col = global_id.x;
     let local_row = local_id.y;
@@ -120,14 +129,20 @@ struct BatchedMatrixLayout {{
     strides: vec2<i32>,
     offset: u32,
     batch_stride: i32,
+    _pad0: u32,
+    _pad1: u32,
+}}
+
+struct BatchedMatrixLayouts {{
+    a: BatchedMatrixLayout,
+    b: BatchedMatrixLayout,
+    c: BatchedMatrixLayout,
 }}
 
 @group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read> b: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: BatchedMatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: BatchedMatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: BatchedMatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: BatchedMatrixLayouts;
 
 var<workgroup> A_shared: array<array<{ty}, 16>, 16>;
 var<workgroup> B_shared: array<array<{ty}, 16>, 16>;
@@ -137,6 +152,9 @@ fn main(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let row = global_id.y;
     let col = global_id.x;
     let batch_idx = i32(global_id.z);
@@ -206,11 +224,35 @@ fn main(
 /// Workgroup `(32, 4, 1)` maps 32 lanes along `K` (coalesced loads across
 /// each column of `B` when `B` is stored row-major `[N, K]` transposed) and
 /// 4 output columns per workgroup. `wid.y` selects the output row (`0..M`).
-fn gemv_transposed_shader_source<T: MatmulZero>(use_vec4: bool, use_subgroups: bool) -> String {
+/// `vec_width` selects:
+/// - `8` (`F16` only): 16B/thread/iter via `array<vec4<u32>>` + `unpack2x16float`,
+/// - `4`: `array<vec4<T>>`,
+/// - `1`: scalar fallback.
+fn gemv_transposed_shader_source<T: MatmulZero>(vec_width: u32, use_subgroups: bool) -> String {
     // Note: naga 30.0 rejects the `enable subgroups;` directive (gfx-rs/wgpu#5555)
     // but lowers `subgroupAdd` and `@builtin(subgroup_size)` natively whenever
     // `wgpu::Features::SUBGROUP` is enabled on the device.
-    let (a_decl, b_decl, k_loop) = if use_vec4 {
+    let (a_decl, b_decl, k_loop) = if vec_width == 8 {
+        (
+            "@group(0) @binding(0) var<storage, read> a: array<vec4<u32>>;".to_string(),
+            "@group(0) @binding(1) var<storage, read> b: array<vec4<u32>>;".to_string(),
+            r"    let k_vec = k >> 3u;
+    if (col < n) {
+        let a_base16 = u32((i32(a_layout.offset) + i32(row) * a_layout.strides.x) >> 3);
+        let b_base16 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 3);
+        for (var k8: u32 = tid; k8 < k_vec; k8 = k8 + 32u) {
+            let a4 = a[a_base16 + k8];
+            let b4 = b[b_base16 + k8];
+            acc = acc
+                + dot(unpack2x16float(a4.x), unpack2x16float(b4.x))
+                + dot(unpack2x16float(a4.y), unpack2x16float(b4.y))
+                + dot(unpack2x16float(a4.z), unpack2x16float(b4.z))
+                + dot(unpack2x16float(a4.w), unpack2x16float(b4.w));
+        }
+    }"
+            .to_string(),
+        )
+    } else if vec_width == 4 {
         (
             format!(
                 "@group(0) @binding(0) var<storage, read> a: array<vec4<{}>>;",
@@ -311,14 +353,21 @@ struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
     offset: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}}
+
+struct MatrixLayouts {{
+    a: MatrixLayout,
+    b: MatrixLayout,
+    c: MatrixLayout,
 }}
 
 {a_decl}
 {b_decl}
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: MatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: MatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: MatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: MatrixLayouts;
 
 {smem_decl}
 
@@ -327,6 +376,9 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let tid = lid.x;
     let lane_col = lid.y;
     let col = wid.x * 4u + lane_col;
@@ -356,14 +408,21 @@ struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
     offset: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}}
+
+struct MatrixLayouts {{
+    a: MatrixLayout,
+    b: MatrixLayout,
+    c: MatrixLayout,
 }}
 
 @group(0) @binding(0) var<storage, read> a: array<{ty}>;
 @group(0) @binding(1) var<storage, read> b: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> c: array<{ty}>;
-@group(0) @binding(3) var<uniform> a_layout: MatrixLayout;
-@group(0) @binding(4) var<uniform> b_layout: MatrixLayout;
-@group(0) @binding(5) var<uniform> c_layout: MatrixLayout;
+@group(0) @binding(3) var<uniform> layouts: MatrixLayouts;
 
 var<workgroup> a_tile: array<array<f32, 256>, 4>;
 
@@ -372,6 +431,9 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {{
+    let a_layout = layouts.a;
+    let b_layout = layouts.b;
+    let c_layout = layouts.c;
     let col = gid.x;
     let tid = lid.x;
     let m = a_layout.shape.x;
@@ -448,6 +510,24 @@ fn matmul_output_shape(lhs: &Layout<2>, rhs: &Layout<2>) -> Result<[usize; 2]> {
     Ok([rows, cols])
 }
 
+fn can_use_transposed_f16_vec8<T: 'static>(
+    lhs: &StridedOperand<'_, T, 2>,
+    rhs: &StridedOperand<'_, T, 2>,
+    rows: usize,
+    lhs_shared: usize,
+) -> bool {
+    TypeId::of::<T>() == TypeId::of::<eunomia::F16>()
+        && lhs_shared.is_multiple_of(8)
+        && lhs.layout.offset().is_multiple_of(8)
+        && rhs.layout.offset().is_multiple_of(8)
+        && lhs.layout.strides()[0] >= 0
+        && rhs.layout.strides()[1] >= 0
+        && (rows == 1 || lhs.layout.strides()[0] % 8 == 0)
+        && rhs.layout.strides()[1] % 8 == 0
+        && lhs.buffer.raw().size().is_multiple_of(16)
+        && rhs.buffer.raw().size().is_multiple_of(16)
+}
+
 fn can_use_transposed_vec4<T>(
     lhs: &StridedOperand<'_, T, 2>,
     rhs: &StridedOperand<'_, T, 2>,
@@ -468,24 +548,24 @@ fn can_use_transposed_vec4<T>(
 
 fn gemv_transposed_pipeline<T: MatmulZero>(
     device: &WgpuDevice,
-    use_vec4: bool,
+    vec_width: u32,
 ) -> wgpu::ComputePipeline {
-    let type_marker = if use_vec4 {
-        TypeId::of::<GemvTransposedVec4Kernel<T>>()
-    } else {
-        TypeId::of::<GemvTransposedScalarKernel<T>>()
+    let type_marker = match vec_width {
+        8 => TypeId::of::<GemvTransposedVec8Kernel<T>>(),
+        4 => TypeId::of::<GemvTransposedVec4Kernel<T>>(),
+        _ => TypeId::of::<GemvTransposedScalarKernel<T>>(),
     };
     if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_key = (type_marker, TypeId::of::<T>(), 1);
         if let Ok(pipeline) = try_cached_pipeline(device, sg_key, "hephaestus-gemv-t-sg", || {
-            gemv_transposed_shader_source::<T>(use_vec4, true)
+            gemv_transposed_shader_source::<T>(vec_width, true)
         }) {
             return pipeline;
         }
     }
     let fallback_key = (type_marker, TypeId::of::<T>(), 0);
     cached_pipeline(device, fallback_key, "hephaestus-gemv-t", || {
-        gemv_transposed_shader_source::<T>(use_vec4, false)
+        gemv_transposed_shader_source::<T>(vec_width, false)
     })
 }
 
@@ -523,7 +603,7 @@ where
         return Ok(());
     }
 
-    let layout_uniforms = upload_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
+    let layout_uniform = upload_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
 
     let (pipeline, workgroups_x, workgroups_y, label) =
         if T::IS_F32_OR_F16 && rows <= GEMV_MAX_ROWS && lhs_shared >= GEMV_MIN_K {
@@ -531,16 +611,22 @@ where
                 && lhs.layout.strides()[1] == 1
                 && cols.div_ceil(4) <= MAX_WORKGROUPS_PER_DIM as usize
             {
-                let use_vec4 = can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared);
-                let pipeline = gemv_transposed_pipeline::<T>(device, use_vec4);
+                let vec_width = if can_use_transposed_f16_vec8(&lhs, &rhs, rows, lhs_shared) {
+                    8
+                } else if can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared) {
+                    4
+                } else {
+                    1
+                };
+                let pipeline = gemv_transposed_pipeline::<T>(device, vec_width);
                 (
                     pipeline,
                     to_u32(cols.div_ceil(4), "gemv workgroup_x")?,
                     to_u32(rows, "gemv workgroup_y")?,
-                    if use_vec4 {
-                        "hephaestus-gemv-t-vec4"
-                    } else {
-                        "hephaestus-gemv-t-scalar"
+                    match vec_width {
+                        8 => "hephaestus-gemv-t-vec8",
+                        4 => "hephaestus-gemv-t-vec4",
+                        _ => "hephaestus-gemv-t-scalar",
                     },
                 )
             } else if rhs.layout.strides()[1] == 1
@@ -592,18 +678,13 @@ where
         &lhs.buffer.buffer,
         &rhs.buffer.buffer,
         &out.buffer.buffer,
-        &layout_uniforms,
+        &layout_uniform,
     );
 
-    device.submit_or_batch(label, layout_uniforms, |encoder| {
-        encode_dispatch_2d(
-            encoder,
-            &pipeline,
-            &bind_group,
-            label,
-            workgroups_x,
-            workgroups_y,
-        );
+    device.submit_pass_or_batch(label, [layout_uniform], |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     })
 }
 
@@ -790,21 +871,18 @@ where
         _pad: [0; 2],
     };
 
-    let layout_size = WgpuDevice::byte_size::<GpuBatchedMatrixLayout>(1)?;
-    let layout_uniforms: [PooledBuffer; 3] = [
-        device.get_uniform_buffer(layout_size)?,
-        device.get_uniform_buffer(layout_size)?,
-        device.get_uniform_buffer(layout_size)?,
-    ];
-    device
-        .queue()
-        .write_buffer(&layout_uniforms[0], 0, eunomia::layout::bytes_of(&lhs_meta));
-    device
-        .queue()
-        .write_buffer(&layout_uniforms[1], 0, eunomia::layout::bytes_of(&rhs_meta));
-    device
-        .queue()
-        .write_buffer(&layout_uniforms[2], 0, eunomia::layout::bytes_of(&out_meta));
+    let packed_layouts = GpuBatchedMatrixLayouts {
+        a: lhs_meta,
+        b: rhs_meta,
+        c: out_meta,
+    };
+    let layout_size = WgpuDevice::byte_size::<GpuBatchedMatrixLayouts>(1)?;
+    let layout_uniform = device.get_uniform_buffer(layout_size)?;
+    device.queue().write_buffer(
+        &layout_uniform,
+        0,
+        eunomia::layout::bytes_of(&packed_layouts),
+    );
 
     let key = (
         TypeId::of::<BatchedMatmulKernel<T>>(),
@@ -822,14 +900,10 @@ where
         &lhs.buffer.buffer,
         &rhs.buffer.buffer,
         &out.buffer.buffer,
-        &layout_uniforms,
+        &layout_uniform,
     );
 
-    device.submit_or_batch("hephaestus-batched-matmul", layout_uniforms, |encoder| {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("hephaestus-batched-matmul"),
-            timestamp_writes: None,
-        });
+    device.submit_pass_or_batch("hephaestus-batched-matmul", [layout_uniform], |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups_x, groups_y, groups_z);
@@ -893,13 +967,19 @@ mod tests {
         assert!(batched.contains("global_id.z"), "{batched}");
         assert!(batched.contains("var sum: f32 = f32(0.0);"), "{batched}");
 
-        let gemv_t_vec4 = gemv_transposed_shader_source::<eunomia::F16>(true, true);
+        let gemv_t_vec8 = gemv_transposed_shader_source::<eunomia::F16>(8, true);
+        assert!(gemv_t_vec8.starts_with("enable f16;"), "{gemv_t_vec8}");
+        assert!(!gemv_t_vec8.contains("enable subgroups;"), "{gemv_t_vec8}");
+        assert!(gemv_t_vec8.contains("unpack2x16float"), "{gemv_t_vec8}");
+        assert!(gemv_t_vec8.contains("array<vec4<u32>>"), "{gemv_t_vec8}");
+
+        let gemv_t_vec4 = gemv_transposed_shader_source::<eunomia::F16>(4, true);
         assert!(gemv_t_vec4.starts_with("enable f16;"), "{gemv_t_vec4}");
         assert!(!gemv_t_vec4.contains("enable subgroups;"), "{gemv_t_vec4}");
         assert!(gemv_t_vec4.contains("subgroupAdd"), "{gemv_t_vec4}");
         assert!(gemv_t_vec4.contains("vec4<f16>"), "{gemv_t_vec4}");
 
-        let gemv_t_fb = gemv_transposed_shader_source::<f32>(false, false);
+        let gemv_t_fb = gemv_transposed_shader_source::<f32>(1, false);
         assert!(!gemv_t_fb.contains("enable subgroups;"), "{gemv_t_fb}");
         assert!(gemv_t_fb.contains("workgroupBarrier()"), "{gemv_t_fb}");
 
@@ -933,7 +1013,7 @@ mod tests {
                 1,
             ),
             "hephaestus-gemv-t-sg-f32",
-            || gemv_transposed_shader_source::<f32>(true, true),
+            || gemv_transposed_shader_source::<f32>(4, true),
         );
         sg_f32.expect("enable subgroups f32 gemv shader compiles");
         if has_f16 {
@@ -945,9 +1025,20 @@ mod tests {
                     1,
                 ),
                 "hephaestus-gemv-t-sg-f16",
-                || gemv_transposed_shader_source::<eunomia::F16>(true, true),
+                || gemv_transposed_shader_source::<eunomia::F16>(4, true),
             );
             sg_f16.expect("enable subgroups f16 gemv shader compiles");
+            let sg_f16_v8 = try_cached_pipeline(
+                &device,
+                (
+                    TypeId::of::<GemvTransposedVec8Kernel<eunomia::F16>>(),
+                    TypeId::of::<eunomia::F16>(),
+                    1,
+                ),
+                "hephaestus-gemv-t-sg-f16-v8",
+                || gemv_transposed_shader_source::<eunomia::F16>(8, true),
+            );
+            sg_f16_v8.expect("enable subgroups f16 vec8 gemv shader compiles");
         }
     }
 }

@@ -3,7 +3,7 @@ use hephaestus_core::{
     ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceFeature,
     DeviceLimits, DevicePreference, Result,
 };
-use hephaestus_wgpu::{BatchGuard, WgpuDevice};
+use hephaestus_wgpu::{BatchGuard, StoragePoolStats, WgpuDevice};
 
 use crate::infrastructure::buffer::MetalBuffer;
 
@@ -72,6 +72,54 @@ impl MetalDevice {
         let value = result?;
         end_result?;
         Ok(value)
+    }
+
+    /// Zero the logical copy-aligned range of `dst`, recording onto the active
+    /// deferred batch encoder when a batch scope is open.
+    ///
+    /// # Errors
+    ///
+    /// Returns any ownership, alignment, or submission error reported by the backend.
+    #[inline]
+    pub fn clear_buffer_zero<T: Pod>(&self, dst: &MetalBuffer<T>) -> Result<()> {
+        self.inner.clear_buffer_zero(&dst.inner)
+    }
+
+    /// Allocate an uninitialized storage buffer backed by the size-class slab pool.
+    ///
+    /// The returned [`MetalBuffer<T>`] reports exact `len()` matching the request
+    /// while its underlying GPU allocation may be rounded up to a size-class slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`hephaestus_core::HephaestusError::AllocationFailed`] if allocation fails.
+    #[inline]
+    pub fn allocate_uninitialized_slab<T: Pod>(&self, len: usize) -> Result<MetalBuffer<T>> {
+        let inner = self.inner.allocate_uninitialized_slab(len)?;
+        Ok(MetalBuffer { inner })
+    }
+
+    /// Return a uniquely owned storage buffer to the size-class slab pool for reuse.
+    ///
+    /// Callers must ensure no other clone of `buffer` is still referenced or
+    /// queued for future mutations. Duplicate recycles of a handle already
+    /// sitting in the pool are ignored.
+    #[inline]
+    pub fn recycle_storage_buffer<T: Pod>(&self, buffer: MetalBuffer<T>) {
+        self.inner.recycle_storage_buffer(buffer.inner);
+    }
+
+    /// Snapshot current telemetry counters for the size-class storage slab pool.
+    #[must_use]
+    #[inline]
+    pub fn storage_pool_stats(&self) -> StoragePoolStats {
+        self.inner.storage_pool_stats()
+    }
+
+    /// Drop every idle buffer currently retained in the size-class storage slab pool.
+    #[inline]
+    pub fn drain_storage_pool(&self) {
+        self.inner.drain_storage_pool();
     }
 }
 

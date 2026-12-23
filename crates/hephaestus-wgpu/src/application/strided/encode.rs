@@ -52,14 +52,10 @@ pub(crate) fn encode_strided(
         });
     drop(entries);
 
-    device.submit_or_batch(
+    device.submit_pass_or_batch(
         "hephaestus-strided",
         [meta_buffer].into_iter().chain(extra_uniforms),
-        |encoder| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
+        |pass| {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
