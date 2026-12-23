@@ -39,15 +39,15 @@ impl HostLlmFloat for F16 {
     }
 }
 
-/// Host reference implementation of [`RmsNormOps`].
+/// Host reference implementation of [`hephaestus_core::RmsNormOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostRmsNormOps;
 
-/// Host reference implementation of [`RotaryEmbeddingOps`].
+/// Host reference implementation of [`hephaestus_core::RotaryEmbeddingOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostRotaryEmbeddingOps;
 
-/// Host reference implementation of [`SwiGluOps`].
+/// Host reference implementation of [`hephaestus_core::SwiGluOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostSwiGluOps;
 

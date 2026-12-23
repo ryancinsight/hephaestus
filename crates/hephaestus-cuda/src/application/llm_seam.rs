@@ -296,15 +296,15 @@ fn dispatch_swiglu<T: CudaLlmScalar>(
     )
 }
 
-/// CUDA device marker implementing [`RmsNormOps`].
+/// CUDA device marker implementing [`hephaestus_core::RmsNormOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaRmsNormOps;
 
-/// CUDA device marker implementing [`RotaryEmbeddingOps`].
+/// CUDA device marker implementing [`hephaestus_core::RotaryEmbeddingOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaRotaryEmbeddingOps;
 
-/// CUDA device marker implementing [`SwiGluOps`].
+/// CUDA device marker implementing [`hephaestus_core::SwiGluOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaSwiGluOps;
 

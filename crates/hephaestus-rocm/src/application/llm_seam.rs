@@ -295,15 +295,15 @@ fn dispatch_swiglu<T: RocmLlmScalar>(
     )
 }
 
-/// ROCm device marker implementing [`RmsNormOps`].
+/// ROCm device marker implementing [`hephaestus_core::RmsNormOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RocmRmsNormOps;
 
-/// ROCm device marker implementing [`RotaryEmbeddingOps`].
+/// ROCm device marker implementing [`hephaestus_core::RotaryEmbeddingOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RocmRotaryEmbeddingOps;
 
-/// ROCm device marker implementing [`SwiGluOps`].
+/// ROCm device marker implementing [`hephaestus_core::SwiGluOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RocmSwiGluOps;
 
