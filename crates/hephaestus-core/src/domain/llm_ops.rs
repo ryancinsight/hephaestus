@@ -35,6 +35,125 @@ pub trait RmsNormOps<D: ComputeDevice, T: Pod> {
         hidden: usize,
         eps: f32,
     ) -> Result<()>;
+
+    /// Normalize `rows` contiguous rows of `x` starting at element offset
+    /// `x_offset` using `weight` (`[hidden]`) into `out` (`[rows, hidden]`).
+    ///
+    /// Useful for normalizing a row sliced directly out of an embedding table
+    /// without an intermediate copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `x_offset` plus
+    /// `rows * hidden` exceeds `x.len()`, when `weight`/`out` lengths disagree,
+    /// or when `eps` is negative or non-finite. Backends that do not override
+    /// this method return [`HephaestusError::Unsupported`] for `x_offset > 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_offset_into(
+        &self,
+        device: &D,
+        x: &D::Buffer<T>,
+        x_offset: usize,
+        weight: &D::Buffer<T>,
+        out: &D::Buffer<T>,
+        rows: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if x_offset == 0 {
+            return self.rms_norm_into(device, x, weight, out, rows, hidden, eps);
+        }
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement rms_norm_offset_into for non-zero x_offset={x_offset}",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+}
+
+/// Configuration for single-token fused Split-K Flash-Decoding with native GQA.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlashDecodeConfig {
+    /// Batch size `B`.
+    pub batch: usize,
+    /// Number of query heads `n_q` (must be a positive multiple of `n_kv`).
+    pub n_q: usize,
+    /// Number of key/value heads `n_kv` for grouped-query attention.
+    pub n_kv: usize,
+    /// Head dimension `d_head` (`<= 256`; typical values 64 or 128).
+    pub d_head: usize,
+    /// Allocated stride along the sequence axis in `k` and `v` (`[B, n_kv, kv_stride, d_head]`).
+    pub kv_stride: usize,
+    /// Number of valid cached tokens per `(batch, kv_head)` (`<= kv_stride`).
+    pub kv_len: usize,
+    /// Softmax attention scale (typically `1.0 / sqrt(d_head)`).
+    pub scale: f32,
+    /// Optional sliding window retaining only the most recent `w` tokens.
+    ///
+    /// Combined with [`Self::num_sink_tokens`], visible tokens are the disjoint
+    /// union `[0..min(num_sink_tokens, len)] ∪ [len.saturating_sub(w)..len]`.
+    pub window_size: Option<usize>,
+    /// Number of leading attention sink tokens always kept visible.
+    pub num_sink_tokens: usize,
+}
+
+/// Device-neutral fused Split-K Flash-Decoding seam with native GQA.
+///
+/// Supports contiguous caches (full, sliding-window, and sink+window) via
+/// [`Self::flash_decode_into`] and block-table sparse/paged caches via
+/// [`Self::flash_decode_paged_into`]. Implementations accept `f32` and
+/// `eunomia::F16` with `f32` online-softmax accumulation and zero host
+/// synchronization.
+pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
+    /// Compute single-token decode attention over contiguous
+    /// `[B, n_kv, kv_stride, d_head]` KV caches into `out` (`[B, n_q, d_head]`).
+    ///
+    /// `q` has layout `[B, n_q, d_head]`. When `cfg.kv_len == 0` or no tokens
+    /// are visible under the sink/window policy, writes zeros to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when buffer lengths or
+    /// config dimensions are invalid, or a backend error on dispatch failure.
+    fn flash_decode_into(
+        &self,
+        device: &D,
+        q: &D::Buffer<T>,
+        k: &D::Buffer<T>,
+        v: &D::Buffer<T>,
+        out: &D::Buffer<T>,
+        cfg: FlashDecodeConfig,
+    ) -> Result<()>;
+
+    /// Compute single-token decode attention over block-table sparse/paged KV
+    /// caches.
+    ///
+    /// `k_blocks` and `v_blocks` hold `[B, n_kv, kv_stride, d_head]` physical
+    /// token slots addressed in contiguous blocks of `block_size` tokens.
+    /// `block_indices` holds `[B, n_kv, blocks_per_head]` physical block IDs
+    /// (`u32`). The first `total_valid_tokens` logical tokens (from block 0
+    /// onward) are visible before applying `cfg.window_size` and
+    /// `cfg.num_sink_tokens`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when buffer lengths or
+    /// config dimensions are invalid, or a backend error on dispatch failure.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_paged_into(
+        &self,
+        device: &D,
+        q: &D::Buffer<T>,
+        k_blocks: &D::Buffer<T>,
+        v_blocks: &D::Buffer<T>,
+        block_indices: &D::Buffer<u32>,
+        out: &D::Buffer<T>,
+        cfg: FlashDecodeConfig,
+        blocks_per_head: usize,
+        block_size: usize,
+        total_valid_tokens: usize,
+    ) -> Result<()>;
 }
 
 /// Device-neutral NeoX half-rotated rotary positional embedding seam.
@@ -185,6 +304,179 @@ pub fn validate_rope_shape(
         });
     }
     Ok(total_pairs)
+}
+
+/// Validate [`RmsNormOps::rms_norm_offset_into`] buffer lengths, offset, and `eps`.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on overflow, out-of-bounds
+/// slice, length mismatch, or invalid `eps`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rms_norm_offset_shape(
+    x_len: usize,
+    x_offset: usize,
+    weight_len: usize,
+    out_len: usize,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("rms_norm eps must be finite and non-negative, got {eps}"),
+        });
+    }
+    let expected =
+        rows.checked_mul(hidden)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rms_norm rows * hidden overflows usize".to_string(),
+            })?;
+    let end =
+        x_offset
+            .checked_add(expected)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rms_norm x_offset + rows * hidden overflows usize".to_string(),
+            })?;
+    if end > x_len || out_len != expected || weight_len != hidden {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "rms_norm offset shape mismatch: rows={rows}, hidden={hidden}, \
+                 x_offset={x_offset}, x_len={x_len}, weight_len={weight_len}, out_len={out_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate [`FlashAttentionDecodeOps::flash_decode_into`] buffer lengths and config.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
+/// head dimension, non-finite scale, `kv_len > kv_stride`, or buffer mismatch.
+pub fn validate_flash_decode_config(
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+) -> Result<()> {
+    if !cfg.scale.is_finite() {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("flash_decode scale must be finite, got {}", cfg.scale),
+        });
+    }
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    if !cfg.n_q.is_multiple_of(cfg.n_kv) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode n_q ({}) must be divisible by n_kv ({})",
+                cfg.n_q, cfg.n_kv
+            ),
+        });
+    }
+    if cfg.d_head > 256 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("flash_decode d_head ({}) exceeds maximum 256", cfg.d_head),
+        });
+    }
+    if cfg.kv_len > cfg.kv_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode kv_len ({}) exceeds kv_stride ({})",
+                cfg.kv_len, cfg.kv_stride
+            ),
+        });
+    }
+    let expected_qo = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode q/out element count overflows usize".to_string(),
+        })?;
+    let expected_kv = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(cfg.kv_stride))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode k/v element count overflows usize".to_string(),
+        })?;
+    if q_len != expected_qo || out_len != expected_qo {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode q/out mismatch: expected {expected_qo}, got q={q_len}, out={out_len}"
+            ),
+        });
+    }
+    if k_len != expected_kv || v_len != expected_kv {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode k/v mismatch: expected {expected_kv}, got k={k_len}, v={v_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate [`FlashAttentionDecodeOps::flash_decode_paged_into`] buffer lengths and config.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when any dimension,
+/// block-table length, or `total_valid_tokens` bound is invalid.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_flash_decode_paged_config(
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    block_indices_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    total_valid_tokens: usize,
+) -> Result<()> {
+    validate_flash_decode_config(q_len, k_len, v_len, out_len, cfg)?;
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    if block_size == 0 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged block_size must be positive".to_string(),
+        });
+    }
+    let expected_indices = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(blocks_per_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged block_indices length overflows usize".to_string(),
+        })?;
+    if block_indices_len != expected_indices {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_paged block_indices mismatch: expected {expected_indices}, got {block_indices_len}"
+            ),
+        });
+    }
+    let max_tokens = blocks_per_head.checked_mul(block_size).ok_or_else(|| {
+        HephaestusError::InvalidConfiguration {
+            message: "flash_decode_paged blocks_per_head * block_size overflows usize".to_string(),
+        }
+    })?;
+    if total_valid_tokens > max_tokens {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_paged total_valid_tokens ({total_valid_tokens}) exceeds table capacity ({max_tokens})"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Validate [`SwiGluOps::swiglu_into`] buffer lengths.

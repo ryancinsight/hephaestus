@@ -53,6 +53,8 @@ pub(crate) struct MatmulKernel<T>(PhantomData<T>);
 
 pub(crate) struct BatchedMatmulKernel<T>(PhantomData<T>);
 
+pub(crate) struct GemvTransposedVec8Kernel<T>(PhantomData<T>);
+
 pub(crate) struct GemvTransposedVec4Kernel<T>(PhantomData<T>);
 
 pub(crate) struct GemvTransposedScalarKernel<T>(PhantomData<T>);

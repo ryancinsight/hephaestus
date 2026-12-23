@@ -23,6 +23,7 @@ struct KeyFinite;
 struct ValueFinite;
 struct WeightsFinite;
 struct Probability;
+struct RowDotWorkspace;
 struct ScoreWorkspace;
 struct ScoreFinite;
 struct QueryGradient;
@@ -111,6 +112,9 @@ pub(in crate::application::attention) fn prepare_backward<T: WgslAttentionScalar
         || backward_probability_preflight_shader::<T>(WORKGROUP_WIDTH.get()),
     )?);
     if let Some(workspace) = score_workspace {
+        kernels.push(prepare_row_dot_workspace(
+            device, operands, rows, workspace, &metadata,
+        )?);
         kernels.push(prepare_score_workspace(
             device, operands, plan, workspace, &metadata,
         )?);
@@ -172,6 +176,29 @@ pub(in crate::application::attention) fn prepare_backward<T: WgslAttentionScalar
         )?);
     }
     Ok(BackwardPreflight { kernels, status })
+}
+
+fn prepare_row_dot_workspace<T: WgslAttentionScalar>(
+    device: &WgpuDevice,
+    operands: &AttentionBackwardOperands<'_, WgpuBuffer<T>, T>,
+    rows: usize,
+    workspace: &WgpuBuffer<T>,
+    metadata: &super::super::metadata::AttentionMeta<T>,
+) -> Result<PreparedAttentionKernel> {
+    prepare(
+        device,
+        metadata,
+        rows,
+        "hephaestus-attention-backward-row-dot",
+        &[
+            binding(0, operands.grad_output.buffer),
+            binding(1, operands.value.buffer),
+            binding(2, operands.weights.buffer),
+            binding(3, workspace),
+        ],
+        || backward_shader::<T>(BackwardStage::RowDot, WORKGROUP_WIDTH.get()),
+        TypeId::of::<RowDotWorkspace>(),
+    )
 }
 
 fn prepare_score_workspace<T: WgslAttentionScalar>(

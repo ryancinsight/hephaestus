@@ -6,8 +6,10 @@ use std::any::TypeId;
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
-    BlockWidth, DeviceBuffer, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
-    validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
+    BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, Result,
+    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
 };
 
 use crate::application::pipeline::{
@@ -308,6 +310,99 @@ pub struct CudaRotaryEmbeddingOps;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaSwiGluOps;
 
+/// CUDA device marker implementing [`hephaestus_core::FlashAttentionDecodeOps`]
+/// (CPU reference fallback pending native CUDA kernel).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaFlashAttentionDecodeOps;
+
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_fallback<T: Pod>(
+    device: &CudaDevice,
+    q: &CudaBuffer<T>,
+    k: &CudaBuffer<T>,
+    v: &CudaBuffer<T>,
+    block_indices: Option<&CudaBuffer<u32>>,
+    out: &CudaBuffer<T>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    effective_len: usize,
+    to_f32: fn(T) -> f32,
+    from_f32: fn(f32) -> T,
+) -> Result<()> {
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    let q_vals: Vec<f32> = device.download_owned(q)?.into_iter().map(to_f32).collect();
+    let k_vals: Vec<f32> = device.download_owned(k)?.into_iter().map(to_f32).collect();
+    let v_vals: Vec<f32> = device.download_owned(v)?.into_iter().map(to_f32).collect();
+    let bt_vals = match block_indices {
+        Some(bt) => Some(device.download_owned(bt)?),
+        None => None,
+    };
+    let mut out_host = vec![from_f32(0.0); out.len()];
+    let sink_end = cfg.num_sink_tokens.min(effective_len);
+    let win_start = match cfg.window_size {
+        Some(w) => effective_len.saturating_sub(w).max(sink_end),
+        None => sink_end,
+    };
+    let total_visible = sink_end + effective_len.saturating_sub(win_start);
+    if total_visible == 0 {
+        return device.write_buffer(out, &out_host);
+    }
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let mut scores = Vec::with_capacity(total_visible);
+    let mut acc = vec![0.0_f32; cfg.d_head];
+    for b in 0..cfg.batch {
+        for q_head in 0..cfg.n_q {
+            let kv_head = q_head / n_rep;
+            let qo_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let kv_base = (b * cfg.n_kv + kv_head) * cfg.kv_stride * cfg.d_head;
+            let bt_base = (b * cfg.n_kv + kv_head) * blocks_per_head;
+            scores.clear();
+            let mut max_s = f32::NEG_INFINITY;
+            for vi in 0..total_visible {
+                let pos = if vi < sink_end {
+                    vi
+                } else {
+                    win_start + (vi - sink_end)
+                };
+                let phys_pos = if let Some(ref bt) = bt_vals {
+                    let block_slot = pos / block_size;
+                    let off_in_block = pos % block_size;
+                    bt[bt_base + block_slot] as usize * block_size + off_in_block
+                } else {
+                    pos
+                };
+                let kv_row = kv_base + phys_pos * cfg.d_head;
+                let mut dot = 0.0_f32;
+                for d in 0..cfg.d_head {
+                    dot += q_vals[qo_base + d] * k_vals[kv_row + d];
+                }
+                let s = dot * cfg.scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push((kv_row, s));
+            }
+            acc.fill(0.0);
+            let mut sum_w = 0.0_f32;
+            for &(kv_row, s) in &scores {
+                let w = (s - max_s).exp();
+                sum_w += w;
+                for d in 0..cfg.d_head {
+                    acc[d] += w * v_vals[kv_row + d];
+                }
+            }
+            let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+            for d in 0..cfg.d_head {
+                out_host[qo_base + d] = from_f32(acc[d] * inv);
+            }
+        }
+    }
+    device.write_buffer(out, &out_host)
+}
+
 macro_rules! impl_cuda_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -359,5 +454,71 @@ macro_rules! impl_cuda_llm_ops {
         )+
     };
 }
+
+macro_rules! impl_cuda_flash_decode {
+    ($($ty:ty => ($to:expr, $from:expr)),+ $(,)?) => {
+        $(
+            impl FlashAttentionDecodeOps<CudaDevice, $ty> for CudaFlashAttentionDecodeOps {
+                fn flash_decode_into(
+                    &self,
+                    device: &CudaDevice,
+                    q: &CudaBuffer<$ty>,
+                    k: &CudaBuffer<$ty>,
+                    v: &CudaBuffer<$ty>,
+                    out: &CudaBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                ) -> Result<()> {
+                    validate_flash_decode_config(q.len(), k.len(), v.len(), out.len(), cfg)?;
+                    flash_decode_fallback(device, q, k, v, None, out, cfg, 0, 1, cfg.kv_len, $to, $from)
+                }
+
+                fn flash_decode_paged_into(
+                    &self,
+                    device: &CudaDevice,
+                    q: &CudaBuffer<$ty>,
+                    k_blocks: &CudaBuffer<$ty>,
+                    v_blocks: &CudaBuffer<$ty>,
+                    block_indices: &CudaBuffer<u32>,
+                    out: &CudaBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_valid_tokens: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_paged_config(
+                        q.len(),
+                        k_blocks.len(),
+                        v_blocks.len(),
+                        block_indices.len(),
+                        out.len(),
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
+                    )?;
+                    flash_decode_fallback(
+                        device,
+                        q,
+                        k_blocks,
+                        v_blocks,
+                        Some(block_indices),
+                        out,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
+                        $to,
+                        $from,
+                    )
+                }
+            }
+        )+
+    };
+}
+
+impl_cuda_flash_decode!(
+    f32 => (|v| v, |v| v),
+    F16 => (F16::to_f32, F16::from_f32),
+);
 
 impl_cuda_llm_ops!(f32, F16);

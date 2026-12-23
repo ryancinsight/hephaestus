@@ -46,6 +46,8 @@ pub mod dot_seam;
 pub mod elementwise_seam;
 /// Device-neutral embedding-table gather seam implementation.
 pub mod embedding_seam;
+/// Device-neutral fused Split-K Flash-Decoding seam implementation.
+pub mod flash_decode_seam;
 /// Device-neutral full-reduction seam implementation.
 pub mod full_reduction_seam;
 /// Device-neutral n-D gather seam implementation.

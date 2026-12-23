@@ -4,8 +4,10 @@
 
 use eunomia::F16;
 use hephaestus_core::{
-    Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, validate_rms_norm_shape,
-    validate_rope_shape, validate_swiglu_shape,
+    FlashAttentionDecodeOps, FlashDecodeConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+    validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_rms_norm_offset_shape, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
 };
 
 use crate::{HostBuffer, HostDevice};
@@ -50,6 +52,47 @@ pub struct HostRotaryEmbeddingOps;
 /// Host reference implementation of [`hephaestus_core::SwiGluOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostSwiGluOps;
+
+/// Host reference implementation of [`hephaestus_core::FlashAttentionDecodeOps`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostFlashAttentionDecodeOps;
+
+fn rms_norm_offset_host<T: HostLlmFloat>(
+    x: &HostBuffer<T>,
+    x_offset: usize,
+    weight: &HostBuffer<T>,
+    out: &HostBuffer<T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    let x_vals: Vec<f32> = x.read().iter().copied().map(T::to_f32_val).collect();
+    let w_vals: Vec<f32> = weight.read().iter().copied().map(T::to_f32_val).collect();
+    let out_len = out.read().len();
+    validate_rms_norm_offset_shape(
+        x_vals.len(),
+        x_offset,
+        w_vals.len(),
+        out_len,
+        rows,
+        hidden,
+        eps,
+    )?;
+    if rows == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let mut out_guard = out.write();
+    for r in 0..rows {
+        let out_base = r * hidden;
+        let x_base = x_offset + out_base;
+        let sum_sq: f32 = x_vals[x_base..x_base + hidden].iter().map(|v| v * v).sum();
+        let scale = 1.0_f32 / (sum_sq / hidden as f32 + eps).sqrt();
+        for d in 0..hidden {
+            out_guard[out_base + d] = T::from_f32_val(x_vals[x_base + d] * scale * w_vals[d]);
+        }
+    }
+    Ok(())
+}
 
 fn rms_norm_host<T: HostLlmFloat>(
     x: &HostBuffer<T>,
@@ -155,6 +198,89 @@ fn swiglu_host<T: HostLlmFloat>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_host<T: HostLlmFloat>(
+    q: &HostBuffer<T>,
+    k: &HostBuffer<T>,
+    v: &HostBuffer<T>,
+    block_indices: Option<&HostBuffer<u32>>,
+    out: &HostBuffer<T>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    effective_len: usize,
+) -> Result<()> {
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    let q_vals: Vec<f32> = q.read().iter().copied().map(T::to_f32_val).collect();
+    let k_vals: Vec<f32> = k.read().iter().copied().map(T::to_f32_val).collect();
+    let v_vals: Vec<f32> = v.read().iter().copied().map(T::to_f32_val).collect();
+    let bt_vals = block_indices.map(|bt| bt.read().clone());
+    let sink_end = cfg.num_sink_tokens.min(effective_len);
+    let win_start = match cfg.window_size {
+        Some(w) => effective_len.saturating_sub(w).max(sink_end),
+        None => sink_end,
+    };
+    let total_visible = sink_end + effective_len.saturating_sub(win_start);
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let mut out_guard = out.write();
+    out_guard.fill(T::from_f32_val(0.0));
+    if total_visible == 0 {
+        return Ok(());
+    }
+    let mut scores = Vec::with_capacity(total_visible);
+    let mut acc = vec![0.0_f32; cfg.d_head];
+    for b in 0..cfg.batch {
+        for q_head in 0..cfg.n_q {
+            let kv_head = q_head / n_rep;
+            let qo_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let kv_base = (b * cfg.n_kv + kv_head) * cfg.kv_stride * cfg.d_head;
+            let bt_base = (b * cfg.n_kv + kv_head) * blocks_per_head;
+            scores.clear();
+            let mut max_s = f32::NEG_INFINITY;
+            for vi in 0..total_visible {
+                let pos = if vi < sink_end {
+                    vi
+                } else {
+                    win_start + (vi - sink_end)
+                };
+                let phys_pos = if let Some(ref bt) = bt_vals {
+                    let block_slot = pos / block_size;
+                    let off_in_block = pos % block_size;
+                    bt[bt_base + block_slot] as usize * block_size + off_in_block
+                } else {
+                    pos
+                };
+                let kv_row = kv_base + phys_pos * cfg.d_head;
+                let mut dot = 0.0_f32;
+                for d in 0..cfg.d_head {
+                    dot += q_vals[qo_base + d] * k_vals[kv_row + d];
+                }
+                let s = dot * cfg.scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push((kv_row, s));
+            }
+            acc.fill(0.0);
+            let mut sum_w = 0.0_f32;
+            for &(kv_row, s) in &scores {
+                let w = (s - max_s).exp();
+                sum_w += w;
+                for d in 0..cfg.d_head {
+                    acc[d] += w * v_vals[kv_row + d];
+                }
+            }
+            let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+            for d in 0..cfg.d_head {
+                out_guard[qo_base + d] = T::from_f32_val(acc[d] * inv);
+            }
+        }
+    }
+    Ok(())
+}
+
 macro_rules! impl_host_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -170,6 +296,20 @@ macro_rules! impl_host_llm_ops {
                     eps: f32,
                 ) -> Result<()> {
                     rms_norm_host(x, weight, out, rows, hidden, eps)
+                }
+
+                fn rms_norm_offset_into(
+                    &self,
+                    _device: &HostDevice,
+                    x: &HostBuffer<$ty>,
+                    x_offset: usize,
+                    weight: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    rms_norm_offset_host(x, x_offset, weight, out, rows, hidden, eps)
                 }
             }
 
@@ -201,6 +341,64 @@ macro_rules! impl_host_llm_ops {
                     len: usize,
                 ) -> Result<()> {
                     swiglu_host(gate, up, out, len)
+                }
+            }
+
+            impl FlashAttentionDecodeOps<HostDevice, $ty> for HostFlashAttentionDecodeOps {
+                fn flash_decode_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                ) -> Result<()> {
+                    validate_flash_decode_config(
+                        q.read().len(),
+                        k.read().len(),
+                        v.read().len(),
+                        out.read().len(),
+                        cfg,
+                    )?;
+                    flash_decode_host(q, k, v, None, out, cfg, 0, 1, cfg.kv_len)
+                }
+
+                fn flash_decode_paged_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k_blocks: &HostBuffer<$ty>,
+                    v_blocks: &HostBuffer<$ty>,
+                    block_indices: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_valid_tokens: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_paged_config(
+                        q.read().len(),
+                        k_blocks.read().len(),
+                        v_blocks.read().len(),
+                        block_indices.read().len(),
+                        out.read().len(),
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
+                    )?;
+                    flash_decode_host(
+                        q,
+                        k_blocks,
+                        v_blocks,
+                        Some(block_indices),
+                        out,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_valid_tokens,
+                    )
                 }
             }
         )+

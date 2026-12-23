@@ -133,8 +133,14 @@ impl<T: WgslAttentionScalar> AttentionOps<WgpuDevice, T> for WgpuAttentionOps {
         let plan = plan_attention_backward(&operands, backward_aliases(&operands))?;
         plan.validate_address_limit(address_limit())?;
         let needs_score = operands.gradients.query.is_some() || operands.gradients.key.is_some();
+        let rows = checked_product(plan.batch, plan.query_sequence, "backward row count")?;
         let score_workspace = needs_score
-            .then(|| device.alloc_zeroed::<T>(plan.score_elements))
+            .then(|| {
+                let workspace_len = plan.score_elements.checked_add(rows).ok_or_else(|| {
+                    super::resources::invalid("attention backward workspace length overflows")
+                })?;
+                device.alloc_zeroed::<T>(workspace_len)
+            })
             .transpose()?;
         let preflight =
             prepare_backward_preflight(device, &operands, plan, score_workspace.as_ref())?;
@@ -210,7 +216,7 @@ fn prepare_gradient<K: 'static, T: WgslAttentionScalar>(
     let source = match stage {
         BackwardStage::Query => operands.key.buffer,
         BackwardStage::Key => operands.query.buffer,
-        BackwardStage::Score | BackwardStage::Value => {
+        BackwardStage::RowDot | BackwardStage::Score | BackwardStage::Value => {
             return Err(super::resources::invalid(
                 "attention gradient stage does not use score workspace",
             ));
@@ -335,7 +341,7 @@ pub(super) fn prepare<T: WgslAttentionScalar>(
         move || source,
     )?;
     let metadata_buffer = metadata_buffer(device, metadata)?;
-    let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 5]> =
+    let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 6]> =
         storage_entries.iter().cloned().collect();
     entries.push(raw_binding(
         u32::try_from(storage_entries.len()).expect("invariant: attention binding count fits u32"),

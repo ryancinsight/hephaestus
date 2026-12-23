@@ -20,12 +20,11 @@ use hephaestus_core::{
 };
 
 use crate::application::bindings::BindGroupEntries;
-use crate::application::pipeline::{
-    cached_pipeline, encode_compute_pass, encode_compute_pass_2d, workgroups, workgroups_2d,
-};
+use crate::application::pipeline::{cached_pipeline, workgroups, workgroups_2d};
 use crate::application::strided::{map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
+use hephaestus_core::ComputeDevice;
 
 /// WGSL `ArgReduceMeta` uniform. Every field is a full `vec4` even though
 /// only the first two lanes carry real shape/stride data: WGSL's uniform
@@ -65,9 +64,185 @@ enum ArgReduceDirection {
 }
 
 const PARALLEL_THRESHOLD: usize = 256;
+const TWO_STAGE_MAX_LANES: usize = 8;
+const TWO_STAGE_MIN_AXIS_LEN: usize = 4096;
+const TWO_STAGE_MAX_TILES: usize = 128;
 
 struct ArgReduceKernel;
 struct ArgReduceParallelKernel;
+struct ArgReduceStage1Kernel;
+struct ArgReduceStage2Kernel;
+
+fn two_stage_tile_count(axis_len: usize) -> usize {
+    let max_full_tiles = (axis_len / 256).max(2);
+    axis_len
+        .div_ceil(1024)
+        .clamp(2, TWO_STAGE_MAX_TILES)
+        .min(max_full_tiles)
+}
+
+fn arg_reduce_stage1_shader<T: DialectScalar<Wgsl>>(
+    axis: usize,
+    direction: ArgReduceDirection,
+) -> String {
+    let other = 1 - axis;
+    let (better_strided, better_merge) = match direction {
+        ArgReduceDirection::Max => (
+            "cand > best_val || (cand == best_val && a < best_idx)",
+            "cand > best_val || (cand == best_val && cand_idx < best_idx)",
+        ),
+        ArgReduceDirection::Min => (
+            "cand < best_val || (cand == best_val && a < best_idx)",
+            "cand < best_val || (cand == best_val && cand_idx < best_idx)",
+        ),
+    };
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> ameta: ArgReduceMeta;
+@group(0) @binding(1) var<storage, read> input: array<{ty}>;
+@group(0) @binding(2) var<storage, read_write> partial_vals: array<{ty}>;
+@group(0) @binding(3) var<storage, read_write> partial_idxs: array<u32>;
+
+var<workgroup> shared_val: array<{ty}, 256>;
+var<workgroup> shared_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let tile_id = wid.x;
+    let lane = wid.y;
+    let num_tiles = ameta.offsets.w;
+    if (tile_id >= num_tiles || lane >= ameta.offsets.z) {{
+        return;
+    }}
+    let tid = lid.x;
+    let axis_len = ameta.in_shape[{axis}];
+    let axis_stride = ameta.in_strides[{axis}];
+    let lane_base = i32(ameta.offsets.x) + i32(lane) * ameta.in_strides[{other}];
+    let step = num_tiles * 256u;
+
+    let start = tile_id * 256u + tid;
+    var best_val: {ty} = input[u32(lane_base + i32(start) * axis_stride)];
+    var best_idx: u32 = start;
+    for (var a: u32 = start + step; a < axis_len; a = a + step) {{
+        let cand = input[u32(lane_base + i32(a) * axis_stride)];
+        if ({better_strided}) {{
+            best_val = cand;
+            best_idx = a;
+        }}
+    }}
+
+    shared_val[tid] = best_val;
+    shared_idx[tid] = best_idx;
+    workgroupBarrier();
+
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {{
+        if (tid < stride) {{
+            let cand = shared_val[tid + stride];
+            let cand_idx = shared_idx[tid + stride];
+            if ({better_merge}) {{
+                best_val = cand;
+                best_idx = cand_idx;
+                shared_val[tid] = best_val;
+                shared_idx[tid] = best_idx;
+            }}
+        }}
+        workgroupBarrier();
+    }}
+
+    if (tid == 0u) {{
+        let out_slot = lane * num_tiles + tile_id;
+        partial_vals[out_slot] = best_val;
+        partial_idxs[out_slot] = best_idx;
+    }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_ARG_REDUCE_META,
+        ty = T::TYPE_TOKEN,
+        axis = axis,
+        other = other,
+        better_strided = better_strided,
+        better_merge = better_merge,
+    )
+}
+
+fn arg_reduce_stage2_shader<T: DialectScalar<Wgsl>>(
+    axis: usize,
+    direction: ArgReduceDirection,
+) -> String {
+    let other = 1 - axis;
+    let better_merge = match direction {
+        ArgReduceDirection::Max => "cand > best_val || (cand == best_val && cand_idx < best_idx)",
+        ArgReduceDirection::Min => "cand < best_val || (cand == best_val && cand_idx < best_idx)",
+    };
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> ameta: ArgReduceMeta;
+@group(0) @binding(1) var<storage, read> partial_vals: array<{ty}>;
+@group(0) @binding(2) var<storage, read> partial_idxs: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<u32>;
+
+var<workgroup> shared_val: array<{ty}, 128>;
+var<workgroup> shared_idx: array<u32, 128>;
+var<workgroup> shared_valid: array<u32, 128>;
+
+@compute @workgroup_size(128)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let lane = wid.x;
+    let num_tiles = ameta.offsets.w;
+    if (lane >= ameta.offsets.z) {{
+        return;
+    }}
+    let tid = lid.x;
+    let base = lane * num_tiles;
+    if (tid < num_tiles) {{
+        shared_val[tid] = partial_vals[base + tid];
+        shared_idx[tid] = partial_idxs[base + tid];
+        shared_valid[tid] = 1u;
+    }} else {{
+        shared_valid[tid] = 0u;
+    }}
+    workgroupBarrier();
+
+    for (var stride: u32 = 64u; stride > 0u; stride = stride >> 1u) {{
+        if (tid < stride && shared_valid[tid + stride] != 0u) {{
+            let cand = shared_val[tid + stride];
+            let cand_idx = shared_idx[tid + stride];
+            if (shared_valid[tid] == 0u) {{
+                shared_val[tid] = cand;
+                shared_idx[tid] = cand_idx;
+                shared_valid[tid] = 1u;
+            }} else {{
+                let best_val = shared_val[tid];
+                let best_idx = shared_idx[tid];
+                if ({better_merge}) {{
+                    shared_val[tid] = cand;
+                    shared_idx[tid] = cand_idx;
+                }}
+            }}
+        }}
+        workgroupBarrier();
+    }}
+
+    if (tid == 0u) {{
+        let out_off = i32(ameta.offsets.y) + i32(lane) * ameta.out_strides[{other}];
+        out[u32(out_off)] = shared_idx[0u];
+    }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_ARG_REDUCE_META,
+        ty = T::TYPE_TOKEN,
+        other = other,
+        better_merge = better_merge,
+    )
+}
 
 fn arg_reduce_shader<T: DialectScalar<Wgsl>>(
     width: BlockWidth,
@@ -275,6 +450,132 @@ where
     let in_shape = in_layout.shape();
     let in_strides = in_layout.strides();
     let out_strides = out_layout.strides();
+    if lanes <= TWO_STAGE_MAX_LANES && axis_len >= TWO_STAGE_MIN_AXIS_LEN {
+        let num_tiles = two_stage_tile_count(axis_len);
+        let num_tiles_u32 = to_u32(num_tiles, "arg-reduce num_tiles")?;
+        let partial_len =
+            lanes
+                .checked_mul(num_tiles)
+                .ok_or_else(|| HephaestusError::DispatchFailed {
+                    message: "arg-reduce partial buffer length overflows usize".to_string(),
+                })?;
+        let meta = ArgReduceMeta {
+            in_shape: [
+                to_u32(in_shape[0], "input dimension")?,
+                to_u32(in_shape[1], "input dimension")?,
+                0,
+                0,
+            ],
+            in_strides: [
+                to_i32(in_strides[0], "input stride")?,
+                to_i32(in_strides[1], "input stride")?,
+                0,
+                0,
+            ],
+            out_strides: [
+                to_i32(out_strides[0], "output stride")?,
+                to_i32(out_strides[1], "output stride")?,
+                0,
+                0,
+            ],
+            offsets: [
+                to_u32(in_layout.offset(), "input offset")?,
+                to_u32(out_layout.offset(), "output offset")?,
+                to_u32(lanes, "dispatch size")?,
+                num_tiles_u32,
+            ],
+        };
+        let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<ArgReduceMeta>(1)?)?;
+        device
+            .queue()
+            .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+        let partial_vals = device.alloc_uninitialized::<T>(partial_len)?;
+        let partial_idxs = device.alloc_uninitialized::<u32>(partial_len)?;
+        let dir_bit = u32::from(matches!(direction, ArgReduceDirection::Min));
+        let key_suffix = (axis as u32) * 2 + dir_bit;
+        let stage1_pipeline = cached_pipeline(
+            device,
+            (
+                TypeId::of::<ArgReduceStage1Kernel>(),
+                TypeId::of::<T>(),
+                key_suffix,
+            ),
+            "hephaestus-arg-reduce-stage1",
+            || arg_reduce_stage1_shader::<T>(axis, direction),
+        );
+        let stage2_pipeline = cached_pipeline(
+            device,
+            (
+                TypeId::of::<ArgReduceStage2Kernel>(),
+                TypeId::of::<T>(),
+                key_suffix,
+            ),
+            "hephaestus-arg-reduce-stage2",
+            || arg_reduce_stage2_shader::<T>(axis, direction),
+        );
+        let bg1 = device
+            .inner()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hephaestus-arg-reduce-stage1"),
+                layout: &stage1_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: meta_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: input.buffer.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: partial_vals.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: partial_idxs.buffer.as_entire_binding(),
+                    },
+                ],
+            });
+        let bg2 = device
+            .inner()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hephaestus-arg-reduce-stage2"),
+                layout: &stage2_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: meta_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: partial_vals.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: partial_idxs.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: output.buffer.buffer.as_entire_binding(),
+                    },
+                ],
+            });
+        let lanes_u32 = meta.offsets[2];
+        return device.submit_pass_or_batch(
+            "hephaestus-arg-reduce-2stage",
+            [meta_buffer],
+            |pass| {
+                pass.set_pipeline(&stage1_pipeline);
+                pass.set_bind_group(0, &bg1, &[]);
+                pass.dispatch_workgroups(num_tiles_u32, lanes_u32, 1);
+                pass.set_pipeline(&stage2_pipeline);
+                pass.set_bind_group(0, &bg2, &[]);
+                pass.dispatch_workgroups(lanes_u32, 1, 1);
+            },
+        );
+    }
+
     let meta = ArgReduceMeta {
         in_shape: [
             to_u32(in_shape[0], "input dimension")?,
@@ -364,26 +665,17 @@ where
             message: format!("arg-reduce lane count {lanes} exceeds u32 workgroup range"),
         })?;
         let (groups_x, groups_y) = workgroups_2d(total_groups)?;
-        device.submit_or_batch("hephaestus-arg-reduce-parallel", [meta_buffer], |encoder| {
-            encode_compute_pass_2d(
-                encoder,
-                &pipeline,
-                &bind_group,
-                groups_x,
-                groups_y,
-                "hephaestus-arg-reduce-parallel",
-            );
+        device.submit_pass_or_batch("hephaestus-arg-reduce-parallel", [meta_buffer], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
         })
     } else {
         let groups = workgroups(lanes, block_width)?;
-        device.submit_or_batch("hephaestus-arg-reduce", [meta_buffer], |encoder| {
-            encode_compute_pass(
-                encoder,
-                &pipeline,
-                &bind_group,
-                groups,
-                "hephaestus-arg-reduce",
-            );
+        device.submit_pass_or_batch("hephaestus-arg-reduce", [meta_buffer], |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
         })
     }
 }

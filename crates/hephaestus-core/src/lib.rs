@@ -106,7 +106,9 @@ pub use domain::kernel::{
 };
 pub use domain::launch::{BlockWidth, ceiling_quotient_source};
 pub use domain::llm_ops::{
-    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, validate_rms_norm_shape, validate_rope_shape,
+    FlashAttentionDecodeOps, FlashDecodeConfig, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+    validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_rms_norm_offset_shape, validate_rms_norm_shape, validate_rope_shape,
     validate_swiglu_shape,
 };
 pub use domain::loss::{

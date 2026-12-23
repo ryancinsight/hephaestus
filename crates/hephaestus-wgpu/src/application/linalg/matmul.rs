@@ -5,7 +5,7 @@ use super::dispatch::{
 };
 use super::layout::{
     BatchedMatmulKernel, GemvRowMajorKernel, GemvTransposedScalarKernel, GemvTransposedVec4Kernel,
-    GpuBatchedMatrixLayout, GpuBatchedMatrixLayouts, MatmulKernel,
+    GemvTransposedVec8Kernel, GpuBatchedMatrixLayout, GpuBatchedMatrixLayouts, MatmulKernel,
 };
 use super::scalars::MatmulZero;
 use crate::application::pipeline::{MAX_WORKGROUPS_PER_DIM, cached_pipeline, try_cached_pipeline};
@@ -224,11 +224,35 @@ fn main(
 /// Workgroup `(32, 4, 1)` maps 32 lanes along `K` (coalesced loads across
 /// each column of `B` when `B` is stored row-major `[N, K]` transposed) and
 /// 4 output columns per workgroup. `wid.y` selects the output row (`0..M`).
-fn gemv_transposed_shader_source<T: MatmulZero>(use_vec4: bool, use_subgroups: bool) -> String {
+/// `vec_width` selects:
+/// - `8` (`F16` only): 16B/thread/iter via `array<vec4<u32>>` + `unpack2x16float`,
+/// - `4`: `array<vec4<T>>`,
+/// - `1`: scalar fallback.
+fn gemv_transposed_shader_source<T: MatmulZero>(vec_width: u32, use_subgroups: bool) -> String {
     // Note: naga 30.0 rejects the `enable subgroups;` directive (gfx-rs/wgpu#5555)
     // but lowers `subgroupAdd` and `@builtin(subgroup_size)` natively whenever
     // `wgpu::Features::SUBGROUP` is enabled on the device.
-    let (a_decl, b_decl, k_loop) = if use_vec4 {
+    let (a_decl, b_decl, k_loop) = if vec_width == 8 {
+        (
+            "@group(0) @binding(0) var<storage, read> a: array<vec4<u32>>;".to_string(),
+            "@group(0) @binding(1) var<storage, read> b: array<vec4<u32>>;".to_string(),
+            r"    let k_vec = k >> 3u;
+    if (col < n) {
+        let a_base16 = u32((i32(a_layout.offset) + i32(row) * a_layout.strides.x) >> 3);
+        let b_base16 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 3);
+        for (var k8: u32 = tid; k8 < k_vec; k8 = k8 + 32u) {
+            let a4 = a[a_base16 + k8];
+            let b4 = b[b_base16 + k8];
+            acc = acc
+                + dot(unpack2x16float(a4.x), unpack2x16float(b4.x))
+                + dot(unpack2x16float(a4.y), unpack2x16float(b4.y))
+                + dot(unpack2x16float(a4.z), unpack2x16float(b4.z))
+                + dot(unpack2x16float(a4.w), unpack2x16float(b4.w));
+        }
+    }"
+            .to_string(),
+        )
+    } else if vec_width == 4 {
         (
             format!(
                 "@group(0) @binding(0) var<storage, read> a: array<vec4<{}>>;",
@@ -486,6 +510,24 @@ fn matmul_output_shape(lhs: &Layout<2>, rhs: &Layout<2>) -> Result<[usize; 2]> {
     Ok([rows, cols])
 }
 
+fn can_use_transposed_f16_vec8<T: 'static>(
+    lhs: &StridedOperand<'_, T, 2>,
+    rhs: &StridedOperand<'_, T, 2>,
+    rows: usize,
+    lhs_shared: usize,
+) -> bool {
+    TypeId::of::<T>() == TypeId::of::<eunomia::F16>()
+        && lhs_shared.is_multiple_of(8)
+        && lhs.layout.offset().is_multiple_of(8)
+        && rhs.layout.offset().is_multiple_of(8)
+        && lhs.layout.strides()[0] >= 0
+        && rhs.layout.strides()[1] >= 0
+        && (rows == 1 || lhs.layout.strides()[0] % 8 == 0)
+        && rhs.layout.strides()[1] % 8 == 0
+        && lhs.buffer.raw().size().is_multiple_of(16)
+        && rhs.buffer.raw().size().is_multiple_of(16)
+}
+
 fn can_use_transposed_vec4<T>(
     lhs: &StridedOperand<'_, T, 2>,
     rhs: &StridedOperand<'_, T, 2>,
@@ -506,24 +548,24 @@ fn can_use_transposed_vec4<T>(
 
 fn gemv_transposed_pipeline<T: MatmulZero>(
     device: &WgpuDevice,
-    use_vec4: bool,
+    vec_width: u32,
 ) -> wgpu::ComputePipeline {
-    let type_marker = if use_vec4 {
-        TypeId::of::<GemvTransposedVec4Kernel<T>>()
-    } else {
-        TypeId::of::<GemvTransposedScalarKernel<T>>()
+    let type_marker = match vec_width {
+        8 => TypeId::of::<GemvTransposedVec8Kernel<T>>(),
+        4 => TypeId::of::<GemvTransposedVec4Kernel<T>>(),
+        _ => TypeId::of::<GemvTransposedScalarKernel<T>>(),
     };
     if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_key = (type_marker, TypeId::of::<T>(), 1);
         if let Ok(pipeline) = try_cached_pipeline(device, sg_key, "hephaestus-gemv-t-sg", || {
-            gemv_transposed_shader_source::<T>(use_vec4, true)
+            gemv_transposed_shader_source::<T>(vec_width, true)
         }) {
             return pipeline;
         }
     }
     let fallback_key = (type_marker, TypeId::of::<T>(), 0);
     cached_pipeline(device, fallback_key, "hephaestus-gemv-t", || {
-        gemv_transposed_shader_source::<T>(use_vec4, false)
+        gemv_transposed_shader_source::<T>(vec_width, false)
     })
 }
 
@@ -569,16 +611,22 @@ where
                 && lhs.layout.strides()[1] == 1
                 && cols.div_ceil(4) <= MAX_WORKGROUPS_PER_DIM as usize
             {
-                let use_vec4 = can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared);
-                let pipeline = gemv_transposed_pipeline::<T>(device, use_vec4);
+                let vec_width = if can_use_transposed_f16_vec8(&lhs, &rhs, rows, lhs_shared) {
+                    8
+                } else if can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared) {
+                    4
+                } else {
+                    1
+                };
+                let pipeline = gemv_transposed_pipeline::<T>(device, vec_width);
                 (
                     pipeline,
                     to_u32(cols.div_ceil(4), "gemv workgroup_x")?,
                     to_u32(rows, "gemv workgroup_y")?,
-                    if use_vec4 {
-                        "hephaestus-gemv-t-vec4"
-                    } else {
-                        "hephaestus-gemv-t-scalar"
+                    match vec_width {
+                        8 => "hephaestus-gemv-t-vec8",
+                        4 => "hephaestus-gemv-t-vec4",
+                        _ => "hephaestus-gemv-t-scalar",
                     },
                 )
             } else if rhs.layout.strides()[1] == 1
@@ -919,13 +967,19 @@ mod tests {
         assert!(batched.contains("global_id.z"), "{batched}");
         assert!(batched.contains("var sum: f32 = f32(0.0);"), "{batched}");
 
-        let gemv_t_vec4 = gemv_transposed_shader_source::<eunomia::F16>(true, true);
+        let gemv_t_vec8 = gemv_transposed_shader_source::<eunomia::F16>(8, true);
+        assert!(gemv_t_vec8.starts_with("enable f16;"), "{gemv_t_vec8}");
+        assert!(!gemv_t_vec8.contains("enable subgroups;"), "{gemv_t_vec8}");
+        assert!(gemv_t_vec8.contains("unpack2x16float"), "{gemv_t_vec8}");
+        assert!(gemv_t_vec8.contains("array<vec4<u32>>"), "{gemv_t_vec8}");
+
+        let gemv_t_vec4 = gemv_transposed_shader_source::<eunomia::F16>(4, true);
         assert!(gemv_t_vec4.starts_with("enable f16;"), "{gemv_t_vec4}");
         assert!(!gemv_t_vec4.contains("enable subgroups;"), "{gemv_t_vec4}");
         assert!(gemv_t_vec4.contains("subgroupAdd"), "{gemv_t_vec4}");
         assert!(gemv_t_vec4.contains("vec4<f16>"), "{gemv_t_vec4}");
 
-        let gemv_t_fb = gemv_transposed_shader_source::<f32>(false, false);
+        let gemv_t_fb = gemv_transposed_shader_source::<f32>(1, false);
         assert!(!gemv_t_fb.contains("enable subgroups;"), "{gemv_t_fb}");
         assert!(gemv_t_fb.contains("workgroupBarrier()"), "{gemv_t_fb}");
 
@@ -959,7 +1013,7 @@ mod tests {
                 1,
             ),
             "hephaestus-gemv-t-sg-f32",
-            || gemv_transposed_shader_source::<f32>(true, true),
+            || gemv_transposed_shader_source::<f32>(4, true),
         );
         sg_f32.expect("enable subgroups f32 gemv shader compiles");
         if has_f16 {
@@ -971,9 +1025,20 @@ mod tests {
                     1,
                 ),
                 "hephaestus-gemv-t-sg-f16",
-                || gemv_transposed_shader_source::<eunomia::F16>(true, true),
+                || gemv_transposed_shader_source::<eunomia::F16>(4, true),
             );
             sg_f16.expect("enable subgroups f16 gemv shader compiles");
+            let sg_f16_v8 = try_cached_pipeline(
+                &device,
+                (
+                    TypeId::of::<GemvTransposedVec8Kernel<eunomia::F16>>(),
+                    TypeId::of::<eunomia::F16>(),
+                    1,
+                ),
+                "hephaestus-gemv-t-sg-f16-v8",
+                || gemv_transposed_shader_source::<eunomia::F16>(8, true),
+            );
+            sg_f16_v8.expect("enable subgroups f16 vec8 gemv shader compiles");
         }
     }
 }

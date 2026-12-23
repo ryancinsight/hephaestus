@@ -82,7 +82,9 @@ pub use application::linalg::{
     kron, kron_into, matexp, matmul, matmul_into, matpow, matrix_rank, matrix_rank_with_tolerance,
     norm_l1, norm_l2, norm_max, pinv, trace,
 };
-pub use application::llm_seam::{CudaRmsNormOps, CudaRotaryEmbeddingOps, CudaSwiGluOps};
+pub use application::llm_seam::{
+    CudaFlashAttentionDecodeOps, CudaRmsNormOps, CudaRotaryEmbeddingOps, CudaSwiGluOps,
+};
 pub use application::loss::{CtcKernel, CudaCrossEntropyOps, CudaCtcOps};
 pub use application::masked_fill_seam::CudaMaskedFillOps;
 pub use application::nonzero_seam::CudaNonzeroOps;

@@ -147,7 +147,7 @@ impl WgpuDevice {
     ///
     /// # Errors
     ///
-    /// Returns [`HephaestusError::AllocationFailed`] if `len` overflows byte
+    /// Returns [`hephaestus_core::HephaestusError::AllocationFailed`] if `len` overflows byte
     /// size, exceeds `max_buffer_size`, or GPU allocation fails even after
     /// draining idle storage and staging pools.
     pub fn allocate_uninitialized_slab<T: Pod>(&self, len: usize) -> Result<WgpuBuffer<T>> {
