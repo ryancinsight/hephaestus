@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.44.0] - 2026-12-23
+
+`hephaestus-core` 0.44.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.42.0, `hephaestus-host` 0.41.0.
+
+### Added
+
+- [minor] Add `QuestSelectConfig` (with `blocks_per_head()`), `validate_quest_select_config`, and defaulted `FlashAttentionDecodeOps::quest_select_blocks_into` in `hephaestus-core`; `f64` reference impls (`f32`, `F16`, `f64`) in `hephaestus-host`; zero-D2H fused GPU Quest block-selection WGSL kernel (`middle_avail <= 1024`, pinned fast path, and unbounded 2-stage fallback with `BindGroupCache` bypass and `max_storage_buffer_binding_size` guard) with bit-exact IEEE-754 total-order `NaN < -inf` ranking on `hephaestus-wgpu`/`hephaestus-metal`; and `f64` snapshot fallbacks with pinned fast-path short-circuiting on `hephaestus-cuda`/`hephaestus-rocm`.
+
+### Performance
+
+- [patch] Enlarge `BindGroupCache` from 512×4 (2,048 entries, single mutex) to an 8-shard × 128-set × 8-way (8,192-entry) 8-way second-chance CLOCK cache with per-shard draining on `clear()`, `SHARD_SHIFT` derived from `NUM_SHARDS.trailing_zeros()`, and deduplication of 19 `DynamicLayoutKind` variants into 11 `CanonicalLayoutKind` layouts and cache keys.
+
+### Fixed
+
+- [patch] Normalize `quest_max_nan_prop(-0.0, +0.0)` to `+0.0`, propagate `NaN` across `max` operations so `NaN` scores consistently rank strictly below `-inf`, and check `out_indices` aliasing before zero-dimension early returns on GPU backends.
+
 ## [0.43.0] - 2026-12-23
 
 `hephaestus-core` 0.43.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.41.0, `hephaestus-host` 0.40.0.
