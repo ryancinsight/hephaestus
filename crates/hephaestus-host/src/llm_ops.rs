@@ -6,7 +6,8 @@ use eunomia::F16;
 use hephaestus_core::{
     FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, Result, RmsNormOps,
     RotaryEmbeddingOps, SwiGluOps, validate_flash_decode_config,
-    validate_flash_decode_paged_config, validate_rms_norm_offset_shape, validate_rms_norm_shape,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config, validate_rms_norm_offset_shape, validate_rms_norm_shape,
     validate_rope_shape, validate_swiglu_shape,
 };
 
@@ -339,6 +340,167 @@ fn flash_decode_host<T: HostLlmFloat>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_two_tier_host<T: HostLlmFloat>(
+    q: &HostBuffer<T>,
+    k1: &HostBuffer<T>,
+    v1: &HostBuffer<T>,
+    block_indices: Option<&HostBuffer<u32>>,
+    k2: &HostBuffer<T>,
+    v2: &HostBuffer<T>,
+    out: &HostBuffer<T>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    tier1_len: usize,
+    kv2_stride: usize,
+    kv2_len: usize,
+) -> Result<()> {
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    let q_vals: Vec<f64> = q
+        .read()
+        .iter()
+        .copied()
+        .map(|x| f64::from(T::to_f32_val(x)))
+        .collect();
+    let k1_vals: Vec<f64> = k1
+        .read()
+        .iter()
+        .copied()
+        .map(|x| f64::from(T::to_f32_val(x)))
+        .collect();
+    let v1_vals: Vec<f64> = v1
+        .read()
+        .iter()
+        .copied()
+        .map(|x| f64::from(T::to_f32_val(x)))
+        .collect();
+    let k2_vals: Vec<f64> = k2
+        .read()
+        .iter()
+        .copied()
+        .map(|x| f64::from(T::to_f32_val(x)))
+        .collect();
+    let v2_vals: Vec<f64> = v2
+        .read()
+        .iter()
+        .copied()
+        .map(|x| f64::from(T::to_f32_val(x)))
+        .collect();
+    let bt_vals = block_indices.map(|bt| bt.read().clone());
+
+    let total_len =
+        tier1_len
+            .checked_add(kv2_len)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "flash_decode_two_tier tier1_len + tier2_len overflows usize".to_string(),
+            })?;
+    let sink_end = cfg.num_sink_tokens.min(total_len);
+    let win_start = match cfg.window_size {
+        Some(w) => total_len.saturating_sub(w).max(sink_end),
+        None => sink_end,
+    };
+    let total_visible = sink_end + total_len.saturating_sub(win_start);
+    let mut out_guard = out.write();
+    out_guard.fill(T::from_f32_val(0.0));
+    if total_visible == 0 {
+        return Ok(());
+    }
+
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let scale = f64::from(cfg.scale);
+    let mut scores: Vec<(bool, usize, f64)> = Vec::with_capacity(total_visible);
+    let mut acc = vec![0.0_f64; cfg.d_head];
+    for b in 0..cfg.batch {
+        for q_head in 0..cfg.n_q {
+            let kv_head = q_head / n_rep;
+            let qo_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let kv1_base = (b * cfg.n_kv + kv_head) * cfg.kv_stride * cfg.d_head;
+            let kv2_base = (b * cfg.n_kv + kv_head) * kv2_stride * cfg.d_head;
+            let bt_base = (b * cfg.n_kv + kv_head) * blocks_per_head;
+            scores.clear();
+            let mut max_s = f64::NEG_INFINITY;
+            for vi in 0..total_visible {
+                let pos = if vi < sink_end {
+                    vi
+                } else {
+                    win_start + (vi - sink_end)
+                };
+                let (in_tier1, kv_row) = if pos < tier1_len {
+                    let phys_pos = if let Some(ref bt) = bt_vals {
+                        let block_slot = pos / block_size;
+                        let off_in_block = pos % block_size;
+                        let bt_idx = bt_base.checked_add(block_slot).ok_or_else(|| {
+                            HephaestusError::InvalidConfiguration {
+                                message: "flash_decode_paged_two_tier block table index overflow"
+                                    .to_string(),
+                            }
+                        })?;
+                        let phys_block =
+                            *bt.get(bt_idx).ok_or_else(|| HephaestusError::InvalidConfiguration {
+                                message: format!(
+                                    "flash_decode_paged_two_tier block table index {bt_idx} out of bounds (len {})",
+                                    bt.len()
+                                ),
+                            })? as usize;
+                        let p = phys_block
+                            .checked_mul(block_size)
+                            .and_then(|v| v.checked_add(off_in_block))
+                            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                                message:
+                                    "flash_decode_paged_two_tier physical token offset overflow"
+                                        .to_string(),
+                            })?;
+                        if p >= cfg.kv_stride {
+                            return Err(HephaestusError::InvalidConfiguration {
+                                message: format!(
+                                    "flash_decode_paged_two_tier physical block {phys_block} produces token offset {p} >= kv_stride {}",
+                                    cfg.kv_stride
+                                ),
+                            });
+                        }
+                        p
+                    } else {
+                        pos
+                    };
+                    (true, kv1_base + phys_pos * cfg.d_head)
+                } else {
+                    (false, kv2_base + (pos - tier1_len) * cfg.d_head)
+                };
+                let k_slice = if in_tier1 { &k1_vals } else { &k2_vals };
+                let mut dot = 0.0_f64;
+                for d in 0..cfg.d_head {
+                    dot += q_vals[qo_base + d] * k_slice[kv_row + d];
+                }
+                let s = dot * scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push((in_tier1, kv_row, s));
+            }
+            acc.fill(0.0);
+            let mut sum_w = 0.0_f64;
+            for &(in_tier1, kv_row, s) in &scores {
+                let w = (s - max_s).exp();
+                sum_w += w;
+                let v_slice = if in_tier1 { &v1_vals } else { &v2_vals };
+                for d in 0..cfg.d_head {
+                    acc[d] += w * v_slice[kv_row + d];
+                }
+            }
+            let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+            for d in 0..cfg.d_head {
+                #[allow(clippy::cast_possible_truncation)]
+                let val = (acc[d] * inv) as f32;
+                out_guard[qo_base + d] = T::from_f32_val(val);
+            }
+        }
+    }
+    Ok(())
+}
+
 macro_rules! impl_host_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -458,6 +620,96 @@ macro_rules! impl_host_llm_ops {
                         total_valid_tokens,
                     )
                 }
+
+                fn flash_decode_two_tier_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k1: &HostBuffer<$ty>,
+                    v1: &HostBuffer<$ty>,
+                    k2: &HostBuffer<$ty>,
+                    v2: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    kv2_stride: usize,
+                    kv2_len: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_two_tier_config(
+                        q.read().len(),
+                        k1.read().len(),
+                        v1.read().len(),
+                        k2.read().len(),
+                        v2.read().len(),
+                        out.read().len(),
+                        cfg,
+                        kv2_stride,
+                        kv2_len,
+                    )?;
+                    flash_decode_two_tier_host(
+                        q,
+                        k1,
+                        v1,
+                        None,
+                        k2,
+                        v2,
+                        out,
+                        cfg,
+                        0,
+                        1,
+                        cfg.kv_len,
+                        kv2_stride,
+                        kv2_len,
+                    )
+                }
+
+                fn flash_decode_paged_two_tier_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k_blocks: &HostBuffer<$ty>,
+                    v_blocks: &HostBuffer<$ty>,
+                    block_indices: &HostBuffer<u32>,
+                    k_tail: &HostBuffer<$ty>,
+                    v_tail: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_paged_tokens: usize,
+                    tail_stride: usize,
+                    tail_len: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_paged_two_tier_config(
+                        q.read().len(),
+                        k_blocks.read().len(),
+                        v_blocks.read().len(),
+                        block_indices.read().len(),
+                        k_tail.read().len(),
+                        v_tail.read().len(),
+                        out.read().len(),
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_paged_tokens,
+                        tail_stride,
+                        tail_len,
+                    )?;
+                    flash_decode_two_tier_host(
+                        q,
+                        k_blocks,
+                        v_blocks,
+                        Some(block_indices),
+                        k_tail,
+                        v_tail,
+                        out,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_paged_tokens,
+                        tail_stride,
+                        tail_len,
+                    )
+                }
             }
         )+
     };
@@ -515,5 +767,61 @@ mod tests {
         HostRmsNormOps
             .rms_norm_offset_into(&dev, &x, 4, &w, &r_out, 1, 4, 1e-5)
             .expect("valid offset rms_norm");
+
+        // Two-tier & paged-two-tier host reference checks (including out-of-range block id).
+        let cfg2 = FlashDecodeConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 1,
+            d_head: 4,
+            kv_stride: 4,
+            kv_len: 3,
+            scale: 0.5,
+            window_size: Some(4),
+            num_sink_tokens: 1,
+        };
+        let k2 = dev.upload(&[0.2_f32; 12]).expect("k2");
+        let v2 = dev.upload(&[0.7_f32; 12]).expect("v2");
+        assert!(matches!(
+            HostFlashAttentionDecodeOps.flash_decode_paged_two_tier_into(
+                &dev, &q, &k, &v, &bad_bt, &k2, &v2, &out, cfg2, 2, 2, 3, 3, 2,
+            ),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+        let good_bt = dev.upload(&[1_u32, 0]).expect("good_bt");
+        HostFlashAttentionDecodeOps
+            .flash_decode_two_tier_into(&dev, &q, &k, &v, &k2, &v2, &out, cfg2, 3, 2)
+            .expect("two_tier host");
+        HostFlashAttentionDecodeOps
+            .flash_decode_paged_two_tier_into(
+                &dev, &q, &k, &v, &good_bt, &k2, &v2, &out, cfg2, 2, 2, 3, 3, 2,
+            )
+            .expect("paged_two_tier host");
+
+        // Verify numerical equivalence against single-tier concatenated KV cache.
+        let mut k_cat = Vec::new();
+        let mut v_cat = Vec::new();
+        k_cat.extend_from_slice(&k.read()[..12]);
+        k_cat.extend_from_slice(&k2.read()[..8]);
+        v_cat.extend_from_slice(&v.read()[..12]);
+        v_cat.extend_from_slice(&v2.read()[..8]);
+        let k_cat_b = dev.upload(&k_cat).expect("k_cat");
+        let v_cat_b = dev.upload(&v_cat).expect("v_cat");
+        let out_ref = dev.alloc_zeroed::<f32>(8).expect("out_ref");
+        let out_2t = dev.alloc_zeroed::<f32>(8).expect("out_2t");
+        let cfg_cat = FlashDecodeConfig {
+            kv_stride: 5,
+            kv_len: 5,
+            ..cfg2
+        };
+        HostFlashAttentionDecodeOps
+            .flash_decode_into(&dev, &q, &k_cat_b, &v_cat_b, &out_ref, cfg_cat)
+            .expect("ref concat");
+        HostFlashAttentionDecodeOps
+            .flash_decode_two_tier_into(&dev, &q, &k, &v, &k2, &v2, &out_2t, cfg2, 3, 2)
+            .expect("two_tier eq");
+        for (a, b) in out_ref.read().iter().zip(out_2t.read().iter()) {
+            assert!((a - b).abs() < 1e-6, "two_tier mismatch: {a} vs {b}");
+        }
     }
 }

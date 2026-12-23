@@ -66,10 +66,8 @@ pub(crate) enum DynamicLayoutKind {
     /// `[dyn_uniform, ro, rw]` for Flash-Decoding Stage 2 merge.
     FlashDecodeMerge = 11,
     /// `[dyn_uniform, ro, ro, ro, ro, ro, rw]` for fused 2-tier Flash-Decoding.
-    #[allow(dead_code)]
     FlashDecodeTwoTier = 12,
     /// `[dyn_uniform, ro, ro, ro, ro, ro, rw, ro]` for fused paged+tail Flash-Decoding.
-    #[allow(dead_code)]
     FlashDecodePagedTwoTier = 13,
     /// `[dyn_uniform, ro, rw]` for direct unary elementwise (contig and strided).
     ElemUnary = 14,

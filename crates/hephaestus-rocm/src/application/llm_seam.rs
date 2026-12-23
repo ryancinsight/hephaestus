@@ -8,8 +8,9 @@ use eunomia::{F16, Pod};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
     HephaestusError, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
-    validate_flash_decode_config, validate_flash_decode_paged_config, validate_rms_norm_shape,
-    validate_rope_shape, validate_swiglu_shape,
+    validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    validate_rms_norm_shape, validate_rope_shape, validate_swiglu_shape,
 };
 
 use crate::RocmDevice;
@@ -449,6 +450,165 @@ fn flash_decode_fallback<T: Pod>(
     device.write_buffer(out, &out_host)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_two_tier_fallback<T: Pod>(
+    device: &RocmDevice,
+    q: &RocmBuffer<T>,
+    k1: &RocmBuffer<T>,
+    v1: &RocmBuffer<T>,
+    block_indices: Option<&RocmBuffer<u32>>,
+    k2: &RocmBuffer<T>,
+    v2: &RocmBuffer<T>,
+    out: &RocmBuffer<T>,
+    cfg: FlashDecodeConfig,
+    blocks_per_head: usize,
+    block_size: usize,
+    tier1_len: usize,
+    kv2_stride: usize,
+    kv2_len: usize,
+    to_f32: fn(T) -> f32,
+    from_f32: fn(f32) -> T,
+) -> Result<()> {
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 {
+        return Ok(());
+    }
+    let q_vals: Vec<f64> = device
+        .download_owned(q)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let k1_vals: Vec<f64> = device
+        .download_owned(k1)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let v1_vals: Vec<f64> = device
+        .download_owned(v1)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let k2_vals: Vec<f64> = device
+        .download_owned(k2)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let v2_vals: Vec<f64> = device
+        .download_owned(v2)?
+        .into_iter()
+        .map(|v| f64::from(to_f32(v)))
+        .collect();
+    let bt_vals = match block_indices {
+        Some(bt) => Some(device.download_owned(bt)?),
+        None => None,
+    };
+    let mut out_host = vec![from_f32(0.0); out.len()];
+    let total_len =
+        tier1_len
+            .checked_add(kv2_len)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "flash_decode_two_tier tier1_len + tier2_len overflows usize".to_string(),
+            })?;
+    let sink_end = cfg.num_sink_tokens.min(total_len);
+    let win_start = match cfg.window_size {
+        Some(w) => total_len.saturating_sub(w).max(sink_end),
+        None => sink_end,
+    };
+    let total_visible = sink_end + total_len.saturating_sub(win_start);
+    if total_visible == 0 {
+        return device.write_buffer(out, &out_host);
+    }
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let scale = f64::from(cfg.scale);
+    let mut scores: Vec<(bool, usize, f64)> = Vec::with_capacity(total_visible);
+    let mut acc = vec![0.0_f64; cfg.d_head];
+    for b in 0..cfg.batch {
+        for q_head in 0..cfg.n_q {
+            let kv_head = q_head / n_rep;
+            let qo_base = (b * cfg.n_q + q_head) * cfg.d_head;
+            let kv1_base = (b * cfg.n_kv + kv_head) * cfg.kv_stride * cfg.d_head;
+            let kv2_base = (b * cfg.n_kv + kv_head) * kv2_stride * cfg.d_head;
+            let bt_base = (b * cfg.n_kv + kv_head) * blocks_per_head;
+            scores.clear();
+            let mut max_s = f64::NEG_INFINITY;
+            for vi in 0..total_visible {
+                let pos = if vi < sink_end {
+                    vi
+                } else {
+                    win_start + (vi - sink_end)
+                };
+                let (in_tier1, kv_row) = if pos < tier1_len {
+                    let phys_pos = if let Some(ref bt) = bt_vals {
+                        let block_slot = pos / block_size;
+                        let off_in_block = pos % block_size;
+                        let bt_idx = bt_base.checked_add(block_slot).ok_or_else(|| {
+                            HephaestusError::InvalidConfiguration {
+                                message: "flash_decode_paged_two_tier block table index overflow"
+                                    .to_string(),
+                            }
+                        })?;
+                        let phys_block =
+                            *bt.get(bt_idx).ok_or_else(|| HephaestusError::InvalidConfiguration {
+                                message: format!(
+                                    "flash_decode_paged_two_tier block table index {bt_idx} out of bounds (len {})",
+                                    bt.len()
+                                ),
+                            })? as usize;
+                        let p = phys_block
+                            .checked_mul(block_size)
+                            .and_then(|v| v.checked_add(off_in_block))
+                            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                                message:
+                                    "flash_decode_paged_two_tier physical token offset overflow"
+                                        .to_string(),
+                            })?;
+                        if p >= cfg.kv_stride {
+                            return Err(HephaestusError::InvalidConfiguration {
+                                message: format!(
+                                    "flash_decode_paged_two_tier physical block {phys_block} produces token offset {p} >= kv_stride {}",
+                                    cfg.kv_stride
+                                ),
+                            });
+                        }
+                        p
+                    } else {
+                        pos
+                    };
+                    (true, kv1_base + phys_pos * cfg.d_head)
+                } else {
+                    (false, kv2_base + (pos - tier1_len) * cfg.d_head)
+                };
+                let k_slice = if in_tier1 { &k1_vals } else { &k2_vals };
+                let mut dot = 0.0_f64;
+                for d in 0..cfg.d_head {
+                    dot += q_vals[qo_base + d] * k_slice[kv_row + d];
+                }
+                let s = dot * scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push((in_tier1, kv_row, s));
+            }
+            acc.fill(0.0);
+            let mut sum_w = 0.0_f64;
+            for &(in_tier1, kv_row, s) in &scores {
+                let w = (s - max_s).exp();
+                sum_w += w;
+                let v_slice = if in_tier1 { &v1_vals } else { &v2_vals };
+                for d in 0..cfg.d_head {
+                    acc[d] += w * v_slice[kv_row + d];
+                }
+            }
+            let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+            for d in 0..cfg.d_head {
+                #[allow(clippy::cast_possible_truncation)]
+                let val = (acc[d] * inv) as f32;
+                out_host[qo_base + d] = from_f32(val);
+            }
+        }
+    }
+    device.write_buffer(out, &out_host)
+}
+
 macro_rules! impl_rocm_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -553,6 +713,102 @@ macro_rules! impl_rocm_flash_decode {
                         blocks_per_head,
                         block_size,
                         total_valid_tokens,
+                        $to,
+                        $from,
+                    )
+                }
+
+                fn flash_decode_two_tier_into(
+                    &self,
+                    device: &RocmDevice,
+                    q: &RocmBuffer<$ty>,
+                    k1: &RocmBuffer<$ty>,
+                    v1: &RocmBuffer<$ty>,
+                    k2: &RocmBuffer<$ty>,
+                    v2: &RocmBuffer<$ty>,
+                    out: &RocmBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    kv2_stride: usize,
+                    kv2_len: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_two_tier_config(
+                        q.len(),
+                        k1.len(),
+                        v1.len(),
+                        k2.len(),
+                        v2.len(),
+                        out.len(),
+                        cfg,
+                        kv2_stride,
+                        kv2_len,
+                    )?;
+                    flash_decode_two_tier_fallback(
+                        device,
+                        q,
+                        k1,
+                        v1,
+                        None,
+                        k2,
+                        v2,
+                        out,
+                        cfg,
+                        0,
+                        1,
+                        cfg.kv_len,
+                        kv2_stride,
+                        kv2_len,
+                        $to,
+                        $from,
+                    )
+                }
+
+                fn flash_decode_paged_two_tier_into(
+                    &self,
+                    device: &RocmDevice,
+                    q: &RocmBuffer<$ty>,
+                    k_blocks: &RocmBuffer<$ty>,
+                    v_blocks: &RocmBuffer<$ty>,
+                    block_indices: &RocmBuffer<u32>,
+                    k_tail: &RocmBuffer<$ty>,
+                    v_tail: &RocmBuffer<$ty>,
+                    out: &RocmBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    blocks_per_head: usize,
+                    block_size: usize,
+                    total_paged_tokens: usize,
+                    tail_stride: usize,
+                    tail_len: usize,
+                ) -> Result<()> {
+                    validate_flash_decode_paged_two_tier_config(
+                        q.len(),
+                        k_blocks.len(),
+                        v_blocks.len(),
+                        block_indices.len(),
+                        k_tail.len(),
+                        v_tail.len(),
+                        out.len(),
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_paged_tokens,
+                        tail_stride,
+                        tail_len,
+                    )?;
+                    flash_decode_two_tier_fallback(
+                        device,
+                        q,
+                        k_blocks,
+                        v_blocks,
+                        Some(block_indices),
+                        k_tail,
+                        v_tail,
+                        out,
+                        cfg,
+                        blocks_per_head,
+                        block_size,
+                        total_paged_tokens,
+                        tail_stride,
+                        tail_len,
                         $to,
                         $from,
                     )
