@@ -12,8 +12,9 @@
 //! graze with `L <= 0`), rays pointing away from the box, and zero directions
 //! integrate to `0`; the parameter chord is clamped to the forward half-line
 //! `t >= 0` and scaled by the direction length into world units, so non-unit
-//! directions integrate the same world chord. Samples falling outside the node
-//! range after clipping (floating-point boundary rounding) contribute `0`.
+//! directions integrate the same world chord. The box is closed: a ray along a
+//! face, edge or corner integrates like the ray just inside it, and a midpoint
+//! that rounds just outside the node range is clamped to it.
 
 use aequitas::systems::si::quantities::Length;
 
@@ -34,11 +35,26 @@ fn shader_source(width: BlockWidth) -> String {
 @group(0) @binding(2) var<storage, read> pf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-fn sample_trilinear(p: vec3<f32>, dims: vec3<u32>) -> f32 {{
-    let maxn = vec3<f32>(dims - vec3<u32>(1u));
-    if (any(p < vec3<f32>(0.0)) || any(p > maxn)) {{
-        return 0.0;
+// Narrow the chord (enter, exit) to the part of the ray inside the closed slab
+// [low, high] of one axis; a chord with exit < enter is a miss. A ray parallel
+// to the slab is decided by its coordinate alone: WGSL defines neither the
+// infinity of dividing by its zero direction nor min and max of a NaN.
+fn clip_slab(chord: vec2<f32>, o: f32, d: f32, low: f32, high: f32) -> vec2<f32> {{
+    if (d == 0.0) {{
+        if (low <= o && o <= high) {{
+            return chord;
+        }}
+        return vec2<f32>(1.0, 0.0);
     }}
+    let a = (low - o) / d;
+    let b = (high - o) / d;
+    return vec2<f32>(max(chord.x, min(a, b)), min(chord.y, max(a, b)));
+}}
+
+// Trilinear sample at node coordinates. The march is clipped to the box, so a
+// coordinate can leave the node range only by rounding; it is clamped back.
+fn sample_trilinear(node: vec3<f32>, dims: vec3<u32>) -> f32 {{
+    let p = clamp(node, vec3<f32>(0.0), vec3<f32>(dims - vec3<u32>(1u)));
     let f = floor(p);
     let lo = vec3<u32>(f);
     let hi = min(lo + vec3<u32>(1u), dims - vec3<u32>(1u));
@@ -78,31 +94,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let bmin = origin;
     let bmax = origin + vec3<f32>(dims - vec3<u32>(1u)) * spacing;
 
-    // A zero direction carries no world direction; reject it before the
-    // slab divisions below can form 0 * inf NaNs.
+    // A zero direction carries no world direction.
     if (d.x == 0.0 && d.y == 0.0 && d.z == 0.0) {{
         out[i] = 0.0;
         return;
     }}
 
-    // Slab intersection with the node-centre AABB (axis-parallel rays handled by
-    // the inf products resolving to +/-inf, min/max discarding them).
-    let inv = vec3<f32>(1.0) / d;
-    let t1 = (bmin - o) * inv;
-    let t2 = (bmax - o) * inv;
-    let tmin = min(t1, t2);
-    let tmax = max(t1, t2);
-    var t_enter = max(max(tmin.x, tmin.y), tmin.z);
-    var t_exit = min(min(tmax.x, tmax.y), tmax.z);
-    // The domain is the ray from its origin: clamp the line chord to the
-    // forward half-line so inside origins start at t = 0 and backward rays
-    // miss. The march length is in world units: scale the parameter chord
-    // by the direction length so non-unit directions integrate field dl.
-    t_enter = max(t_enter, 0.0);
+    // The domain is the ray from its origin, so the chord starts at t = 0 for
+    // an inside origin and a backward ray misses. At least one axis has a
+    // nonzero direction and bounds the far end.
+    var chord = vec2<f32>(0.0, 3.402823466e+38);
+    chord = clip_slab(chord, o.x, d.x, bmin.x, bmax.x);
+    chord = clip_slab(chord, o.y, d.y, bmin.y, bmax.y);
+    chord = clip_slab(chord, o.z, d.z, bmin.z, bmax.z);
+    let t_enter = chord.x;
+    let t_exit = chord.y;
     if (t_exit < t_enter) {{
         out[i] = 0.0;
         return;
     }}
+    // The march length is in world units: scale the parameter chord by the
+    // direction length so non-unit directions integrate field dl.
     let param_len = t_exit - t_enter;
     let len = param_len * length(d);
     if (len <= 0.0) {{

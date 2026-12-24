@@ -28,6 +28,7 @@ pub use domain::accelerator::convolution::{
     CFamilyConvolutionOps, ConvolutionDialect, ConvolutionKey,
 };
 pub use domain::accelerator::device_api::{DeviceApi, LaunchGeometry};
+pub use domain::accelerator::ray_integral::C_FAMILY_RAY_INTEGRAL_SOURCE;
 pub use domain::accelerator::scan::{
     AXIS_SCAN_ENTRY, AxisScanDialect, AxisScanKey, AxisScanLaunch, AxisScanOps, PreparedAxisScan,
     c_family_axis_scan_source, launch_planned_axis_scan, plan_axis_scan_launch,
