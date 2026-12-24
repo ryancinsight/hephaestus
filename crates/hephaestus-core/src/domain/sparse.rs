@@ -209,10 +209,13 @@ pub fn validate_csr<T>(
             "row_ptr must start at 0 and end at the nonzero count".to_owned(),
         ));
     }
+    // Established for every row before any row is read: with the endpoints
+    // above, a non-decreasing `row_ptr` bounds each entry by the nonzero count,
+    // so no row slice below can leave `col_indices`.
+    if row_ptr.windows(2).any(|window| window[0] > window[1]) {
+        return Err(malformed("row_ptr must be non-decreasing".to_owned()));
+    }
     for window in row_ptr.windows(2) {
-        if window[0] > window[1] {
-            return Err(malformed("row_ptr must be non-decreasing".to_owned()));
-        }
         let row = &col_indices[window[0]..window[1]];
         if row.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(malformed(
@@ -243,5 +246,22 @@ mod tests {
             error.to_string().contains("leaves no room for row_ptr"),
             "{error}"
         );
+    }
+
+    /// An interior entry past the nonzero count satisfies both endpoint checks
+    /// and only a later row decreases, so reading rows in order sliced
+    /// `col_indices` out of range (#608).
+    #[test]
+    fn an_interior_row_pointer_past_the_nonzero_count_is_rejected() {
+        for row_ptr in [[0, 5, 2], [0, 3, 2], [0, usize::MAX, 2]] {
+            let error = validate_csr(&[1.0_f32, 2.0], &[0, 1], &row_ptr, 2, 4)
+                .expect_err("a decreasing row_ptr must be rejected");
+            assert!(
+                error.to_string().contains("row_ptr must be non-decreasing"),
+                "{row_ptr:?}: {error}"
+            );
+        }
+        validate_csr(&[1.0_f32, 2.0], &[0, 1], &[0, 2, 2], 2, 4)
+            .expect("an empty last row is valid");
     }
 }
