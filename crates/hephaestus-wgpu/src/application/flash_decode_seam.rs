@@ -14,10 +14,10 @@ use std::any::TypeId;
 
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
-    ComputeDevice, DeviceBuffer, DeviceFeature, DialectScalar, FlashAttentionDecodeOps,
-    FlashDecodeConfig, HephaestusError, QuestSelectConfig, Result, Wgsl,
-    validate_flash_decode_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    DeviceBuffer, DeviceFeature, DialectScalar, FlashAttentionDecodeOps, FlashDecodeConfig,
+    HephaestusError, QuestSelectConfig, Result, Wgsl, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config,
 };
 
 use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
@@ -26,8 +26,11 @@ use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
-const SPLIT_K_THRESHOLD: usize = 512;
-const SPLIT_K_TARGET_TOKENS: usize = 128;
+const SPLIT_K_SMALL_BATCH_Q_HEADS: usize = 64;
+const SPLIT_K_SMALL_THRESHOLD: usize = 128;
+const SPLIT_K_SMALL_TARGET_TOKENS: usize = 64;
+const SPLIT_K_LARGE_THRESHOLD: usize = 512;
+const SPLIT_K_LARGE_TARGET_TOKENS: usize = 128;
 const SPLIT_K_MAX_SPLITS: usize = 64;
 
 #[repr(C)]
@@ -114,12 +117,17 @@ fn visible_window(
     (sink_end, win_start, total_visible)
 }
 
-fn choose_num_splits(total_visible: usize) -> usize {
-    if total_visible <= SPLIT_K_THRESHOLD {
+fn choose_num_splits(total_visible: usize, batch_q_heads: usize) -> usize {
+    let (threshold, target_tokens) = if batch_q_heads < SPLIT_K_SMALL_BATCH_Q_HEADS {
+        (SPLIT_K_SMALL_THRESHOLD, SPLIT_K_SMALL_TARGET_TOKENS)
+    } else {
+        (SPLIT_K_LARGE_THRESHOLD, SPLIT_K_LARGE_TARGET_TOKENS)
+    };
+    if total_visible <= threshold {
         1
     } else {
         total_visible
-            .div_ceil(SPLIT_K_TARGET_TOKENS)
+            .div_ceil(target_tokens)
             .clamp(2, SPLIT_K_MAX_SPLITS)
     }
 }
@@ -144,6 +152,7 @@ fn partition_two_tier_visible(
     kv2_len: usize,
     window_size: Option<usize>,
     num_sink_tokens: usize,
+    batch_q_heads: usize,
 ) -> TwoTierWindowPlan {
     let total_len = kv1_len.saturating_add(kv2_len);
     let (sink_end, win_start, total_visible) =
@@ -163,10 +172,8 @@ fn partition_two_tier_visible(
     let tier_splits = |vis: usize| -> usize {
         if vis == 0 {
             0
-        } else if vis <= SPLIT_K_THRESHOLD {
-            1
         } else {
-            vis.div_ceil(SPLIT_K_TARGET_TOKENS).clamp(2, half_max)
+            choose_num_splits(vis, batch_q_heads).min(half_max)
         }
     };
 
@@ -731,7 +738,8 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
             ),
         });
     }
-    let num_splits = choose_num_splits(total_visible);
+    let batch_q_heads = cfg.batch.saturating_mul(cfg.n_q);
+    let num_splits = choose_num_splits(total_visible, batch_q_heads);
     let is_split = num_splits > 1;
     let split_len = total_visible.div_ceil(num_splits);
     let d_cap = d_cap_for_head_dim(cfg.d_head);
@@ -816,25 +824,8 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         );
     }
 
-    let partial_ml_len = cfg
-        .batch
-        .checked_mul(cfg.n_q)
-        .and_then(|v| v.checked_mul(num_splits))
-        .ok_or_else(|| HephaestusError::InvalidConfiguration {
-            message: "flash_decode split scratch size overflows usize".to_string(),
-        })?;
-    let partial_stride =
-        cfg.d_head
-            .checked_add(2)
-            .ok_or_else(|| HephaestusError::InvalidConfiguration {
-                message: "flash_decode partial stride overflows usize".to_string(),
-            })?;
-    let partial_len = partial_ml_len.checked_mul(partial_stride).ok_or_else(|| {
-        HephaestusError::InvalidConfiguration {
-            message: "flash_decode split output scratch overflows usize".to_string(),
-        }
-    })?;
-    let partials = device.alloc_uninitialized::<f32>(partial_len)?;
+    let (partials_buf, scratch_cacheable) =
+        acquire_splitk_partials(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
 
     let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
     let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
@@ -851,9 +842,8 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     );
 
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let (u_buf, u_size, u_off, _cacheable) = meta_binding.dynamic_binding();
-    // Bypass BindGroupCache: `partials` is freshly allocated per Split-K call,
-    // so caching would thrash sets and pin ephemeral scratch buffers.
+    let (u_buf, u_size, u_off, u_cacheable) = meta_binding.dynamic_binding();
+    let cacheable = u_cacheable && scratch_cacheable;
     let bg1 = if let Some(bt) = block_indices {
         device.cached_dynamic_bind_group(
             DynamicLayoutKind::FlashDecodePaged,
@@ -863,10 +853,10 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
                 (&q.buffer, None),
                 (&k.buffer, None),
                 (&v.buffer, None),
-                (&partials.buffer, None),
+                (&partials_buf, None),
                 (&bt.buffer, None),
             ],
-            false,
+            cacheable,
         )
     } else {
         device.cached_dynamic_bind_group(
@@ -877,21 +867,17 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
                 (&q.buffer, None),
                 (&k.buffer, None),
                 (&v.buffer, None),
-                (&partials.buffer, None),
+                (&partials_buf, None),
             ],
-            false,
+            cacheable,
         )
     };
 
     let bg2 = device.cached_dynamic_bind_group(
         DynamicLayoutKind::FlashDecodeMerge,
         "hephaestus-flash-decode-merge",
-        &[
-            (u_buf, u_size),
-            (&partials.buffer, None),
-            (&out.buffer, None),
-        ],
-        false,
+        &[(u_buf, u_size), (&partials_buf, None), (&out.buffer, None)],
+        cacheable,
     );
 
     device.submit_pass_or_batch_retained(
@@ -908,13 +894,13 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     )
 }
 
-fn alloc_splitk_partials(
+fn acquire_splitk_partials(
     device: &WgpuDevice,
     batch: usize,
     n_q: usize,
     num_splits: usize,
     d_head: usize,
-) -> Result<WgpuBuffer<f32>> {
+) -> Result<(wgpu::Buffer, bool)> {
     let partial_ml_len = batch
         .checked_mul(n_q)
         .and_then(|v| v.checked_mul(num_splits))
@@ -933,7 +919,16 @@ fn alloc_splitk_partials(
         }
     })?;
     let _ = to_u32(partial_len, "flash_decode partial_len")?;
-    device.alloc_uninitialized::<f32>(partial_len)
+    let partial_bytes = partial_len
+        .checked_mul(core::mem::size_of::<f32>())
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode split scratch byte size overflows usize".to_string(),
+        })?;
+    let partial_bytes_u64 =
+        u64::try_from(partial_bytes).map_err(|_| HephaestusError::InvalidConfiguration {
+            message: "flash_decode split scratch byte size overflows u64".to_string(),
+        })?;
+    device.acquire_batch_scratch(partial_bytes_u64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,7 +987,14 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         return dispatch_flash_decode(device, q, k2, v2, None, out, tail_cfg, 0, 1, kv2_len);
     }
 
-    let plan = partition_two_tier_visible(tier1_len, kv2_len, cfg.window_size, cfg.num_sink_tokens);
+    let batch_q_heads = cfg.batch.saturating_mul(cfg.n_q);
+    let plan = partition_two_tier_visible(
+        tier1_len,
+        kv2_len,
+        cfg.window_size,
+        cfg.num_sink_tokens,
+        batch_q_heads,
+    );
     if plan.total_visible == 0 {
         return device.clear_buffer_zero(out);
     }
@@ -1017,7 +1019,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
     let batch_u32 = to_u32(cfg.batch, "flash_decode_two_tier batch")?;
 
     if max_storage >= fused_min_storage {
-        let num_splits = choose_num_splits(plan.total_visible);
+        let num_splits = choose_num_splits(plan.total_visible, batch_q_heads);
         let is_split = num_splits > 1;
         let split_len = plan.total_visible.div_ceil(num_splits);
         if cfg.batch > max_wg || cfg.n_q > max_wg || num_splits > max_wg {
@@ -1099,7 +1101,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             );
         }
 
-        let partials = alloc_splitk_partials(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
+        let (partials_buf, scratch_cacheable) =
+            acquire_splitk_partials(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
         let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
         let p2 = cached_pipeline_with_layout(
             device,
@@ -1113,8 +1116,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             || flash_decode_merge_shader::<T>(d_cap),
         );
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-        let (u_buf, u_size, u_off, _cacheable) = meta_binding.dynamic_binding();
-        // Bypass BindGroupCache: `partials` is ephemeral per Split-K dispatch.
+        let (u_buf, u_size, u_off, u_cacheable) = meta_binding.dynamic_binding();
+        let cacheable = u_cacheable && scratch_cacheable;
         let bg1 = if let Some(bt) = block_indices {
             device.cached_dynamic_bind_group(
                 layout_kind,
@@ -1126,10 +1129,10 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                     (&v1.buffer, None),
                     (&k2.buffer, None),
                     (&v2.buffer, None),
-                    (&partials.buffer, None),
+                    (&partials_buf, None),
                     (&bt.buffer, None),
                 ],
-                false,
+                cacheable,
             )
         } else {
             device.cached_dynamic_bind_group(
@@ -1142,20 +1145,16 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                     (&v1.buffer, None),
                     (&k2.buffer, None),
                     (&v2.buffer, None),
-                    (&partials.buffer, None),
+                    (&partials_buf, None),
                 ],
-                false,
+                cacheable,
             )
         };
         let bg2 = device.cached_dynamic_bind_group(
             DynamicLayoutKind::FlashDecodeMerge,
             "hephaestus-flash-decode-merge",
-            &[
-                (u_buf, u_size),
-                (&partials.buffer, None),
-                (&out.buffer, None),
-            ],
-            false,
+            &[(u_buf, u_size), (&partials_buf, None), (&out.buffer, None)],
+            cacheable,
         );
         return device.submit_pass_or_batch_retained(
             "hephaestus-flash-decode-two-tier-splitk",
@@ -1258,7 +1257,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         ..meta1
     };
 
-    let partials = alloc_splitk_partials(device, cfg.batch, cfg.n_q, total_splits, cfg.d_head)?;
+    let (partials_buf, scratch_cacheable) =
+        acquire_splitk_partials(device, cfg.batch, cfg.n_q, total_splits, cfg.d_head)?;
     let p_t1 = stage1_pipeline::<T>(device, d_cap, is_paged, true);
     let p_t2 = stage1_pipeline::<T>(device, d_cap, false, true);
     let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
@@ -1278,10 +1278,9 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         eunomia::layout::bytes_of(&meta1),
         eunomia::layout::bytes_of(&meta2),
     )?;
-    let (u1_buf, u1_size, u1_off, _c1) = meta1_binding.dynamic_binding();
-    let (u2_buf, u2_size, u2_off, _c2) = meta2_binding.dynamic_binding();
+    let (u1_buf, u1_size, u1_off, c1) = meta1_binding.dynamic_binding();
+    let (u2_buf, u2_size, u2_off, c2) = meta2_binding.dynamic_binding();
 
-    // Bypass BindGroupCache: `partials` is ephemeral per downlevel 2-pass call.
     let bg1 = if let Some(bt) = block_indices {
         device.cached_dynamic_bind_group(
             DynamicLayoutKind::FlashDecodePaged,
@@ -1291,10 +1290,10 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                 (&q.buffer, None),
                 (&k1.buffer, None),
                 (&v1.buffer, None),
-                (&partials.buffer, None),
+                (&partials_buf, None),
                 (&bt.buffer, None),
             ],
-            false,
+            c1 && scratch_cacheable,
         )
     } else {
         device.cached_dynamic_bind_group(
@@ -1305,9 +1304,9 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
                 (&q.buffer, None),
                 (&k1.buffer, None),
                 (&v1.buffer, None),
-                (&partials.buffer, None),
+                (&partials_buf, None),
             ],
-            false,
+            c1 && scratch_cacheable,
         )
     };
     let bg2 = device.cached_dynamic_bind_group(
@@ -1318,19 +1317,19 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             (&q.buffer, None),
             (&k2.buffer, None),
             (&v2.buffer, None),
-            (&partials.buffer, None),
+            (&partials_buf, None),
         ],
-        false,
+        c2 && scratch_cacheable,
     );
     let bg_merge = device.cached_dynamic_bind_group(
         DynamicLayoutKind::FlashDecodeMerge,
         "hephaestus-flash-decode-merge",
         &[
             (u1_buf, u1_size),
-            (&partials.buffer, None),
+            (&partials_buf, None),
             (&out.buffer, None),
         ],
-        false,
+        c1 && scratch_cacheable,
     );
 
     device.submit_pass_or_batch_retained(
@@ -1538,6 +1537,7 @@ impl_wgpu_flash_decode!(f32, F16);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hephaestus_core::ComputeDevice;
 
     #[test]
     fn flash_decode_rejects_output_aliasing_block_indices() {
@@ -1633,46 +1633,74 @@ mod tests {
     }
 
     #[test]
+    fn choose_num_splits_adapts_to_batch_q_heads() {
+        // Small batch*n_q (< 64): lower threshold (128) and finer split target (64).
+        for bq in [1, 8, 32, 63] {
+            assert_eq!(choose_num_splits(0, bq), 1);
+            assert_eq!(choose_num_splits(128, bq), 1);
+            assert_eq!(choose_num_splits(129, bq), 3);
+            assert_eq!(choose_num_splits(384, bq), 6);
+            assert_eq!(choose_num_splits(511, bq), 8);
+            assert_eq!(choose_num_splits(512, bq), 8);
+            assert_eq!(choose_num_splits(513, bq), 9);
+            assert_eq!(choose_num_splits(100_000, bq), SPLIT_K_MAX_SPLITS);
+        }
+
+        // Large batch*n_q (>= 64): higher threshold (512) and coarser target (128).
+        for bq in [64, 128, 512] {
+            assert_eq!(choose_num_splits(128, bq), 1);
+            assert_eq!(choose_num_splits(129, bq), 1);
+            assert_eq!(choose_num_splits(384, bq), 1);
+            assert_eq!(choose_num_splits(511, bq), 1);
+            assert_eq!(choose_num_splits(512, bq), 1);
+            assert_eq!(choose_num_splits(513, bq), 5);
+            assert_eq!(choose_num_splits(100_000, bq), SPLIT_K_MAX_SPLITS);
+        }
+    }
+
+    #[test]
     fn partition_two_tier_visible_covers_boundary_cases() {
         // 1. Full visibility spanning both tiers.
-        let p = partition_two_tier_visible(128, 30, None, 0);
+        let p = partition_two_tier_visible(128, 30, None, 0, 64);
         assert_eq!(p.total_visible, 158);
         assert_eq!((p.t1_sink_end, p.t1_win_start, p.t1_visible), (0, 0, 128));
         assert_eq!((p.t2_sink_end, p.t2_win_start, p.t2_visible), (0, 0, 30));
         assert_eq!(p.t1_visible + p.t2_visible, p.total_visible);
 
         // 2. Window + sink crossing tier boundary.
-        let p = partition_two_tier_visible(128, 30, Some(64), 4);
+        let p = partition_two_tier_visible(128, 30, Some(64), 4, 64);
         assert_eq!(p.total_visible, 68);
         assert_eq!((p.t1_sink_end, p.t1_win_start, p.t1_visible), (4, 94, 38));
         assert_eq!((p.t2_sink_end, p.t2_win_start, p.t2_visible), (0, 0, 30));
         assert_eq!(p.t1_visible + p.t2_visible, p.total_visible);
 
         // 3. Window strictly inside tier 2, sink in tier 1.
-        let p = partition_two_tier_visible(128, 30, Some(20), 4);
+        let p = partition_two_tier_visible(128, 30, Some(20), 4, 64);
         assert_eq!(p.total_visible, 24);
         assert_eq!((p.t1_sink_end, p.t1_win_start, p.t1_visible), (4, 128, 4));
         assert_eq!((p.t2_sink_end, p.t2_win_start, p.t2_visible), (0, 10, 20));
         assert_eq!(p.t1_visible + p.t2_visible, p.total_visible);
 
         // 4. Empty tier 1 visible (no sink, window < kv2_len).
-        let p = partition_two_tier_visible(128, 30, Some(15), 0);
+        let p = partition_two_tier_visible(128, 30, Some(15), 0, 64);
         assert_eq!(p.total_visible, 15);
         assert_eq!(p.t1_visible, 0);
         assert_eq!(p.t1_splits, 0);
         assert_eq!((p.t2_sink_end, p.t2_win_start, p.t2_visible), (0, 15, 15));
 
         // 5. Sink spanning tier boundary.
-        let p = partition_two_tier_visible(3, 10, Some(4), 6);
+        let p = partition_two_tier_visible(3, 10, Some(4), 6, 64);
         assert_eq!(p.total_visible, 10);
         assert_eq!((p.t1_sink_end, p.t1_win_start, p.t1_visible), (3, 3, 3));
         assert_eq!((p.t2_sink_end, p.t2_win_start, p.t2_visible), (3, 6, 7));
         assert_eq!(p.t1_visible + p.t2_visible, p.total_visible);
 
-        // 6. Split-K split allocation on large tiers.
-        let p = partition_two_tier_visible(1024, 600, None, 0);
-        assert_eq!(p.t1_visible + p.t2_visible, 1624);
-        assert!(p.t1_splits >= 2 && p.t2_splits >= 2);
-        assert!(p.t1_splits + p.t2_splits <= SPLIT_K_MAX_SPLITS);
+        // 6. Split-K split allocation on large tiers for both small and large batch*n_q.
+        for bq in [8, 64] {
+            let p = partition_two_tier_visible(1024, 600, None, 0, bq);
+            assert_eq!(p.t1_visible + p.t2_visible, 1624);
+            assert!(p.t1_splits >= 2 && p.t2_splits >= 2);
+            assert!(p.t1_splits + p.t2_splits <= SPLIT_K_MAX_SPLITS);
+        }
     }
 }

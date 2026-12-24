@@ -28,6 +28,7 @@ pub struct WgpuDevice {
     pub(super) staging_pool: Arc<ShardedResourcePool<PoolBuffer>>,
     pub(super) uniform_pool: Arc<ShardedResourcePool<PoolBuffer>>,
     pub(super) uniform_arena_pool: Arc<Mutex<Vec<wgpu::Buffer>>>,
+    pub(super) scratch_pool: Arc<Mutex<Vec<wgpu::Buffer>>>,
     pub(super) storage_pool: Arc<StorageSlabPool>,
     pub(super) map_completion_pool: Arc<MapCompletionPool>,
     pub(super) staging_accounting: Arc<StagingPoolAccounting>,

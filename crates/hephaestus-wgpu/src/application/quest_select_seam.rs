@@ -4,11 +4,13 @@
 //! - **Fused 1-dispatch fast path** (`middle_avail <= 1024`, up to 65,536-token
 //!   context at block size 64): zero scratch buffer, shared memory <= 4,608 B,
 //!   100% `BindGroupCache`-cacheable via canonical `[DynUniform, Ro, Ro, Ro, Rw]`.
-//! - **2-stage fallback** (`middle_avail > 1024`, unbounded context): Stage 1
-//!   scores `(middle_avail, n_kv, batch)` into ephemeral `scores: WgpuBuffer<f32>`,
-//!   Stage 2 runs strict-total-order iterative Top-K + insertion sort + replicate.
-//!   Both 2-stage bind groups bypass `BindGroupCache` (`cacheable = false`) so
-//!   ephemeral scratch buffers never thrash sets or retain memory.
+//! - **2-stage parallel path** (`middle_avail > 1024`, or `!per_kv_head` with
+//!   `middle_avail * batch * n_kv >= 16` when scratch and dispatch limits allow):
+//!   Stage 1 scores `(middle_avail, n_kv, batch)` into batch-owned scratch
+//!   `scores` (or unpooled ephemeral scratch outside a batch), Stage 2 runs
+//!   strict-total-order iterative Top-K + insertion sort + replicate. Both
+//!   2-stage bind groups hit `BindGroupCache` when batched and using the batch
+//!   uniform arena + scratch buffer.
 //! - **Pinned fast path** (`middle_pick == 0 || middle_pick == middle_avail`):
 //!   skips scoring and scratch allocation regardless of `middle_avail`, writing
 //!   pinned indices directly via the fused pipeline.
@@ -17,8 +19,8 @@ use std::any::TypeId;
 
 use eunomia::{Pod, Zeroable};
 use hephaestus_core::{
-    ComputeDevice, DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError, QuestSelectConfig,
-    Result, Wgsl, validate_quest_select_config,
+    DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError, QuestSelectConfig, Result, Wgsl,
+    validate_quest_select_config,
 };
 
 use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
@@ -28,6 +30,7 @@ use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
 const FUSED_MAX_MIDDLE_BLOCKS: usize = 1024;
+const PARALLEL_GLOBAL_WORK_THRESHOLD: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -605,8 +608,29 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
     let grid_x_u32 = to_u32(grid_x, "quest_select grid_x")?;
     let grid_y_u32 = to_u32(grid_y, "quest_select grid_y")?;
 
+    let is_pinned = middle_pick == 0 || middle_pick == middle_avail;
+    let bh = cfg.batch.saturating_mul(cfg.n_kv);
+    let max_scratch = device
+        .limits()
+        .max_storage_buffer_binding_size
+        .min(device.limits().max_buffer_size);
+    let scores_bytes_opt = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(middle_avail))
+        .and_then(|l| u32::try_from(l).ok())
+        .and_then(|l| (l as usize).checked_mul(core::mem::size_of::<f32>()))
+        .and_then(|b| u64::try_from(b).ok());
+    let two_stage_supported = middle_avail <= max_wg
+        && cfg.n_kv <= max_wg
+        && cfg.batch <= max_wg
+        && scores_bytes_opt.is_some_and(|b| b <= max_scratch);
+    let use_parallel_global = !cfg.per_kv_head
+        && !is_pinned
+        && middle_avail.saturating_mul(bh) >= PARALLEL_GLOBAL_WORK_THRESHOLD
+        && two_stage_supported;
     let use_pinned_or_fused =
-        middle_avail <= FUSED_MAX_MIDDLE_BLOCKS || middle_pick == 0 || middle_pick == middle_avail;
+        is_pinned || (!use_parallel_global && middle_avail <= FUSED_MAX_MIDDLE_BLOCKS);
     if use_pinned_or_fused {
         let pipeline = fused_pipeline::<T>(device, d_cap);
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
@@ -634,7 +658,7 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
         );
     }
 
-    // 2-stage fallback for middle_avail > 1024 (unbounded context).
+    // 2-stage parallel path (unbounded context or parallel global reduction).
     if middle_avail > max_wg || cfg.n_kv > max_wg || cfg.batch > max_wg {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
@@ -656,22 +680,17 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
         .ok_or_else(|| HephaestusError::InvalidConfiguration {
             message: "quest_select scores scratch byte size overflows usize".to_string(),
         })?;
-    let max_binding = device.limits().max_storage_buffer_binding_size;
-    if u64::try_from(scores_bytes).unwrap_or(u64::MAX) > max_binding {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "quest_select scores scratch size ({scores_bytes} bytes) exceeds max_storage_buffer_binding_size ({max_binding})"
-            ),
-        });
-    }
-    let scores = device.alloc_uninitialized::<f32>(scores_len)?;
+    let scores_bytes_u64 =
+        u64::try_from(scores_bytes).map_err(|_| HephaestusError::InvalidConfiguration {
+            message: "quest_select scores scratch byte size overflows u64".to_string(),
+        })?;
+    let (scores_buf, scratch_cacheable) = device.acquire_batch_scratch(scores_bytes_u64)?;
 
     let p1 = stage1_pipeline::<T>(device, d_cap);
     let p2 = stage2_pipeline(device);
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let (u_buf, u_size, u_off, _cacheable) = meta_binding.dynamic_binding();
-    // Bypass BindGroupCache: `scores` is freshly allocated per 2-stage dispatch,
-    // so caching would thrash sets and pin ephemeral scratch buffers.
+    let (u_buf, u_size, u_off, u_cacheable) = meta_binding.dynamic_binding();
+    let cacheable = u_cacheable && scratch_cacheable;
     let bg1 = device.cached_dynamic_bind_group(
         DynamicLayoutKind::QuestSelectFused,
         "hephaestus-quest-select-stage1",
@@ -680,19 +699,19 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
             (&q.buffer, None),
             (&k_min.buffer, None),
             (&k_max.buffer, None),
-            (&scores.buffer, None),
+            (&scores_buf, None),
         ],
-        false,
+        cacheable,
     );
     let bg2 = device.cached_dynamic_bind_group(
         DynamicLayoutKind::QuestSelectStage2,
         "hephaestus-quest-select-stage2",
         &[
             (u_buf, u_size),
-            (&scores.buffer, None),
+            (&scores_buf, None),
             (&out_indices.buffer, None),
         ],
-        false,
+        cacheable,
     );
     let middle_avail_u32 = to_u32(middle_avail, "quest_select middle_avail")?;
     device.submit_pass_or_batch_retained(
@@ -713,6 +732,7 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
 mod tests {
     use super::*;
     use eunomia::F16;
+    use hephaestus_core::ComputeDevice;
 
     #[test]
     fn quest_select_shaders_emit_prelude_and_no_enable_subgroups() {
