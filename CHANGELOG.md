@@ -5,7 +5,7 @@
 ### Fixed
 
 - [patch] core: `validate_csr` rejects a `row_ptr` whose interior entry passes the nonzero count and later decreases, such as `[0, 5, 2]` for two values. It panicked on an out-of-range slice (#608).
-- [patch] host: `HostDevice` allocations and uploads return `HephaestusError::AllocationFailed` when the size is impossible or the allocator refuses it. `alloc_zeroed` panicked with `capacity overflow` (#597).
+- [patch] host: `HostDevice` allocations and uploads return `HephaestusError::AllocationFailed` when the size is impossible or the allocator refuses it. `alloc_zeroed` panicked with `capacity overflow` (#597), and still takes its pages from the system already zeroed (#597).
 - [patch] python: `Array.reshape` raises `ValueError` for a shape whose element count passes `usize::MAX`. A release build wrapped the product and accepted shapes such as `[2**63 + 1, 16]` for 16 elements (#621).
 
 ## [0.44.0] - 2026-12-23

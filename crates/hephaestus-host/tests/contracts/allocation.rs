@@ -47,3 +47,14 @@ fn ordinary_allocations_are_zeroed_and_uploads_keep_their_values() {
         values.map(f32::to_bits)
     );
 }
+
+#[test]
+fn a_refused_allocation_is_a_typed_failure() {
+    // Representable as a `Vec`, but past any 64-bit user address space, so the
+    // allocator itself says no.
+    #[cfg(target_pointer_width = "64")]
+    assert!(matches!(
+        HostDevice::new().alloc_zeroed::<f32>(1 << 60),
+        Err(HephaestusError::AllocationFailed { .. })
+    ));
+}

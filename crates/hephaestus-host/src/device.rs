@@ -156,9 +156,12 @@ impl ComputeDevice for HostDevice {
         hint: themis::PlacementHint,
     ) -> Result<Self::Buffer<T>> {
         let _ = hint;
-        let mut cells = reserved(len)?;
-        cells.resize(len, T::zeroed());
-        Ok(HostBuffer::new(cells))
+        // The reservation only asks whether the length can be had; `vec!` then
+        // takes pages the system has already zeroed, where filling the
+        // reservation would write, and so commit, every one of them.
+        // `black_box` keeps the unused reservation from being optimized away.
+        drop(core::hint::black_box(reserved::<T>(len)?));
+        Ok(HostBuffer::new(vec![T::zeroed(); len]))
     }
 
     fn alloc_uninitialized_with_hint<T: Pod>(
