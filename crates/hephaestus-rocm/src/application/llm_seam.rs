@@ -7,11 +7,11 @@ use std::any::TypeId;
 use eunomia::{F16, Pod};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
-    HephaestusError, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
-    validate_flash_decode_config, validate_flash_decode_paged_config,
+    HephaestusError, LinearAttentionOps, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps,
+    SwiGluOps, to_u32, validate_flash_decode_config, validate_flash_decode_paged_config,
     validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
     validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape,
+    validate_swiglu_shape, validate_unit_lower_tri_shape,
 };
 
 use crate::RocmDevice;
@@ -994,3 +994,80 @@ impl_rocm_flash_decode!(
 );
 
 impl_rocm_llm_ops!(f32, F16);
+
+/// Provider-owned implementation of [`hephaestus_core::LinearAttentionOps`] for ROCm.
+///
+/// Currently uses an `f64` host-snapshot forward-substitution fallback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RocmLinearAttentionOps;
+
+fn invert_unit_lower_tri_rocm_fallback<T: Pod>(
+    device: &RocmDevice,
+    a: &RocmBuffer<T>,
+    out: &RocmBuffer<T>,
+    batch: usize,
+    n: usize,
+    to_f64: fn(T) -> f64,
+    from_f64: fn(f64) -> T,
+) -> Result<()> {
+    if out.aliases(a) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "invert_unit_lower_tri output buffer must not alias input".to_string(),
+        });
+    }
+    validate_unit_lower_tri_shape(a.len(), out.len(), batch, n)?;
+    if batch == 0 || n == 0 {
+        return Ok(());
+    }
+    let a_host = device.download_owned(a)?;
+    let mut o_host = vec![from_f64(0.0); out.len()];
+    let nn = n * n;
+    let mut col_buf = vec![0.0_f64; n];
+    for b in 0..batch {
+        let base = b * nn;
+        for col in 0..n {
+            for item in col_buf.iter_mut().take(col) {
+                *item = 0.0;
+            }
+            col_buf[col] = 1.0;
+            for r in (col + 1)..n {
+                let mut acc = 0.0_f64;
+                let row_base = base + r * n;
+                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
+                    acc += to_f64(a_host[row_base + k]) * tk;
+                }
+                col_buf[r] = -acc;
+            }
+            for (r, &val) in col_buf.iter().enumerate() {
+                o_host[base + r * n + col] = from_f64(val);
+            }
+        }
+    }
+    device.write_buffer(out, &o_host)
+}
+
+macro_rules! impl_rocm_linear_attn_ops {
+    ($($ty:ty => ($to:expr, $from:expr)),+ $(,)?) => {
+        $(
+            impl LinearAttentionOps<RocmDevice, $ty> for RocmLinearAttentionOps {
+                #[allow(clippy::cast_possible_truncation)]
+                fn invert_unit_lower_tri_into(
+                    &self,
+                    device: &RocmDevice,
+                    a: &RocmBuffer<$ty>,
+                    out: &RocmBuffer<$ty>,
+                    batch: usize,
+                    n: usize,
+                ) -> Result<()> {
+                    invert_unit_lower_tri_rocm_fallback(device, a, out, batch, n, $to, $from)
+                }
+            }
+        )+
+    };
+}
+
+impl_rocm_linear_attn_ops!(
+    f32 => (f64::from, |v| v as f32),
+    f64 => (|v| v, |v| v),
+    F16 => (|v: F16| f64::from(v.to_f32()), |v| F16::from_f32(v as f32)),
+);

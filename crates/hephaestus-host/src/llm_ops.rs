@@ -2,14 +2,14 @@
 //! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
 //! for `f32` and `eunomia::F16` using `f32` math.
 
-use eunomia::F16;
+use eunomia::{F16, Pod};
 use hephaestus_core::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, QuestSelectConfig, Result,
-    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, validate_flash_decode_config,
-    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
-    validate_flash_decode_two_tier_config, validate_quest_select_config,
-    validate_rms_norm_offset_shape, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape,
+    DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps,
+    QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+    validate_flash_decode_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    validate_quest_select_config, validate_rms_norm_offset_shape, validate_rms_norm_shape,
+    validate_rope_shape, validate_swiglu_shape, validate_unit_lower_tri_shape,
 };
 
 use crate::{HostBuffer, HostDevice};
@@ -63,6 +63,80 @@ pub struct HostSwiGluOps;
 /// [`hephaestus_core::HephaestusError::Unsupported`] for `flash_decode_*`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostFlashAttentionDecodeOps;
+
+/// Host reference implementation of [`hephaestus_core::LinearAttentionOps`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostLinearAttentionOps;
+
+fn invert_unit_lower_tri_host<T: Pod>(
+    a: &HostBuffer<T>,
+    out: &HostBuffer<T>,
+    batch: usize,
+    n: usize,
+    to_f64: fn(T) -> f64,
+    from_f64: fn(f64) -> T,
+) -> Result<()> {
+    if out.aliases(a) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "invert_unit_lower_tri output buffer must not alias input".to_string(),
+        });
+    }
+    validate_unit_lower_tri_shape(a.len(), out.len(), batch, n)?;
+    if batch == 0 || n == 0 {
+        return Ok(());
+    }
+    let a_vals = a.read();
+    let mut o_vals = out.write();
+    let nn = n * n;
+    let mut col_buf = vec![0.0_f64; n];
+    for b in 0..batch {
+        let base = b * nn;
+        for col in 0..n {
+            for item in col_buf.iter_mut().take(col) {
+                *item = 0.0;
+            }
+            col_buf[col] = 1.0;
+            for r in (col + 1)..n {
+                let mut acc = 0.0_f64;
+                let row_base = base + r * n;
+                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
+                    acc += to_f64(a_vals[row_base + k]) * tk;
+                }
+                col_buf[r] = -acc;
+            }
+            for (r, &val) in col_buf.iter().enumerate() {
+                o_vals[base + r * n + col] = from_f64(val);
+            }
+        }
+    }
+    Ok(())
+}
+
+macro_rules! impl_host_linear_attn_ops {
+    ($($ty:ty => ($to:expr, $from:expr)),+ $(,)?) => {
+        $(
+            impl LinearAttentionOps<HostDevice, $ty> for HostLinearAttentionOps {
+                #[allow(clippy::cast_possible_truncation)]
+                fn invert_unit_lower_tri_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    batch: usize,
+                    n: usize,
+                ) -> Result<()> {
+                    invert_unit_lower_tri_host(a, out, batch, n, $to, $from)
+                }
+            }
+        )+
+    };
+}
+
+impl_host_linear_attn_ops!(
+    f32 => (f64::from, |v| v as f32),
+    f64 => (|v| v, |v| v),
+    F16 => (|v: F16| f64::from(v.to_f32()), |v| F16::from_f32(v as f32)),
+);
 
 fn rms_norm_offset_host<T: HostLlmFloat>(
     x: &HostBuffer<T>,
@@ -1298,5 +1372,87 @@ mod tests {
         //         blk3 = max(1,2)+max(3,1)=5, blk4 = max(0.5,0.5)+max(-0.5,-0.5)=0
         // Top 2: [1, 3].
         assert_eq!(out_16.read().as_slice(), &[0, 1, 3, 5]);
+    }
+
+    #[test]
+    fn host_invert_unit_lower_tri_handles_f32_f64_f16_and_edges() {
+        let dev = HostDevice;
+        // 3x3 unit lower-triangular with garbage diag and strict upper.
+        let mat3 = [
+            f64::NAN,
+            f64::INFINITY,
+            -999.0,
+            0.99,
+            1e9,
+            f64::NEG_INFINITY,
+            -0.99,
+            0.99,
+            42.0,
+        ];
+        let a64 = dev.upload(&mat3).expect("a64");
+        let o64 = dev.alloc_zeroed::<f64>(9).expect("o64");
+        HostLinearAttentionOps
+            .invert_unit_lower_tri_into(&dev, &a64, &o64, 1, 3)
+            .expect("host trinv f64");
+        let g64 = o64.read();
+        // L * T == I
+        for r in 0..3 {
+            for c in 0..3 {
+                let mut sum = 0.0_f64;
+                for k in 0..3 {
+                    let l_rk = if r == k {
+                        1.0
+                    } else if r > k {
+                        mat3[r * 3 + k]
+                    } else {
+                        0.0
+                    };
+                    sum += l_rk * g64[k * 3 + c];
+                }
+                let expected = if r == c { 1.0 } else { 0.0 };
+                assert!((sum - expected).abs() < 1e-12, "r={r} c={c}: {sum}");
+            }
+        }
+        assert_eq!(g64[1], 0.0);
+        assert_eq!(g64[2], 0.0);
+        assert_eq!(g64[5], 0.0);
+
+        let a32 = dev
+            .upload(&mat3.iter().map(|&v| v as f32).collect::<Vec<_>>())
+            .expect("a32");
+        let o32 = dev.alloc_zeroed::<f32>(9).expect("o32");
+        HostLinearAttentionOps
+            .invert_unit_lower_tri_into(&dev, &a32, &o32, 1, 3)
+            .expect("host trinv f32");
+        for (i, (&got, &exp)) in o32.read().iter().zip(g64.iter()).enumerate() {
+            assert!((f64::from(got) - exp).abs() < 1e-6, "f32[{i}]: {got} vs {exp}");
+        }
+
+        let a16 = dev
+            .upload(&mat3.iter().map(|&v| F16::from_f32(v as f32)).collect::<Vec<_>>())
+            .expect("a16");
+        let o16 = dev.alloc_zeroed::<F16>(9).expect("o16");
+        HostLinearAttentionOps
+            .invert_unit_lower_tri_into(&dev, &a16, &o16, 1, 3)
+            .expect("host trinv f16");
+        for (i, (&got, &exp)) in o16.read().iter().zip(g64.iter()).enumerate() {
+            assert!(
+                (f64::from(got.to_f32()) - exp).abs() < 5e-3,
+                "f16[{i}]: {} vs {exp}",
+                got.to_f32()
+            );
+        }
+
+        // Aliasing (even zero-dim) and n > 64 rejected.
+        assert!(matches!(
+            HostLinearAttentionOps.invert_unit_lower_tri_into(&dev, &a32, &a32, 0, 0),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
+        let big = dev.alloc_zeroed::<f32>(65 * 65).expect("big");
+        let big_o = dev.alloc_zeroed::<f32>(65 * 65).expect("big_o");
+        assert!(matches!(
+            HostLinearAttentionOps.invert_unit_lower_tri_into(&dev, &big, &big_o, 1, 65),
+            Err(HephaestusError::InvalidConfiguration { .. })
+        ));
     }
 }

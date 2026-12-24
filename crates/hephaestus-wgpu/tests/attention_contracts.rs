@@ -1035,3 +1035,225 @@ pub(super) fn quest_select_blocks_parity_and_2stage_fallback() {
         );
     }
 }
+
+fn ref_invert_unit_lower_tri_f64(a: &[f64], batch: usize, n: usize) -> Vec<f64> {
+    let nn = n * n;
+    let mut out = vec![0.0_f64; batch * nn];
+    let mut col_buf = vec![0.0_f64; n];
+    for b in 0..batch {
+        let base = b * nn;
+        for col in 0..n {
+            for v in col_buf.iter_mut().take(col) {
+                *v = 0.0;
+            }
+            col_buf[col] = 1.0;
+            for r in (col + 1)..n {
+                let mut acc = 0.0_f64;
+                let row_base = base + r * n;
+                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
+                    acc += a[row_base + k] * tk;
+                }
+                col_buf[r] = -acc;
+            }
+            for (r, &val) in col_buf.iter().enumerate() {
+                out[base + r * n + col] = val;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn linear_attn_invert_unit_lower_tri_parity_and_edges() {
+    use eunomia::F16;
+    use hephaestus_core::{DeviceFeature, HephaestusError, LinearAttentionOps};
+    use hephaestus_wgpu::WgpuLinearAttentionOps;
+
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let has_f16 = device.supports_device_feature(DeviceFeature::ShaderF16);
+
+    // 1. Error checks: aliasing (including zero-dim) and n > 64.
+    let small = device.upload(&[1.0_f32; 4]).expect("small");
+    assert!(matches!(
+        WgpuLinearAttentionOps.invert_unit_lower_tri_into(&device, &small, &small, 1, 2),
+        Err(HephaestusError::InvalidConfiguration { .. })
+    ));
+    let empty_a = device.alloc_uninitialized::<f32>(0).expect("empty a");
+    let empty_o = device.alloc_uninitialized::<f32>(0).expect("empty o");
+    assert!(matches!(
+        WgpuLinearAttentionOps.invert_unit_lower_tri_into(&device, &empty_a, &empty_a, 0, 0),
+        Err(HephaestusError::InvalidConfiguration { .. })
+    ));
+    assert!(
+        WgpuLinearAttentionOps
+            .invert_unit_lower_tri_into(&device, &empty_a, &empty_o, 0, 4)
+            .is_ok()
+    );
+    assert!(
+        WgpuLinearAttentionOps
+            .invert_unit_lower_tri_into(&device, &empty_a, &empty_o, 8, 0)
+            .is_ok()
+    );
+    let too_big_a = device.alloc_uninitialized::<f32>(65 * 65).expect("65x65 a");
+    let too_big_o = device.alloc_uninitialized::<f32>(65 * 65).expect("65x65 o");
+    assert!(matches!(
+        WgpuLinearAttentionOps.invert_unit_lower_tri_into(&device, &too_big_a, &too_big_o, 1, 65),
+        Err(HephaestusError::InvalidConfiguration { .. })
+    ));
+
+    // 2. Parity across sizes and batch counts, including garbage diag/upper
+    //    and collinear 0.99 / alternating-sign matrices.
+    let garbage = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9, -777.0];
+    for &batch in &[1_usize, 128] {
+        for &n in &[1_usize, 2, 4, 17, 32, 48, 64] {
+            if batch == 128 && (n == 17 || n == 48) {
+                continue;
+            }
+            let nn = n * n;
+            let mut a_f32 = vec![0.0_f32; batch * nn];
+            for b in 0..batch {
+                let base = b * nn;
+                for r in 0..n {
+                    for c in 0..n {
+                        let val = if r > c {
+                            match b % 4 {
+                                0 => 0.99_f32,
+                                1 => {
+                                    if (r + c) % 2 == 0 {
+                                        0.99_f32
+                                    } else {
+                                        -0.99_f32
+                                    }
+                                }
+                                _ => pseudo_rand(b * 4099 + r * 67 + c + 1) * 0.2,
+                            }
+                        } else {
+                            // Diagonal and strict upper triangle must be strictly ignored.
+                            garbage[(b + r + c) % garbage.len()]
+                        };
+                        a_f32[base + r * n + c] = val;
+                    }
+                }
+            }
+            let a_f64: Vec<f64> = a_f32.iter().map(|&v| f64::from(v)).collect();
+            let expected = ref_invert_unit_lower_tri_f64(&a_f64, batch, n);
+
+            let a_buf = device.upload(&a_f32).expect("upload a_f32");
+            let out_buf = device
+                .alloc_uninitialized::<f32>(batch * nn)
+                .expect("alloc out_f32");
+            WgpuLinearAttentionOps
+                .invert_unit_lower_tri_into(&device, &a_buf, &out_buf, batch, n)
+                .expect("gpu trinv f32");
+            let got = device.download_owned(&out_buf).expect("dl out_f32");
+
+            for b in 0..batch {
+                let base = b * nn;
+                for r in 0..n {
+                    for c in 0..n {
+                        let g = got[base + r * n + c];
+                        let e = expected[base + r * n + c] as f32;
+                        if r < c {
+                            assert_eq!(
+                                g, 0.0,
+                                "strict upper must be exact 0.0 (batch={batch}, n={n}, b={b}, r={r}, c={c})"
+                            );
+                        } else if r == c {
+                            assert_eq!(
+                                g, 1.0,
+                                "diag must be exact 1.0 (batch={batch}, n={n}, b={b}, r={r})"
+                            );
+                        } else {
+                            assert!(
+                                g.is_finite() && (g - e).abs() <= 1e-4 + 1e-4 * e.abs(),
+                                "f32 mismatch (batch={batch}, n={n}, b={b}, r={r}, c={c}): got={g} exp={e}"
+                            );
+                        }
+                    }
+                }
+                // Check L * T == I residual on the first batch item for collinear 0.99.
+                if b == 0 {
+                    let mut max_res = 0.0_f64;
+                    for r in 0..n {
+                        for c in 0..n {
+                            let mut sum = 0.0_f64;
+                            for k in 0..n {
+                                let l_rk = if r == k {
+                                    1.0
+                                } else if r > k {
+                                    a_f64[base + r * n + k]
+                                } else {
+                                    0.0
+                                };
+                                sum += l_rk * f64::from(got[base + k * n + c]);
+                            }
+                            let id = if r == c { 1.0 } else { 0.0 };
+                            max_res = max_res.max((sum - id).abs());
+                        }
+                    }
+                    assert!(
+                        max_res < 1e-4,
+                        "L*T residual too large (batch={batch}, n={n}): {max_res}"
+                    );
+                }
+            }
+
+            if has_f16 && (batch == 1 || n == 32 || n == 64) {
+                let a_f16: Vec<F16> = a_f32.iter().map(|&v| F16::from_f32(v)).collect();
+                let a_f16_as_f64: Vec<f64> = a_f16.iter().map(|v| f64::from(v.to_f32())).collect();
+                let exp_f16 = ref_invert_unit_lower_tri_f64(&a_f16_as_f64, batch, n);
+                let a16_buf = device.upload(&a_f16).expect("upload a_f16");
+                let out16_buf = device
+                    .alloc_uninitialized::<F16>(batch * nn)
+                    .expect("alloc out_f16");
+                WgpuLinearAttentionOps
+                    .invert_unit_lower_tri_into(&device, &a16_buf, &out16_buf, batch, n)
+                    .expect("gpu trinv f16");
+                let got16 = device.download_owned(&out16_buf).expect("dl out_f16");
+                for b in 0..batch {
+                    let base = b * nn;
+                    for r in 0..n {
+                        for c in 0..n {
+                            let g = got16[base + r * n + c].to_f32();
+                            let e = exp_f16[base + r * n + c] as f32;
+                            if r < c {
+                                assert_eq!(g, 0.0, "f16 strict upper must be 0.0");
+                            } else if r == c {
+                                assert_eq!(g, 1.0, "f16 diag must be 1.0");
+                            } else {
+                                assert!(
+                                    g.is_finite() && (g - e).abs() <= 2e-3 + 2e-3 * e.abs(),
+                                    "f16 mismatch (batch={batch}, n={n}, b={b}, r={r}, c={c}): got={g} exp={e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Repeated batched dispatches hit BindGroupCache.
+    let batch = 4_usize;
+    let n = 32_usize;
+    let a_buf = device
+        .upload(&vec![0.1_f32; batch * n * n])
+        .expect("cache a");
+    let out_buf = device
+        .alloc_uninitialized::<f32>(batch * n * n)
+        .expect("cache out");
+    let before = device.bind_group_cache_stats();
+    device
+        .with_batch(|dev| {
+            WgpuLinearAttentionOps.invert_unit_lower_tri_into(dev, &a_buf, &out_buf, batch, n)?;
+            WgpuLinearAttentionOps.invert_unit_lower_tri_into(dev, &a_buf, &out_buf, batch, n)?;
+            Ok(())
+        })
+        .expect("batched trinv");
+    let after = device.bind_group_cache_stats();
+    assert!(
+        after.hits > before.hits,
+        "expected trinv BindGroupCache hit: before={before:?} after={after:?}"
+    );
+}
