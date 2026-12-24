@@ -880,6 +880,119 @@ pub fn validate_quest_select_config(
     Ok(blocks_per_head)
 }
 
+/// Device-neutral fused linear-attention kernel seam (chunked Gated DeltaNet /
+/// WY-representation primitives).
+pub trait LinearAttentionOps<D: ComputeDevice, T: Pod> {
+    /// Invert a batch of `n × n` row-major unit lower-triangular matrices.
+    ///
+    /// For each batch matrix `b in 0..batch`, let `L` be the unit
+    /// lower-triangular matrix formed by ignoring the diagonal and strict upper
+    /// triangle of `a[b]` (setting diagonal entries to `1.0` and strict upper
+    /// entries to `0.0`). Computes `T = L^{-1}` (also unit lower-triangular)
+    /// and writes `T` to `out[b]`.
+    ///
+    /// Output must not alias input (checked before any zero-dimension early
+    /// return). Requires `n <= 64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `n > 64`,
+    /// `batch * n * n` overflows `usize`, buffer lengths disagree with
+    /// `batch * n * n`, or `out` aliases `a`, or a backend dispatch error on
+    /// submission failure.
+    fn invert_unit_lower_tri_into(
+        &self,
+        device: &D,
+        a: &D::Buffer<T>,
+        out: &D::Buffer<T>,
+        batch: usize,
+        n: usize,
+    ) -> Result<()>;
+}
+
+/// Validate [`LinearAttentionOps::invert_unit_lower_tri_into`] dimensions and
+/// buffer lengths.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `n > 64`,
+/// `batch * n * n` overflows `usize`, or either buffer length disagrees with
+/// `batch * n * n`.
+pub fn validate_unit_lower_tri_shape(
+    a_len: usize,
+    out_len: usize,
+    batch: usize,
+    n: usize,
+) -> Result<()> {
+    if n > 64 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("invert_unit_lower_tri n ({n}) exceeds maximum 64"),
+        });
+    }
+    let expected = n
+        .checked_mul(n)
+        .and_then(|nn| batch.checked_mul(nn))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "invert_unit_lower_tri batch * n * n overflows usize".to_string(),
+        })?;
+    if a_len != expected || out_len != expected {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "invert_unit_lower_tri length mismatch: expected {expected} (batch={batch}, n={n}), got a={a_len}, out={out_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Execute a batched unit lower-triangular inversion on host slices using `f64`
+/// forward substitution.
+///
+/// Diagonal and strict upper-triangular entries of `a` are strictly ignored.
+/// Shared by host reference and GPU host-snapshot fallback implementations.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `n > 64`,
+/// `batch * n * n` overflows `usize`, or slice lengths disagree with
+/// `batch * n * n`.
+pub fn invert_unit_lower_tri_f64_slice<T: Pod>(
+    a: &[T],
+    out: &mut [T],
+    batch: usize,
+    n: usize,
+    to_f64: fn(T) -> f64,
+    from_f64: fn(f64) -> T,
+) -> Result<()> {
+    validate_unit_lower_tri_shape(a.len(), out.len(), batch, n)?;
+    if batch == 0 || n == 0 {
+        return Ok(());
+    }
+    let nn = n * n;
+    let mut col_buf = vec![0.0_f64; n];
+    for b in 0..batch {
+        let base = b * nn;
+        for col in 0..n {
+            for item in col_buf.iter_mut().take(col) {
+                *item = 0.0;
+            }
+            col_buf[col] = 1.0;
+            for r in (col + 1)..n {
+                let mut acc = 0.0_f64;
+                let row_base = base + r * n;
+                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
+                    acc += to_f64(a[row_base + k]) * tk;
+                }
+                col_buf[r] = -acc;
+            }
+            for (r, &val) in col_buf.iter().enumerate() {
+                out[base + r * n + col] = from_f64(val);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate [`SwiGluOps::swiglu_into`] buffer lengths.
 ///
 /// # Errors
@@ -921,6 +1034,15 @@ mod tests {
         assert!(validate_rope_shape(32, 8, 8, 32, 2, 2, 2, 4, 4).is_err());
         assert!(validate_rope_shape(32, 24, 20, 32, 2, 2, 2, 4, 4).is_err());
 
+        assert!(validate_unit_lower_tri_shape(0, 0, 0, 0).is_ok());
+        assert!(validate_unit_lower_tri_shape(0, 0, 0, 64).is_ok());
+        assert!(validate_unit_lower_tri_shape(0, 0, 8, 0).is_ok());
+        assert!(validate_unit_lower_tri_shape(32, 32, 2, 4).is_ok());
+        assert!(validate_unit_lower_tri_shape(4096, 4096, 1, 64).is_ok());
+        assert!(validate_unit_lower_tri_shape(4225, 4225, 1, 65).is_err());
+        assert!(validate_unit_lower_tri_shape(31, 32, 2, 4).is_err());
+        assert!(validate_unit_lower_tri_shape(32, 33, 2, 4).is_err());
+        assert!(validate_unit_lower_tri_shape(0, 0, usize::MAX, 2).is_err());
         assert!(validate_swiglu_shape(12, 12, 12, 12).is_ok());
         assert!(validate_swiglu_shape(12, 11, 12, 12).is_err());
 

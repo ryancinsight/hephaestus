@@ -37,6 +37,16 @@ pub(crate) const ARENA_CAPACITY_BYTES: usize = 512 * 1024;
 /// Maximum number of idle uniform arena buffers retained per device.
 pub(super) const ARENA_POOL_MAX_BUFFERS: usize = 4;
 
+/// Maximum number of idle batch scratch storage buffers retained per device.
+pub(super) const SCRATCH_POOL_MAX_BUFFERS: usize = 4;
+
+/// Minimum rounded size for a batch-owned reusable scratch storage buffer (64 KiB).
+const SCRATCH_MIN_BYTES: u64 = 64 * 1024;
+
+const SCRATCH_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_SRC)
+    .union(wgpu::BufferUsages::COPY_DST);
+
 /// Initial heap reservation for the per-batch uniform staging vector (64 KiB).
 const ARENA_STAGING_INITIAL_CAPACITY: usize = 64 * 1024;
 
@@ -136,6 +146,8 @@ struct BatchFlushPayload {
     encoder: wgpu::CommandEncoder,
     uniforms: Vec<RetainedUniform>,
     arena_buf: Option<wgpu::Buffer>,
+    scratch_buf: Option<wgpu::Buffer>,
+    retired_scratch: Vec<wgpu::Buffer>,
     staging: Vec<u8>,
 }
 
@@ -154,6 +166,8 @@ pub(super) struct BatchInner {
     op_count: usize,
     uniforms: Vec<RetainedUniform>,
     uniform_arena_buf: Option<wgpu::Buffer>,
+    batch_scratch: Option<wgpu::Buffer>,
+    retired_scratch: Vec<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
     uniform_staging_spare: Vec<u8>,
 }
@@ -362,6 +376,169 @@ impl WgpuDevice {
             std::mem::take(&mut *pool)
         };
         drop(drained);
+    }
+
+    /// Drop all idle batch scratch buffers retained for reuse.
+    pub(super) fn clear_scratch_pool(&self) {
+        let drained = {
+            let mut pool = self
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *pool)
+        };
+        drop(drained);
+    }
+
+    /// Acquire a reusable storage scratch buffer of at least `min_bytes`.
+    ///
+    /// Inside an active batch scope, returns the batch's stable scratch buffer
+    /// (grown to a power-of-two size starting at 64 KiB and capped at
+    /// `min(max_storage_buffer_binding_size, max_buffer_size)`) along with
+    /// `cacheable = true` so callers may cache dynamic bind groups referencing
+    /// it. Resizing mid-batch moves the previous buffer into `retired_scratch`
+    /// so it stays alive until strictly after `queue.submit()` returns.
+    ///
+    /// Outside a batch scope, allocates an unpooled ephemeral buffer and
+    /// returns `cacheable = false` so `BindGroupCache` is bypassed.
+    ///
+    /// # Safety Contract (Intra-Batch Aliasing)
+    ///
+    /// Sequential dispatches in the same batch share the returned buffer in
+    /// queue submission order. Callers must consume scratch contents before
+    /// returning so no two live operations overlap on the same scratch buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `min_bytes`
+    /// exceeds the device's storage binding or buffer size limit, or any
+    /// allocation error returned by WGPU.
+    pub(crate) fn acquire_batch_scratch(&self, min_bytes: u64) -> Result<(wgpu::Buffer, bool)> {
+        let limits = self.device.limits();
+        let max_scratch = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if min_bytes > max_scratch {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "batch scratch request ({min_bytes} bytes) exceeds device storage limit ({max_scratch} bytes)"
+                ),
+            });
+        }
+        let rounded = min_bytes
+            .max(SCRATCH_MIN_BYTES)
+            .checked_next_power_of_two()
+            .map_or(max_scratch, |sz| sz.min(max_scratch));
+        let target_bytes = if rounded >= min_bytes {
+            rounded
+        } else {
+            min_bytes
+        };
+
+        let needs_alloc = {
+            let state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.depth == 0 {
+                None
+            } else if let Some(buf) = state.batch_scratch.as_ref()
+                && buf.size() >= min_bytes
+                && buf.size() <= max_scratch
+            {
+                return Ok((buf.clone(), true));
+            } else {
+                Some(target_bytes)
+            }
+        };
+
+        let Some(alloc_bytes) = needs_alloc else {
+            let unbatched_bytes = Self::aligned_size(min_bytes.max(16), 4)?.min(max_scratch);
+            let buf = self.allocate_buffer(&wgpu::BufferDescriptor {
+                label: Some("hephaestus-ephemeral-scratch"),
+                size: unbatched_bytes.max(min_bytes),
+                usage: SCRATCH_USAGES,
+                mapped_at_creation: false,
+            })?;
+            return Ok((buf, false));
+        };
+
+        let fresh = self.acquire_scratch_buffer(alloc_bytes)?;
+        let (result, recycle_extra) = {
+            let mut state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.depth == 0 {
+                ((fresh, false), None)
+            } else if let Some(existing) = state.batch_scratch.as_ref()
+                && existing.size() >= min_bytes
+                && existing.size() <= max_scratch
+            {
+                ((existing.clone(), true), Some(fresh))
+            } else {
+                if let Some(old) = state.batch_scratch.replace(fresh.clone()) {
+                    state.retired_scratch.push(old);
+                }
+                ((fresh, true), None)
+            }
+        };
+        if let Some(extra) = recycle_extra {
+            self.recycle_scratch_buffer(extra);
+        }
+        Ok(result)
+    }
+
+    fn acquire_scratch_buffer(&self, bytes: u64) -> Result<wgpu::Buffer> {
+        let pooled = {
+            let mut pool = self
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let best_idx = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.size() >= bytes)
+                .min_by_key(|(_, b)| b.size())
+                .map(|(idx, _)| idx);
+            best_idx.map(|idx| pool.swap_remove(idx))
+        };
+        if let Some(buffer) = pooled {
+            return Ok(buffer);
+        }
+        self.allocate_buffer(&wgpu::BufferDescriptor {
+            label: Some("hephaestus-batch-scratch"),
+            size: bytes,
+            usage: SCRATCH_USAGES,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn recycle_scratch_buffer(&self, buffer: wgpu::Buffer) {
+        let evicted = {
+            let mut pool = self
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.len() < SCRATCH_POOL_MAX_BUFFERS {
+                pool.push(buffer);
+                None
+            } else if let Some((min_idx, _)) = pool.iter().enumerate().min_by_key(|(_, b)| b.size())
+                && buffer.size() > pool[min_idx].size()
+            {
+                Some(std::mem::replace(&mut pool[min_idx], buffer))
+            } else {
+                Some(buffer)
+            }
+        };
+        if let Some(discarded) = evicted {
+            // Clear cached bind groups referencing evicted/discarded scratch
+            // buffers so strong handles cannot accumulate past the pool cap.
+            self.bind_group_cache.clear();
+            drop(discarded);
+        }
     }
 
     fn acquire_uniform_arena_buffer(&self) -> Result<wgpu::Buffer> {
@@ -607,17 +784,21 @@ impl WgpuDevice {
             let staging = std::mem::replace(&mut state.uniform_staging, replacement);
             (state.uniform_arena_buf.take(), staging)
         };
+        let scratch_buf = state.batch_scratch.take();
+        let retired_scratch = std::mem::take(&mut state.retired_scratch);
         state.op_count = 0;
         Some(BatchFlushPayload {
             encoder,
             uniforms,
             arena_buf,
+            scratch_buf,
+            retired_scratch,
             staging,
         })
     }
 
     pub(super) fn end_batch(&self) -> Result<()> {
-        let (payload, orphan_arena, mut orphan_staging) = {
+        let (payload, orphan_arena, orphan_scratch, orphan_retired, mut orphan_staging) = {
             let mut state = self
                 .batch_state
                 .inner
@@ -629,18 +810,32 @@ impl WgpuDevice {
             }
             let payload = Self::take_flush_payload(&mut state);
             let orphan_arena = state.uniform_arena_buf.take();
+            let orphan_scratch = state.batch_scratch.take();
+            let orphan_retired = std::mem::take(&mut state.retired_scratch);
             let orphan_staging = if state.uniform_staging.is_empty() {
                 Vec::new()
             } else {
                 std::mem::take(&mut state.uniform_staging)
             };
-            (payload, orphan_arena, orphan_staging)
+            (
+                payload,
+                orphan_arena,
+                orphan_scratch,
+                orphan_retired,
+                orphan_staging,
+            )
         };
         if let Some(payload) = payload {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
         if let Some(arena) = orphan_arena {
             self.recycle_uniform_arena_buffer(arena);
+        }
+        if let Some(scratch) = orphan_scratch {
+            self.recycle_scratch_buffer(scratch);
+        }
+        for retired in orphan_retired {
+            self.recycle_scratch_buffer(retired);
         }
         if !orphan_staging.is_empty() {
             orphan_staging.clear();
@@ -654,6 +849,8 @@ impl WgpuDevice {
             encoder,
             uniforms,
             arena_buf,
+            scratch_buf,
+            retired_scratch,
             mut staging,
         } = payload;
         let submit_result = self.scoped_operation(label, || {
@@ -665,11 +862,17 @@ impl WgpuDevice {
             let _index = self.queue.submit(Some(encoder.finish()));
             Ok(())
         });
-        // Drop pooled uniforms and recycle arena buffer + staging Vec only
-        // strictly *after* `queue.submit()` returns.
+        // Drop pooled uniforms and recycle arena + scratch buffers + staging Vec
+        // only strictly *after* `queue.submit()` returns.
         drop(uniforms);
         if let Some(arena) = arena_buf {
             self.recycle_uniform_arena_buffer(arena);
+        }
+        if let Some(scratch) = scratch_buf {
+            self.recycle_scratch_buffer(scratch);
+        }
+        for retired in retired_scratch {
+            self.recycle_scratch_buffer(retired);
         }
         staging.clear();
         self.recycle_uniform_staging(staging);
@@ -924,5 +1127,73 @@ impl WgpuDevice {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_pool_evicts_smallest_when_larger_buffer_recycled() {
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-scratch-evict-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let make = |sz: u64| {
+            device.inner().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test-scratch"),
+                size: sz,
+                usage: SCRATCH_USAGES,
+                mapped_at_creation: false,
+            })
+        };
+        device.clear_scratch_pool();
+        for sz in [64_u64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024] {
+            device.recycle_scratch_buffer(make(sz));
+        }
+        // Inserting a 1 MiB buffer must evict the 64 KiB buffer and retain 1 MiB.
+        device.recycle_scratch_buffer(make(1024 * 1024));
+        {
+            let pool = device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(pool.len(), SCRATCH_POOL_MAX_BUFFERS);
+            let mut sizes: Vec<u64> = pool.iter().map(wgpu::Buffer::size).collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]);
+        }
+        // Inserting a buffer smaller than or equal to the minimum drops incoming.
+        device.recycle_scratch_buffer(make(128 * 1024));
+        {
+            let pool = device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sizes: Vec<u64> = pool.iter().map(wgpu::Buffer::size).collect();
+            sizes.sort_unstable();
+            assert_eq!(sizes, vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]);
+        }
+        // drain_storage_pool and clear_transient_pools both clear scratch_pool.
+        device.drain_storage_pool();
+        assert!(
+            device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        device.recycle_scratch_buffer(make(64 * 1024));
+        device.clear_transient_pools();
+        assert!(
+            device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
     }
 }
