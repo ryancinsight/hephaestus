@@ -17,6 +17,7 @@ pub use hephaestus_core::{FieldGeometry, RAY_STRIDE, Ray};
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VolumeParams {
     values: [f32; 11],
+    far_corner: [f32; 3],
 }
 
 /// Integrate a device-resident field along packed device-resident rays.
@@ -48,6 +49,7 @@ pub fn ray_line_integrals_into(
     );
     let params = VolumeParams {
         values: geometry.parameter_lanes(n_rays, step),
+        far_corner: geometry.far_corner().map(Length::into_base),
     };
     let kernel = CudaMultiStorageKernel::new(
         "hephaestus-volume-ray-integral",

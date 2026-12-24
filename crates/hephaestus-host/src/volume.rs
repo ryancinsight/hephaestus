@@ -38,16 +38,12 @@ fn chord(
     origin: [f32; 3],
     direction: [f32; 3],
     field_origin: [f32; 3],
-    spacing: [f32; 3],
-    dims: [u32; 3],
+    far_corner: [f32; 3],
 ) -> Option<(f32, f32)> {
     let mut enter = 0.0_f32;
     let mut exit = f32::MAX;
     for axis in 0..3 {
-        let low = field_origin[axis];
-        // `dims - 1` nodes span the box; dims are validated below 2^24, so
-        // the conversion is exact (single round-to-nearest, as `as` performs).
-        let high = low + f32::from_integer(i64::from(dims[axis] - 1)) * spacing[axis];
+        let (low, high) = (field_origin[axis], far_corner[axis]);
         if direction[axis] == 0.0 {
             // A ray parallel to the slab is decided by its coordinate alone:
             // dividing by its direction would form 0 * inf on a face.
@@ -107,6 +103,7 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
         let step = step.into_base();
         let field_origin = geometry.origin().map(Length::into_base);
         let spacing = geometry.spacing().map(Length::into_base);
+        let far_corner = geometry.far_corner().map(Length::into_base);
         let field_dims = geometry.dims();
         let mut dims = [0_usize; 3];
         for (slot, extent) in dims.iter_mut().zip(field_dims) {
@@ -127,8 +124,7 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
                 integrals.push(0.0);
                 continue;
             }
-            let Some((enter, exit)) = chord(origin, direction, field_origin, spacing, field_dims)
-            else {
+            let Some((enter, exit)) = chord(origin, direction, field_origin, far_corner) else {
                 integrals.push(0.0);
                 continue;
             };

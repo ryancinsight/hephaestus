@@ -4,11 +4,11 @@
 
 ### Added
 
-- [minor] core: `C_FAMILY_RAY_INTEGRAL_SOURCE`, the ray-integral kernel that the CUDA and ROCm crates each carried a copy of.
+- [minor] core: `C_FAMILY_RAY_INTEGRAL_SOURCE`, the ray-integral kernel that the CUDA and ROCm crates each carried a copy of, and `FieldGeometry::far_corner`, the position of the last node.
 
 ### Fixed
 
-- [patch] host, wgpu, metal, cuda, rocm: `ray_line_integrals_into` integrates a ray along a face, edge or corner of the node box in full. The slab test formed `0 * inf` there and returned 0, while a ray 1e-6 inside returned the whole chord. A ray parallel to an axis is now decided by its coordinate, so no kernel depends on infinity or NaN, which WGSL does not define (#605).
+- [patch] host, wgpu, metal, cuda, rocm: `ray_line_integrals_into` integrates a ray along a face, edge or corner of the node box in full. The slab test formed `0 * inf` there and returned 0, while a ray 1e-6 inside returned the whole chord. A ray parallel to an axis is now decided by its coordinate, which forms no infinity or NaN; WGSL defines neither. The kernels take the far corner from the host, because a device compiler may fuse its product and sum and move the face one ULP inward (#605).
 - [patch] host, wgpu, metal, cuda, rocm: a ray midpoint that rounds just outside the node range is clamped to it instead of contributing 0.
 
 ## [0.44.0] - 2026-12-23

@@ -29,9 +29,10 @@ fn shader_source(width: BlockWidth) -> String {
     format!(
         r#"@group(0) @binding(0) var<storage, read> field: array<f32>;
 @group(0) @binding(1) var<storage, read> rays: array<f32>;
-// [nx, ny, nz, n_rays, origin xyz, spacing xyz, step] — counts are exact f32s
-// (validated < 2^24 host-side), keeping the kernel within the 4-storage-buffer
-// per-stage device limit.
+// [nx, ny, nz, n_rays, origin xyz, spacing xyz, step, far corner xyz] — counts
+// are exact f32s (validated < 2^24 host-side), keeping the kernel within the
+// 4-storage-buffer per-stage device limit. The far corner is computed once on
+// the host: contracting it here could move a face inward.
 @group(0) @binding(2) var<storage, read> pf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
@@ -92,7 +93,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let spacing = vec3<f32>(pf[7], pf[8], pf[9]);
     let step = pf[10];
     let bmin = origin;
-    let bmax = origin + vec3<f32>(dims - vec3<u32>(1u)) * spacing;
+    let bmax = vec3<f32>(pf[11], pf[12], pf[13]);
 
     // A zero direction carries no world direction.
     if (d.x == 0.0 && d.y == 0.0 && d.z == 0.0) {{
@@ -117,7 +118,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     // direction length so non-unit directions integrate field dl.
     let param_len = t_exit - t_enter;
     let len = param_len * length(d);
-    if (len <= 0.0) {{
+    if (!(len > 0.0)) {{
         out[i] = 0.0;
         return;
     }}
@@ -164,7 +165,11 @@ pub fn ray_line_integrals_into(
     if n_rays == 0 {
         return Ok(());
     }
-    let pf = device.upload(&geometry.parameter_lanes(n_rays, step))?;
+    let mut lanes = [0.0; 14];
+    let (values, far_corner) = lanes.split_at_mut(11);
+    values.copy_from_slice(&geometry.parameter_lanes(n_rays, step));
+    far_corner.copy_from_slice(&geometry.far_corner().map(Length::into_base));
+    let pf = device.upload(&lanes)?;
 
     let groups = workgroups(n_rays, width)?;
     let key = (

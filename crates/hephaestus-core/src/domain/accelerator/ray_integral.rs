@@ -4,11 +4,13 @@
 
 /// The `ray_line_integrals` kernel: `field`, `rays` and `out` pointers, then the
 /// eleven `f32` lanes of
-/// [`FieldGeometry::parameter_lanes`](crate::FieldGeometry::parameter_lanes) by
-/// value.
+/// [`FieldGeometry::parameter_lanes`](crate::FieldGeometry::parameter_lanes) and
+/// the three of [`FieldGeometry::far_corner`](crate::FieldGeometry::far_corner),
+/// in metres, by value.
 pub const C_FAMILY_RAY_INTEGRAL_SOURCE: &str = r#"
 struct VolumeParams {
     float values[11];
+    float far_corner[3];
 };
 
 // Narrow [*enter, *exit] to the part of the ray inside the closed slab
@@ -98,11 +100,9 @@ extern "C" __global__ void ray_line_integrals(
         out[i] = 0.0f;
         return;
     }
-    float3 far_corner = make_float3(
-        origin.x + (float)(nx - 1u) * spacing.x,
-        origin.y + (float)(ny - 1u) * spacing.y,
-        origin.z + (float)(nz - 1u) * spacing.z
-    );
+    // Computed once on the host: contracting it here could move a face inward.
+    float3 far_corner =
+        make_float3(params.far_corner[0], params.far_corner[1], params.far_corner[2]);
     // The domain is the ray from its origin, so the chord starts at t = 0 for
     // an inside origin and a backward ray misses. At least one axis has a
     // nonzero direction and bounds the far end.
@@ -120,7 +120,7 @@ extern "C" __global__ void ray_line_integrals(
     float dir_len = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
     float param_len = t_exit - t_enter;
     float len = param_len * dir_len;
-    if (len <= 0.0f) {
+    if (!(len > 0.0f)) {
         out[i] = 0.0f;
         return;
     }

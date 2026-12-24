@@ -141,20 +141,32 @@ where
 
     // On this grid the last y node, 2.1 + 4 * 0.1, maps back to node 4.000001,
     // just past the last one: the sample is clamped, not dropped.
-    let inexact = FieldGeometry::new(
-        [9, 5, 5],
-        [Length::from_base(2.1); 3],
-        [Length::from_base(0.1); 3],
-    )
-    .expect("geometry");
-    let last = 2.1_f32 + 4.0 * 0.1;
-    let field = build_field_on(inexact, |_, _, _| 2.0);
-    let ray = [0.0, last, last, 1.0, 0.0, 0.0];
-    let got = run_on(device, ops, inexact, &field, &ray, 0.05)[0];
-    assert!(
-        (got - 1.6).abs() < SUM_BOUND,
-        "{name}: far edge of an inexact grid: integral {got} != 1.6"
-    );
+    // With 14 nodes a fused 2.1 + 13 * 0.1 is one ULP below the rounded one, so a
+    // kernel that computed its own corner would read the ray as outside.
+    for (nodes, steps) in [(5, 4.0_f32), (14, 13.0)] {
+        let inexact = FieldGeometry::new(
+            [9, nodes, nodes],
+            [Length::from_base(2.1); 3],
+            [Length::from_base(0.1); 3],
+        )
+        .expect("geometry");
+        let last = 2.1_f32 + steps * 0.1;
+        assert!(
+            inexact
+                .far_corner()
+                .iter()
+                .skip(1)
+                .all(|corner| corner.into_base().to_bits() == last.to_bits()),
+            "the box ends at its last node"
+        );
+        let field = build_field_on(inexact, |_, _, _| 2.0);
+        let ray = [0.0, last, last, 1.0, 0.0, 0.0];
+        let got = run_on(device, ops, inexact, &field, &ray, 0.05)[0];
+        assert!(
+            (got - 1.6).abs() < SUM_BOUND,
+            "{name}: far edge of an inexact grid of {nodes} nodes: integral {got} != 1.6"
+        );
+    }
 
     // One node along y: the box is a plane, and only a ray in it has a chord.
     let plane = FieldGeometry::new(
