@@ -1068,8 +1068,10 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
         let before_splitk = device.bind_group_cache_stats();
         device
             .with_batch(|dev| {
-                WgpuFlashAttentionDecodeOps.flash_decode_into(dev, &q, &k, &v, &out_small, fd_cfg)?;
-                WgpuFlashAttentionDecodeOps.flash_decode_into(dev, &q, &k, &v, &out_small, fd_cfg)?;
+                WgpuFlashAttentionDecodeOps
+                    .flash_decode_into(dev, &q, &k, &v, &out_small, fd_cfg)?;
+                WgpuFlashAttentionDecodeOps
+                    .flash_decode_into(dev, &q, &k, &v, &out_small, fd_cfg)?;
                 Ok(())
             })
             .expect("batched splitk flash_decode");
@@ -1136,18 +1138,15 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
                     &out_small_after_resize,
                     fd_cfg,
                 )?;
-                WgpuFlashAttentionDecodeOps.flash_decode_into(
-                    dev, &q_big, &k_big, &v_big, &out_big, fd_big_cfg,
-                )?;
+                WgpuFlashAttentionDecodeOps
+                    .flash_decode_into(dev, &q_big, &k_big, &v_big, &out_big, fd_big_cfg)?;
                 Ok(())
             })
             .expect("batched splitk with mid-batch scratch resize");
         let got_small = device
             .download_owned(&out_small_after_resize)
             .expect("dl small after resize");
-        let ref_small = device
-            .download_owned(&out_small_ref)
-            .expect("dl small ref");
+        let ref_small = device.download_owned(&out_small_ref).expect("dl small ref");
         assert_eq!(got_small.len(), ref_small.len());
         for (i, (&got, &exp)) in got_small.iter().zip(ref_small.iter()).enumerate() {
             assert!(
@@ -1227,7 +1226,10 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
             .quest_select_blocks_into(&device, &q, &k_min_big, &k_max_big, &out_big, twostage_cfg)
             .expect("unbatched 2stage quest");
         let after_quest_unbatched = device.bind_group_cache_stats();
-        assert_eq!(after_quest_unbatched.entries, before_quest_unbatched.entries);
+        assert_eq!(
+            after_quest_unbatched.entries,
+            before_quest_unbatched.entries
+        );
         assert_eq!(after_quest_unbatched.hits, before_quest_unbatched.hits);
         assert_eq!(after_quest_unbatched.misses, before_quest_unbatched.misses);
 

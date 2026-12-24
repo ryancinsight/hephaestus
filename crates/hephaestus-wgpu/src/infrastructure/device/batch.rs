@@ -525,8 +525,7 @@ impl WgpuDevice {
             if pool.len() < SCRATCH_POOL_MAX_BUFFERS {
                 pool.push(buffer);
                 None
-            } else if let Some((min_idx, _)) =
-                pool.iter().enumerate().min_by_key(|(_, b)| b.size())
+            } else if let Some((min_idx, _)) = pool.iter().enumerate().min_by_key(|(_, b)| b.size())
                 && buffer.size() > pool[min_idx].size()
             {
                 Some(std::mem::replace(&mut pool[min_idx], buffer))
@@ -1165,10 +1164,7 @@ mod tests {
             assert_eq!(pool.len(), SCRATCH_POOL_MAX_BUFFERS);
             let mut sizes: Vec<u64> = pool.iter().map(wgpu::Buffer::size).collect();
             sizes.sort_unstable();
-            assert_eq!(
-                sizes,
-                vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]
-            );
+            assert_eq!(sizes, vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]);
         }
         // Inserting a buffer smaller than or equal to the minimum drops incoming.
         device.recycle_scratch_buffer(make(128 * 1024));
@@ -1179,10 +1175,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut sizes: Vec<u64> = pool.iter().map(wgpu::Buffer::size).collect();
             sizes.sort_unstable();
-            assert_eq!(
-                sizes,
-                vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]
-            );
+            assert_eq!(sizes, vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]);
         }
         // drain_storage_pool and clear_transient_pools both clear scratch_pool.
         device.drain_storage_pool();

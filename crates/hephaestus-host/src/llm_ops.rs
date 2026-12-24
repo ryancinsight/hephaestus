@@ -1401,11 +1401,19 @@ mod tests {
             .invert_unit_lower_tri_into(&dev, &a32, &o32, 1, 3)
             .expect("host trinv f32");
         for (i, (&got, &exp)) in o32.read().iter().zip(g64.iter()).enumerate() {
-            assert!((f64::from(got) - exp).abs() < 1e-6, "f32[{i}]: {got} vs {exp}");
+            assert!(
+                (f64::from(got) - exp).abs() < 1e-6,
+                "f32[{i}]: {got} vs {exp}"
+            );
         }
 
         let a16 = dev
-            .upload(&mat3.iter().map(|&v| F16::from_f32(v as f32)).collect::<Vec<_>>())
+            .upload(
+                &mat3
+                    .iter()
+                    .map(|&v| F16::from_f32(v as f32))
+                    .collect::<Vec<_>>(),
+            )
             .expect("a16");
         let o16 = dev.alloc_zeroed::<F16>(9).expect("o16");
         HostLinearAttentionOps

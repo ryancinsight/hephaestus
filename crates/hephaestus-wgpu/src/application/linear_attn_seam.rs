@@ -102,7 +102,11 @@ fn unit_lower_tri_pipeline<T: DialectScalar<Wgsl>>(
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemUnary);
     cached_pipeline_with_layout(
         device,
-        (TypeId::of::<UnitLowerTriKernel>(), TypeId::of::<T>(), n_cap_u32),
+        (
+            TypeId::of::<UnitLowerTriKernel>(),
+            TypeId::of::<T>(),
+            n_cap_u32,
+        ),
         "hephaestus-invert-unit-lower-tri",
         bgl,
         || invert_unit_lower_tri_shader::<T>(n_cap),

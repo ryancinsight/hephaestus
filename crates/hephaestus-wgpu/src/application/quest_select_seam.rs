@@ -709,9 +709,10 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
             ),
         });
     }
-    let scores_bytes_u64 = scores_bytes_opt.ok_or_else(|| HephaestusError::InvalidConfiguration {
-        message: "quest_select scores scratch size overflows u32/u64".to_string(),
-    })?;
+    let scores_bytes_u64 =
+        scores_bytes_opt.ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quest_select scores scratch size overflows u32/u64".to_string(),
+        })?;
     if scores_bytes_u64 > max_scratch {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
@@ -794,7 +795,10 @@ mod tests {
 
         let s2_pre = quest_select_stage2_shader(true);
         assert!(!s2_pre.contains("enable subgroups;"), "{s2_pre}");
-        assert!(s2_pre.contains("block_scores: array<u32, 1024>"), "{s2_pre}");
+        assert!(
+            s2_pre.contains("block_scores: array<u32, 1024>"),
+            "{s2_pre}"
+        );
         assert!(s2_pre.contains("workgroupBarrier()"), "{s2_pre}");
     }
 
