@@ -113,6 +113,20 @@ impl FieldGeometry {
         ]
     }
 
+    /// Position of the last node, `origin + (dims - 1) * spacing`, in metres.
+    ///
+    /// The closed box ends here. Kernels receive these values instead of
+    /// computing them: a device compiler may fuse the product and the sum, which
+    /// can put the corner one ULP lower and leave a ray along the face outside.
+    #[must_use]
+    pub fn far_corner(self) -> [Length<f32>; 3] {
+        [0, 1, 2].map(|axis| {
+            // Counts are below 2^24 once validated, so the conversion is exact.
+            let last = self.dims[axis].saturating_sub(1) as f32;
+            Length::from_base(self.origin_m[axis] + last * self.spacing_m[axis])
+        })
+    }
+
     /// Device parameter lanes for one dispatch.
     ///
     /// Layout: `[nx, ny, nz, n_rays, origin.xyz metres, spacing.xyz metres, step metres]`.

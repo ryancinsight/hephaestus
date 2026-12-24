@@ -7,9 +7,8 @@
 //! units, the world chord is split into `max(ceil(len / step), 1)` equal
 //! segments, and each segment's midpoint sample of the trilinearly
 //! interpolated field is weighted by the segment length. Interpolation is leto-ops'
-//! [`trilinear_index_space`](leto_ops::trilinear_index_space); a midpoint
-//! outside the node range contributes zero, as in the kernels, where leto's
-//! interpolation would clamp.
+//! [`trilinear_index_space`](leto_ops::trilinear_index_space), with a midpoint
+//! that rounds just outside the node range clamped to it, as in the kernels.
 
 use aequitas::systems::si::quantities::Length;
 use eunomia::FloatElement;
@@ -32,31 +31,36 @@ pub struct HostRayIntegralOps;
 ///
 /// The line chord is clamped to the forward half-line: the domain is the ray
 /// from its origin, so an inside origin starts at `t = 0` and a backward ray
-/// misses. The caller rejects a zero direction before calling: every axis
-/// would divide by zero and an origin on a box face would form `0 * inf`.
+/// misses. The box is closed: a ray along a face, edge or corner has the chord
+/// of the ray just inside it. The caller rejects a zero direction before
+/// calling, so at least one axis bounds the chord.
 fn chord(
     origin: [f32; 3],
     direction: [f32; 3],
     field_origin: [f32; 3],
-    spacing: [f32; 3],
-    dims: [u32; 3],
+    far_corner: [f32; 3],
 ) -> Option<(f32, f32)> {
-    let mut enter = f32::NEG_INFINITY;
-    let mut exit = f32::INFINITY;
+    let mut enter = 0.0_f32;
+    let mut exit = f32::MAX;
     for axis in 0..3 {
-        let low = field_origin[axis];
-        // `dims - 1` nodes span the box; dims are validated below 2^24, so
-        // the conversion is exact (single round-to-nearest, as `as` performs).
-        let high = low + f32::from_integer(i64::from(dims[axis] - 1)) * spacing[axis];
-        // An axis-parallel ray divides by zero; the resulting infinities fall
-        // out of the min/max below exactly as in the kernels.
-        let inverse = 1.0 / direction[axis];
-        let near = (low - origin[axis]) * inverse;
-        let far = (high - origin[axis]) * inverse;
+        let (low, high) = (field_origin[axis], far_corner[axis]);
+        if direction[axis] == 0.0 {
+            // A ray parallel to the slab is decided by its coordinate alone:
+            // dividing by its direction would form 0 * inf on a face.
+            if !(low..=high).contains(&origin[axis]) {
+                return None;
+            }
+            continue;
+        }
+        let near = (low - origin[axis]) / direction[axis];
+        let far = (high - origin[axis]) / direction[axis];
+        // NaN bounds, which only a non-finite ray can give, are a miss.
+        if near.is_nan() || far.is_nan() {
+            return None;
+        }
         enter = enter.max(near.min(far));
         exit = exit.min(near.max(far));
     }
-    let enter = enter.max(0.0);
     (exit - enter > 0.0).then_some((enter, exit))
 }
 
@@ -99,6 +103,7 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
         let step = step.into_base();
         let field_origin = geometry.origin().map(Length::into_base);
         let spacing = geometry.spacing().map(Length::into_base);
+        let far_corner = geometry.far_corner().map(Length::into_base);
         let field_dims = geometry.dims();
         let mut dims = [0_usize; 3];
         for (slot, extent) in dims.iter_mut().zip(field_dims) {
@@ -119,8 +124,7 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
                 integrals.push(0.0);
                 continue;
             }
-            let Some((enter, exit)) = chord(origin, direction, field_origin, spacing, field_dims)
-            else {
+            let Some((enter, exit)) = chord(origin, direction, field_origin, far_corner) else {
                 integrals.push(0.0);
                 continue;
             };
@@ -142,16 +146,13 @@ impl RayIntegralOps<HostDevice> for HostRayIntegralOps {
             let mut sum = 0.0f32;
             for index in 0..segments {
                 let t = enter + (f32::from_integer(i64::from(index)) + 0.5) * parameter_step;
+                // The march is clipped to the box, so a coordinate can leave
+                // the node range only by rounding; it is clamped back.
                 let node = [0, 1, 2].map(|axis| {
-                    (origin[axis] + direction[axis] * t - field_origin[axis]) / spacing[axis]
+                    let world = origin[axis] + direction[axis] * t - field_origin[axis];
+                    (world / spacing[axis]).clamp(0.0, last_node[axis])
                 });
-                let inside = node
-                    .iter()
-                    .zip(last_node)
-                    .all(|(&coordinate, last)| (0.0..=last).contains(&coordinate));
-                if inside {
-                    sum += trilinear_index_space(volume, node[0], node[1], node[2]);
-                }
+                sum += trilinear_index_space(volume, node[0], node[1], node[2]);
             }
             integrals.push(sum * segment);
         }
