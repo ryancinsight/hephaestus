@@ -107,11 +107,12 @@ pub use domain::kernel::{
 };
 pub use domain::launch::{BlockWidth, ceiling_quotient_source};
 pub use domain::llm_ops::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps,
-    SwiGluOps, validate_flash_decode_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_quest_select_config, validate_rms_norm_offset_shape, validate_rms_norm_shape,
-    validate_rope_shape, validate_swiglu_shape,
+    FlashAttentionDecodeOps, FlashDecodeConfig, LinearAttentionOps, QuestSelectConfig, RmsNormOps,
+    RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config, validate_quest_select_config,
+    validate_rms_norm_offset_shape, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape, validate_unit_lower_tri_shape,
 };
 pub use domain::loss::{
     CrossEntropyBackwardOperands, CrossEntropyForwardOperands, CrossEntropyOps, CrossEntropyPlan,

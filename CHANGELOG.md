@@ -11,6 +11,24 @@
 - [patch] host, wgpu, metal, cuda, rocm: `ray_line_integrals_into` integrates a ray along a face, edge or corner of the node box in full. The slab test formed `0 * inf` there and returned 0, while a ray 1e-6 inside returned the whole chord. A ray parallel to an axis is now decided by its coordinate, which forms no infinity or NaN; WGSL defines neither. The kernels take the far corner from the host, because a device compiler may fuse its product and sum and move the face one ULP inward (#605).
 - [patch] host, wgpu, metal, cuda, rocm: a ray midpoint that rounds just outside the node range is clamped to it instead of contributing 0.
 
+## [0.45.0] - 2026-12-24
+
+`hephaestus-core` 0.45.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.43.0, `hephaestus-host` 0.42.0.
+
+### Added
+
+- [minor] Add `LinearAttentionOps::invert_unit_lower_tri_into`, `validate_unit_lower_tri_shape`, and `invert_unit_lower_tri_f64_slice` in `hephaestus-core`; `f64` reference impls (`f32`, `F16`, `f64`) in `hephaestus-host`; fused `f32`/`F16` WGSL unit-lower-triangular inversion kernel (`n <= 64`, `n_cap = 32 | 64`, `DynamicLayoutKind::ElemUnary`, `workgroups_2d`, `DeviceFeature::ShaderF16` guard, aliasing checked before zero-dim early return) on `hephaestus-wgpu`/`hephaestus-metal`; and `f64` snapshot fallbacks on `hephaestus-cuda`/`hephaestus-rocm`.
+
+### Performance
+
+- [patch] Add a bounded best-fit `scratch_pool` (`SCRATCH_POOL_MAX_BUFFERS = 4`, evicting smallest buffer when a larger one is recycled) and batch-owned `batch_scratch` / `retired_scratch` with post-submit recycling and `BindGroupCache` invalidation on eviction/drain, backing Split-K Flash-Decoding `partials` and 2-stage Quest `scores` for `BindGroupCache` reuse inside batches.
+- [patch] Make Flash-Decoding Split-K `choose_num_splits(total_visible, batch_q_heads)` occupancy-aware (threshold `128` / target `64` for `batch_q_heads < 64`; threshold `512` / target `128` for `>= 64`).
+- [patch] Route `!per_kv_head && middle_avail * bh >= 16` GPU Quest calls to a parallel 2-stage `(middle_avail, n_kv, batch)` dispatch backed by `batch_scratch`, with a workgroup pre-reduction variant for `middle_avail <= 1024`.
+
+### Fixed
+
+- [patch] Stage uniforms before acquiring `batch_scratch` across Split-K Flash-Decoding and 2-stage Quest call sites so arena-overflow auto-flushes complete before attaching scratch to the new batch.
+
 ## [0.44.0] - 2026-12-23
 
 `hephaestus-core` 0.44.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.42.0, `hephaestus-host` 0.41.0.

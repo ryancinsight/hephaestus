@@ -90,7 +90,8 @@ pub use application::linalg::{
     matrix_rank, matrix_rank_with_tolerance, norm_l1, norm_l2, norm_max, pinv, trace,
 };
 pub use application::llm_seam::{
-    RocmFlashAttentionDecodeOps, RocmRmsNormOps, RocmRotaryEmbeddingOps, RocmSwiGluOps,
+    RocmFlashAttentionDecodeOps, RocmLinearAttentionOps, RocmRmsNormOps, RocmRotaryEmbeddingOps,
+    RocmSwiGluOps,
 };
 pub use application::loss::{
     CtcKernel, PreparedRocmCrossEntropyBackward, PreparedRocmCrossEntropyForward,
