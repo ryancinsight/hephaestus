@@ -2,11 +2,12 @@
 
 use eunomia::F16;
 use hephaestus_core::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, QuestSelectConfig, Result, RmsNormOps,
-    RotaryEmbeddingOps, SwiGluOps,
+    FlashAttentionDecodeOps, FlashDecodeConfig, LinearAttentionOps, QuestSelectConfig, Result,
+    RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
 };
 use hephaestus_wgpu::{
-    WgpuFlashAttentionDecodeOps, WgpuRmsNormOps, WgpuRotaryEmbeddingOps, WgpuSwiGluOps,
+    WgpuFlashAttentionDecodeOps, WgpuLinearAttentionOps, WgpuRmsNormOps, WgpuRotaryEmbeddingOps,
+    WgpuSwiGluOps,
 };
 
 use crate::infrastructure::buffer::MetalBuffer;
@@ -35,6 +36,13 @@ pub struct MetalSwiGluOps {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetalFlashAttentionDecodeOps {
     inner: WgpuFlashAttentionDecodeOps,
+}
+
+/// Provider-owned implementation of
+/// [`hephaestus_core::LinearAttentionOps`] for Metal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalLinearAttentionOps {
+    inner: WgpuLinearAttentionOps,
 }
 
 macro_rules! impl_metal_llm_ops {
@@ -259,6 +267,25 @@ macro_rules! impl_metal_llm_ops {
                         &k_max.inner,
                         &out_indices.inner,
                         cfg,
+                    )
+                }
+            }
+
+            impl LinearAttentionOps<MetalDevice, $ty> for MetalLinearAttentionOps {
+                fn invert_unit_lower_tri_into(
+                    &self,
+                    device: &MetalDevice,
+                    a: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    batch: usize,
+                    n: usize,
+                ) -> Result<()> {
+                    self.inner.invert_unit_lower_tri_into(
+                        device.wgpu_device(),
+                        &a.inner,
+                        &out.inner,
+                        batch,
+                        n,
                     )
                 }
             }

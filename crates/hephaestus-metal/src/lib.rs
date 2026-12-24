@@ -53,7 +53,8 @@ pub use application::linalg_traits::{
     AsGpuMatrixOperand, MatrixFunction, MatrixNorm, MatrixProduct, MatrixProperties, MatrixSolve,
 };
 pub use application::llm_seam::{
-    MetalFlashAttentionDecodeOps, MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalSwiGluOps,
+    MetalFlashAttentionDecodeOps, MetalLinearAttentionOps, MetalRmsNormOps,
+    MetalRotaryEmbeddingOps, MetalSwiGluOps,
 };
 pub use application::loss::{CtcKernel, MetalCrossEntropyOps, MetalCtcOps};
 pub use application::masked_fill_seam::MetalMaskedFillOps;
