@@ -10,7 +10,7 @@ use crate::domain::dialect::{CudaC, Wgsl};
 // spelling selects the odd Taylor series through `x^11` instead, a pure
 // polynomial with no subtraction to cancel (the `expm1` precedent). Its
 // truncation is 2e-9 relative at 0.5; an f32 sweep of the exact operations
-// peaks at 1.5e-7. The arm above 0.5 keeps the bits of the old rendering.
+// peaks at 1.7e-7. The arm above 0.5 keeps the bits of the old rendering.
 macro_rules! wgsl_erf_series {
     () => {
         concat!(
