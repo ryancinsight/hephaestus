@@ -115,6 +115,22 @@ pub(crate) fn map_leto_error<E: core::fmt::Display>(error: E) -> HephaestusError
     }
 }
 
+/// An empty vector with room for exactly `len` elements.
+///
+/// The host counterpart of a device allocation: a length whose bytes exceed
+/// the address space, or that the allocator refuses, is
+/// [`HephaestusError::AllocationFailed`] rather than the panic or abort of an
+/// infallible `Vec`.
+fn reserved<T>(len: usize) -> Result<Vec<T>> {
+    let mut cells = Vec::new();
+    cells
+        .try_reserve_exact(len)
+        .map_err(|error| HephaestusError::AllocationFailed {
+            message: format!("host allocation of {len} elements: {error}"),
+        })?;
+    Ok(cells)
+}
+
 /// An element count (a length, a window size, a position along an axis) as
 /// the element type `T`, exactly or refused.
 ///
@@ -140,7 +156,9 @@ impl ComputeDevice for HostDevice {
         hint: themis::PlacementHint,
     ) -> Result<Self::Buffer<T>> {
         let _ = hint;
-        Ok(HostBuffer::new(vec![T::zeroed(); len]))
+        let mut cells = reserved(len)?;
+        cells.resize(len, T::zeroed());
+        Ok(HostBuffer::new(cells))
     }
 
     fn alloc_uninitialized_with_hint<T: Pod>(
@@ -160,7 +178,9 @@ impl ComputeDevice for HostDevice {
         hint: themis::PlacementHint,
     ) -> Result<Self::Buffer<T>> {
         let _ = hint;
-        Ok(HostBuffer::new(host.to_vec()))
+        let mut cells = reserved(host.len())?;
+        cells.extend_from_slice(host);
+        Ok(HostBuffer::new(cells))
     }
 
     fn download<T: Pod>(&self, buffer: &Self::Buffer<T>, out: &mut [T]) -> Result<()> {

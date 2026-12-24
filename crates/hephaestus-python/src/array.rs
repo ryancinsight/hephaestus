@@ -116,8 +116,7 @@ impl PyArray {
 
     /// Reshape the array to a new shape.
     pub(crate) fn reshape(&self, shape: Vec<usize>) -> PyResult<Self> {
-        let total: usize = shape.iter().product();
-        if total != self.buffer.len() {
+        if element_count(&shape) != Some(self.buffer.len()) {
             return Err(PyValueError::new_err(format!(
                 "cannot reshape array of size {} into shape {:?}",
                 self.buffer.len(),
@@ -156,11 +155,35 @@ impl PyArray {
     }
 }
 
+/// Elements a shape holds, or `None` past `usize::MAX`.
+///
+/// A wrapped product can equal the buffer length, and the array would then
+/// report a shape that its buffer cannot hold. A zero extent holds nothing
+/// whatever the other extents are.
+fn element_count(shape: &[usize]) -> Option<usize> {
+    if shape.contains(&0) {
+        return Some(0);
+    }
+    shape
+        .iter()
+        .try_fold(1_usize, |total, &extent| total.checked_mul(extent))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::test_support::{default_wgpu_device, prepare_python};
     use numpy::PyArrayMethods;
+
+    #[test]
+    fn a_shape_past_usize_max_has_no_element_count() {
+        // Both products wrap to a small count: 16 and 0.
+        assert_eq!(element_count(&[(1 << 63) + 1, 16]), None);
+        assert_eq!(element_count(&[1 << 32, 1 << 32]), None);
+        assert_eq!(element_count(&[1 << 32, 1 << 32, 0]), Some(0));
+        assert_eq!(element_count(&[4, 2, 2]), Some(16));
+        assert_eq!(element_count(&[]), Some(1));
+    }
 
     pub(crate) fn array_tolist_and_numpy_preserve_values() {
         prepare_python();
