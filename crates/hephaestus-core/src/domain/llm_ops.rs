@@ -945,6 +945,54 @@ pub fn validate_unit_lower_tri_shape(
     Ok(())
 }
 
+/// Execute a batched unit lower-triangular inversion on host slices using `f64`
+/// forward substitution.
+///
+/// Diagonal and strict upper-triangular entries of `a` are strictly ignored.
+/// Shared by host reference and GPU host-snapshot fallback implementations.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `n > 64`,
+/// `batch * n * n` overflows `usize`, or slice lengths disagree with
+/// `batch * n * n`.
+pub fn invert_unit_lower_tri_f64_slice<T: Pod>(
+    a: &[T],
+    out: &mut [T],
+    batch: usize,
+    n: usize,
+    to_f64: fn(T) -> f64,
+    from_f64: fn(f64) -> T,
+) -> Result<()> {
+    validate_unit_lower_tri_shape(a.len(), out.len(), batch, n)?;
+    if batch == 0 || n == 0 {
+        return Ok(());
+    }
+    let nn = n * n;
+    let mut col_buf = vec![0.0_f64; n];
+    for b in 0..batch {
+        let base = b * nn;
+        for col in 0..n {
+            for item in col_buf.iter_mut().take(col) {
+                *item = 0.0;
+            }
+            col_buf[col] = 1.0;
+            for r in (col + 1)..n {
+                let mut acc = 0.0_f64;
+                let row_base = base + r * n;
+                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
+                    acc += to_f64(a[row_base + k]) * tk;
+                }
+                col_buf[r] = -acc;
+            }
+            for (r, &val) in col_buf.iter().enumerate() {
+                out[base + r * n + col] = from_f64(val);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate [`SwiGluOps::swiglu_into`] buffer lengths.
 ///
 /// # Errors

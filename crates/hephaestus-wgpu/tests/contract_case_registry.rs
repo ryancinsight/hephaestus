@@ -305,7 +305,7 @@ contract_cases!(
     h2_kernels_contracts::h2_review_edge_regressions,
 );
 
-// The registration inventory partitions into disjoint sets: 166 unconditional
+// The registration inventory partitions into disjoint sets: 182 unconditional
 // cases, 44 decomposition-only cases, two sparse-only cases, and three cases
 // enabled by either optional feature. Native-precision capability/rejection
 // contracts belong to the unconditional set. These cardinalities retain the

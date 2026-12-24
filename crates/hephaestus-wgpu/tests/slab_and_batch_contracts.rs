@@ -1027,10 +1027,24 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
             window_size: None,
             num_sink_tokens: 0,
         };
-        let q = device.upload(&vec![0.1_f32; 2 * 32]).expect("fd q");
-        let k = device.upload(&vec![0.05_f32; 600 * 32]).expect("fd k");
+        let q_h: Vec<f32> = (0..2 * 32)
+            .map(|i| (((i * 7) % 11) as f32 - 5.0) * 0.08)
+            .collect();
+        let k_h: Vec<f32> = (0..600 * 32)
+            .map(|i| {
+                let t = i / 32;
+                let d = i % 32;
+                (((t * 13 + d * 5) % 19) as f32 - 9.0) * 0.05
+            })
+            .collect();
+        let q = device.upload(&q_h).expect("fd q");
+        let k = device.upload(&k_h).expect("fd k");
         let v_h: Vec<f32> = (0..600 * 32)
-            .map(|i| ((i % 32) as f32) * 0.05 + 0.1)
+            .map(|i| {
+                let t = i / 32;
+                let d = i % 32;
+                (((t * 17 + d * 3) % 23) as f32 - 11.0) * 0.04
+            })
             .collect();
         let v = device.upload(&v_h).expect("fd v");
         let out_small = device
@@ -1078,19 +1092,35 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
             window_size: None,
             num_sink_tokens: 0,
         };
-        let q_big = device
-            .upload(&vec![0.05_f32; 2 * 32 * 64])
-            .expect("fd q big");
-        let k_big = device
-            .upload(&vec![0.02_f32; 2 * 2048 * 64])
-            .expect("fd k big");
-        let v_big_h: Vec<f32> = (0..2 * 2048 * 64)
-            .map(|i| ((i % 64) as f32) * 0.03 - 0.5)
+        let q_big_h: Vec<f32> = (0..2 * 32 * 64)
+            .map(|i| (((i * 11) % 17) as f32 - 8.0) * 0.05)
             .collect();
+        let k_big_h: Vec<f32> = (0..2 * 2048 * 64)
+            .map(|i| {
+                let t = (i / 64) % 2048;
+                let d = i % 64;
+                (((t * 19 + d * 7) % 29) as f32 - 14.0) * 0.03
+            })
+            .collect();
+        let v_big_h: Vec<f32> = (0..2 * 2048 * 64)
+            .map(|i| {
+                let t = (i / 64) % 2048;
+                let d = i % 64;
+                (((t * 23 + d * 5) % 31) as f32 - 15.0) * 0.03
+            })
+            .collect();
+        let q_big = device.upload(&q_big_h).expect("fd q big");
+        let k_big = device.upload(&k_big_h).expect("fd k big");
         let v_big = device.upload(&v_big_h).expect("fd v big");
         let out_big = device
             .alloc_uninitialized::<f32>(2 * 32 * 64)
             .expect("fd out big");
+        let out_big_ref = device
+            .alloc_uninitialized::<f32>(2 * 32 * 64)
+            .expect("fd out big ref");
+        WgpuFlashAttentionDecodeOps
+            .flash_decode_into(&device, &q_big, &k_big, &v_big, &out_big_ref, fd_big_cfg)
+            .expect("unbatched big splitk ref");
         let out_small_after_resize = device
             .alloc_uninitialized::<f32>(2 * 32)
             .expect("fd out small resize");
@@ -1118,6 +1148,7 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
         let ref_small = device
             .download_owned(&out_small_ref)
             .expect("dl small ref");
+        assert_eq!(got_small.len(), ref_small.len());
         for (i, (&got, &exp)) in got_small.iter().zip(ref_small.iter()).enumerate() {
             assert!(
                 (got - exp).abs() < 1e-4,
@@ -1125,11 +1156,12 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
             );
         }
         let got_big = device.download_owned(&out_big).expect("dl big");
-        for (d, &got) in got_big.iter().enumerate().take(64) {
-            let exp = (d as f32) * 0.03 - 0.5;
+        let ref_big = device.download_owned(&out_big_ref).expect("dl big ref");
+        assert_eq!(got_big.len(), ref_big.len());
+        for (i, (&got, &exp)) in got_big.iter().zip(ref_big.iter()).enumerate() {
             assert!(
-                (got - exp).abs() < 1e-3,
-                "big splitk output mismatch at d={d}: {got} vs {exp}"
+                (got - exp).abs() < 1e-4,
+                "big splitk output mismatch at [{i}]: {got} vs {exp}"
             );
         }
     }
@@ -1327,6 +1359,72 @@ pub(super) fn bind_group_cache_hits_invalidation_and_prepared_isolation() {
                 "parallel global Quest mismatch at g={g}"
             );
         }
+
+        // Boundary check: middle_avail * bh == 15 stays fused (1 cache miss),
+        // while middle_avail * bh == 16 routes to 2-stage (2 cache misses).
+        let cfg_15 = QuestSelectConfig {
+            batch: 1,
+            n_q: 3,
+            n_kv: 3,
+            d_head: 8,
+            num_blocks: 7, // middle_avail = 5, bh = 3 => 5 * 3 = 15
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: false,
+        };
+        let cfg_16 = QuestSelectConfig {
+            batch: 1,
+            n_q: 2,
+            n_kv: 2,
+            d_head: 8,
+            num_blocks: 10, // middle_avail = 8, bh = 2 => 8 * 2 = 16
+            top_k_blocks: 2,
+            num_sink_blocks: 1,
+            num_recent_blocks: 1,
+            per_kv_head: false,
+        };
+        let q15 = device.upload(&[0.2_f32; 3 * 8]).expect("q15");
+        let kmin15 = device.upload(&vec![-0.1_f32; 3 * 7 * 8]).expect("kmin15");
+        let kmax15 = device.upload(&vec![0.4_f32; 3 * 7 * 8]).expect("kmax15");
+        let out15 = device
+            .alloc_uninitialized::<u32>(3 * cfg_15.blocks_per_head())
+            .expect("out15");
+        device.clear_bind_group_cache();
+        let b15 = device.bind_group_cache_stats();
+        device
+            .with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps
+                    .quest_select_blocks_into(dev, &q15, &kmin15, &kmax15, &out15, cfg_15)
+            })
+            .expect("quest boundary 15");
+        let a15 = device.bind_group_cache_stats();
+        assert_eq!(
+            a15.misses - b15.misses,
+            1,
+            "middle_avail*bh==15 must stay fused (1 bind group)"
+        );
+
+        let q16 = device.upload(&[0.2_f32; 2 * 8]).expect("q16");
+        let kmin16 = device.upload(&vec![-0.1_f32; 2 * 10 * 8]).expect("kmin16");
+        let kmax16 = device.upload(&vec![0.4_f32; 2 * 10 * 8]).expect("kmax16");
+        let out16 = device
+            .alloc_uninitialized::<u32>(2 * cfg_16.blocks_per_head())
+            .expect("out16");
+        device.clear_bind_group_cache();
+        let b16 = device.bind_group_cache_stats();
+        device
+            .with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps
+                    .quest_select_blocks_into(dev, &q16, &kmin16, &kmax16, &out16, cfg_16)
+            })
+            .expect("quest boundary 16");
+        let a16 = device.bind_group_cache_stats();
+        assert_eq!(
+            a16.misses - b16.misses,
+            2,
+            "middle_avail*bh==16 must route to 2-stage (2 bind groups)"
+        );
     }
 
     // 5. Both drain_storage_pool() and clear_transient_pools() clear the cache.

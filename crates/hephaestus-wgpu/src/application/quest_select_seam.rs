@@ -421,7 +421,44 @@ fn main(
     )
 }
 
-fn quest_select_stage2_shader() -> String {
+fn quest_select_stage2_shader(prereduce_global: bool) -> String {
+    if prereduce_global {
+        let phase_b = phase_b_snippet("block_scores[mi]");
+        return format!(
+            r"{WGSL_QUEST_COMMON}
+@group(0) @binding(0) var<uniform> params: QuestSelectMeta;
+@group(0) @binding(1) var<storage, read> scores: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_indices: array<u32>;
+
+var<workgroup> block_scores: array<u32, 1024>;
+var<workgroup> smem_k: array<u32, 32>;
+var<workgroup> smem_i: array<u32, 32>;
+var<workgroup> smem_ok: array<u32, 32>;
+
+@compute @workgroup_size(32)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let tid = lid.x;
+    let bh = params.batch * params.n_kv;
+    let middle_avail = params.recent_start - params.sink_end;
+    let row0_base = 0u;
+
+    for (var mi: u32 = tid; mi < middle_avail; mi = mi + 32u) {{
+        var total: f32 = 0.0;
+        for (var g: u32 = 0u; g < bh; g = g + 1u) {{
+            total = total + scores[g * middle_avail + mi];
+        }}
+        block_scores[mi] = f32_to_total_order_u32(total);
+    }}
+    workgroupBarrier();
+
+{phase_b}
+}}
+"
+        );
+    }
     let phase_b = phase_b_snippet("load_score_key(mi, g_self, bh, middle_avail)");
     format!(
         r"{WGSL_QUEST_COMMON}
@@ -529,18 +566,23 @@ fn stage1_pipeline<T: DialectScalar<Wgsl>>(
     )
 }
 
-fn stage2_pipeline(device: &WgpuDevice) -> wgpu::ComputePipeline {
+fn stage2_pipeline(device: &WgpuDevice, prereduce_global: bool) -> wgpu::ComputePipeline {
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::QuestSelectStage2);
+    let variant = u32::from(prereduce_global);
     cached_pipeline_with_layout(
         device,
         (
             TypeId::of::<QuestSelectStage2Kernel>(),
             TypeId::of::<u32>(),
-            0_u32,
+            variant,
         ),
-        "hephaestus-quest-select-stage2",
+        if prereduce_global {
+            "hephaestus-quest-select-stage2-prereduced"
+        } else {
+            "hephaestus-quest-select-stage2"
+        },
         bgl,
-        quest_select_stage2_shader,
+        || quest_select_stage2_shader(prereduce_global),
     )
 }
 
@@ -667,28 +709,24 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
             ),
         });
     }
-    let scores_len = cfg
-        .batch
-        .checked_mul(cfg.n_kv)
-        .and_then(|v| v.checked_mul(middle_avail))
-        .ok_or_else(|| HephaestusError::InvalidConfiguration {
-            message: "quest_select scores scratch size overflows usize".to_string(),
-        })?;
-    let _ = to_u32(scores_len, "quest_select scores.len")?;
-    let scores_bytes = scores_len
-        .checked_mul(core::mem::size_of::<f32>())
-        .ok_or_else(|| HephaestusError::InvalidConfiguration {
-            message: "quest_select scores scratch byte size overflows usize".to_string(),
-        })?;
-    let scores_bytes_u64 =
-        u64::try_from(scores_bytes).map_err(|_| HephaestusError::InvalidConfiguration {
-            message: "quest_select scores scratch byte size overflows u64".to_string(),
-        })?;
-    let (scores_buf, scratch_cacheable) = device.acquire_batch_scratch(scores_bytes_u64)?;
+    let scores_bytes_u64 = scores_bytes_opt.ok_or_else(|| HephaestusError::InvalidConfiguration {
+        message: "quest_select scores scratch size overflows u32/u64".to_string(),
+    })?;
+    if scores_bytes_u64 > max_scratch {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "batch scratch request ({scores_bytes_u64} bytes) exceeds device storage limit ({max_scratch} bytes)"
+            ),
+        });
+    }
 
+    let prereduce_global = !cfg.per_kv_head && middle_avail <= FUSED_MAX_MIDDLE_BLOCKS;
     let p1 = stage1_pipeline::<T>(device, d_cap);
-    let p2 = stage2_pipeline(device);
+    let p2 = stage2_pipeline(device, prereduce_global);
+    // Stage uniform BEFORE acquiring batch scratch so any arena-overflow
+    // auto-flush completes before attaching the scratch buffer to this batch.
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+    let (scores_buf, scratch_cacheable) = device.acquire_batch_scratch(scores_bytes_u64)?;
     let (u_buf, u_size, u_off, u_cacheable) = meta_binding.dynamic_binding();
     let cacheable = u_cacheable && scratch_cacheable;
     let bg1 = device.cached_dynamic_bind_group(
@@ -750,9 +788,14 @@ mod tests {
         assert!(!s1.contains("enable subgroups;"), "{s1}");
         assert!(s1.contains("subgroupAdd"), "{s1}");
 
-        let s2 = quest_select_stage2_shader();
+        let s2 = quest_select_stage2_shader(false);
         assert!(!s2.contains("enable subgroups;"), "{s2}");
         assert!(s2.contains("f32_to_total_order_u32"), "{s2}");
+
+        let s2_pre = quest_select_stage2_shader(true);
+        assert!(!s2_pre.contains("enable subgroups;"), "{s2_pre}");
+        assert!(s2_pre.contains("block_scores: array<u32, 1024>"), "{s2_pre}");
+        assert!(s2_pre.contains("workgroupBarrier()"), "{s2_pre}");
     }
 
     #[test]

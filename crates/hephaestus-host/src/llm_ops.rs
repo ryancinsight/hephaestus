@@ -1,15 +1,17 @@
 //! Host reference implementors of [`hephaestus_core::RmsNormOps`],
-//! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
-//! for `f32` and `eunomia::F16` using `f32` math.
+//! [`hephaestus_core::RotaryEmbeddingOps`], [`hephaestus_core::SwiGluOps`],
+//! [`hephaestus_core::FlashAttentionDecodeOps`], and
+//! [`hephaestus_core::LinearAttentionOps`].
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
-    DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps,
+    FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps,
     QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
-    validate_flash_decode_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_quest_select_config, validate_rms_norm_offset_shape, validate_rms_norm_shape,
-    validate_rope_shape, validate_swiglu_shape, validate_unit_lower_tri_shape,
+    invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config, validate_quest_select_config,
+    validate_rms_norm_offset_shape, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
 };
 
 use crate::{HostBuffer, HostDevice};
@@ -81,35 +83,9 @@ fn invert_unit_lower_tri_host<T: Pod>(
             message: "invert_unit_lower_tri output buffer must not alias input".to_string(),
         });
     }
-    validate_unit_lower_tri_shape(a.len(), out.len(), batch, n)?;
-    if batch == 0 || n == 0 {
-        return Ok(());
-    }
     let a_vals = a.read();
     let mut o_vals = out.write();
-    let nn = n * n;
-    let mut col_buf = vec![0.0_f64; n];
-    for b in 0..batch {
-        let base = b * nn;
-        for col in 0..n {
-            for item in col_buf.iter_mut().take(col) {
-                *item = 0.0;
-            }
-            col_buf[col] = 1.0;
-            for r in (col + 1)..n {
-                let mut acc = 0.0_f64;
-                let row_base = base + r * n;
-                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
-                    acc += to_f64(a_vals[row_base + k]) * tk;
-                }
-                col_buf[r] = -acc;
-            }
-            for (r, &val) in col_buf.iter().enumerate() {
-                o_vals[base + r * n + col] = from_f64(val);
-            }
-        }
-    }
-    Ok(())
+    invert_unit_lower_tri_f64_slice(&a_vals, &mut o_vals, batch, n, to_f64, from_f64)
 }
 
 macro_rules! impl_host_linear_attn_ops {

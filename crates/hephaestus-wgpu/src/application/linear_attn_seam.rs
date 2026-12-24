@@ -15,7 +15,7 @@ use std::any::TypeId;
 
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
-    DeviceBuffer, DialectScalar, HephaestusError, LinearAttentionOps, Result, Wgsl,
+    DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError, LinearAttentionOps, Result, Wgsl,
     validate_unit_lower_tri_shape,
 };
 
@@ -126,11 +126,25 @@ fn dispatch_invert_unit_lower_tri<T: DialectScalar<Wgsl> + Pod>(
     if batch == 0 || n == 0 {
         return Ok(());
     }
+    if TypeId::of::<T>() == TypeId::of::<F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: "invert_unit_lower_tri F16 requires DeviceFeature::ShaderF16".to_string(),
+        });
+    }
     let _ = to_u32(a.len(), "invert_unit_lower_tri a.len")?;
-    let _ = to_u32(out.len(), "invert_unit_lower_tri out.len")?;
     let batch_u32 = to_u32(batch, "invert_unit_lower_tri batch")?;
     let n_u32 = to_u32(n, "invert_unit_lower_tri n")?;
     let (grid_x, grid_y) = workgroups_2d(batch_u32)?;
+    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    if grid_x > max_wg || grid_y > max_wg {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "invert_unit_lower_tri dispatch grid ({grid_x}, {grid_y}, 1) exceeds max_compute_workgroups_per_dimension={max_wg}"
+            ),
+        });
+    }
     let n_cap = if n <= 32 { 32 } else { 64 };
 
     let meta = UnitLowerTriMeta {

@@ -824,8 +824,8 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         );
     }
 
-    let (partials_buf, scratch_cacheable) =
-        acquire_splitk_partials(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
+    let partial_bytes_u64 =
+        splitk_partials_bytes(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
 
     let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
     let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
@@ -841,7 +841,10 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         || flash_decode_merge_shader::<T>(d_cap),
     );
 
+    // Stage uniform BEFORE acquiring batch scratch so any arena-overflow
+    // auto-flush completes before attaching the scratch buffer to this batch.
     let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+    let (partials_buf, scratch_cacheable) = device.acquire_batch_scratch(partial_bytes_u64)?;
     let (u_buf, u_size, u_off, u_cacheable) = meta_binding.dynamic_binding();
     let cacheable = u_cacheable && scratch_cacheable;
     let bg1 = if let Some(bt) = block_indices {
@@ -894,13 +897,13 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     )
 }
 
-fn acquire_splitk_partials(
+fn splitk_partials_bytes(
     device: &WgpuDevice,
     batch: usize,
     n_q: usize,
     num_splits: usize,
     d_head: usize,
-) -> Result<(wgpu::Buffer, bool)> {
+) -> Result<u64> {
     let partial_ml_len = batch
         .checked_mul(n_q)
         .and_then(|v| v.checked_mul(num_splits))
@@ -928,7 +931,18 @@ fn acquire_splitk_partials(
         u64::try_from(partial_bytes).map_err(|_| HephaestusError::InvalidConfiguration {
             message: "flash_decode split scratch byte size overflows u64".to_string(),
         })?;
-    device.acquire_batch_scratch(partial_bytes_u64)
+    let limits = device.limits();
+    let max_scratch = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    if partial_bytes_u64 > max_scratch {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "batch scratch request ({partial_bytes_u64} bytes) exceeds device storage limit ({max_scratch} bytes)"
+            ),
+        });
+    }
+    Ok(partial_bytes_u64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1101,8 +1115,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             );
         }
 
-        let (partials_buf, scratch_cacheable) =
-            acquire_splitk_partials(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
+        let partial_bytes_u64 =
+            splitk_partials_bytes(device, cfg.batch, cfg.n_q, num_splits, cfg.d_head)?;
         let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
         let p2 = cached_pipeline_with_layout(
             device,
@@ -1115,7 +1129,10 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             merge_bgl,
             || flash_decode_merge_shader::<T>(d_cap),
         );
+        // Stage uniform BEFORE acquiring batch scratch so any arena-overflow
+        // auto-flush completes before attaching the scratch buffer to this batch.
         let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+        let (partials_buf, scratch_cacheable) = device.acquire_batch_scratch(partial_bytes_u64)?;
         let (u_buf, u_size, u_off, u_cacheable) = meta_binding.dynamic_binding();
         let cacheable = u_cacheable && scratch_cacheable;
         let bg1 = if let Some(bt) = block_indices {
@@ -1257,8 +1274,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         ..meta1
     };
 
-    let (partials_buf, scratch_cacheable) =
-        acquire_splitk_partials(device, cfg.batch, cfg.n_q, total_splits, cfg.d_head)?;
+    let partial_bytes_u64 =
+        splitk_partials_bytes(device, cfg.batch, cfg.n_q, total_splits, cfg.d_head)?;
     let p_t1 = stage1_pipeline::<T>(device, d_cap, is_paged, true);
     let p_t2 = stage1_pipeline::<T>(device, d_cap, false, true);
     let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
@@ -1274,10 +1291,13 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         || flash_decode_merge_shader::<T>(d_cap),
     );
 
+    // Stage uniforms BEFORE acquiring batch scratch so any arena-overflow
+    // auto-flush completes before attaching the scratch buffer to this batch.
     let (meta1_binding, meta2_binding) = device.stage_uniform_pair(
         eunomia::layout::bytes_of(&meta1),
         eunomia::layout::bytes_of(&meta2),
     )?;
+    let (partials_buf, scratch_cacheable) = device.acquire_batch_scratch(partial_bytes_u64)?;
     let (u1_buf, u1_size, u1_off, c1) = meta1_binding.dynamic_binding();
     let (u2_buf, u2_size, u2_off, c2) = meta2_binding.dynamic_binding();
 
@@ -1702,5 +1722,14 @@ mod tests {
             assert!(p.t1_splits >= 2 && p.t2_splits >= 2);
             assert!(p.t1_splits + p.t2_splits <= SPLIT_K_MAX_SPLITS);
         }
+
+        // 7. Adaptive 129..=512 band splits when batch_q_heads < 64, stays 1 when >= 64.
+        let p_small = partition_two_tier_visible(256, 130, None, 0, 16);
+        assert_eq!(p_small.total_visible, 386);
+        assert_eq!(p_small.t1_splits, 4);
+        assert_eq!(p_small.t2_splits, 3);
+        let p_large = partition_two_tier_visible(256, 130, None, 0, 64);
+        assert_eq!(p_large.t1_splits, 1);
+        assert_eq!(p_large.t2_splits, 1);
     }
 }

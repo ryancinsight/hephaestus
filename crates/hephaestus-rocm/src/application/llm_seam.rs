@@ -1,6 +1,7 @@
 //! ROCm implementations of [`hephaestus_core::RmsNormOps`],
-//! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
-//! for `f32` and `eunomia::F16` with `f32` internal math.
+//! [`hephaestus_core::RotaryEmbeddingOps`], [`hephaestus_core::SwiGluOps`],
+//! [`hephaestus_core::FlashAttentionDecodeOps`], and
+//! [`hephaestus_core::LinearAttentionOps`].
 
 use std::any::TypeId;
 
@@ -8,10 +9,10 @@ use eunomia::{F16, Pod};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
     HephaestusError, LinearAttentionOps, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps,
-    SwiGluOps, to_u32, validate_flash_decode_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape, validate_unit_lower_tri_shape,
+    SwiGluOps, invert_unit_lower_tri_f64_slice, to_u32, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config, validate_quest_select_config, validate_rms_norm_shape,
+    validate_rope_shape, validate_swiglu_shape, validate_unit_lower_tri_shape,
 };
 
 use crate::RocmDevice;
@@ -1021,28 +1022,7 @@ fn invert_unit_lower_tri_rocm_fallback<T: Pod>(
     }
     let a_host = device.download_owned(a)?;
     let mut o_host = vec![from_f64(0.0); out.len()];
-    let nn = n * n;
-    let mut col_buf = vec![0.0_f64; n];
-    for b in 0..batch {
-        let base = b * nn;
-        for col in 0..n {
-            for item in col_buf.iter_mut().take(col) {
-                *item = 0.0;
-            }
-            col_buf[col] = 1.0;
-            for r in (col + 1)..n {
-                let mut acc = 0.0_f64;
-                let row_base = base + r * n;
-                for (k, &tk) in col_buf.iter().enumerate().take(r).skip(col) {
-                    acc += to_f64(a_host[row_base + k]) * tk;
-                }
-                col_buf[r] = -acc;
-            }
-            for (r, &val) in col_buf.iter().enumerate() {
-                o_host[base + r * n + col] = from_f64(val);
-            }
-        }
-    }
+    invert_unit_lower_tri_f64_slice(&a_host, &mut o_host, batch, n, to_f64, from_f64)?;
     device.write_buffer(out, &o_host)
 }
 

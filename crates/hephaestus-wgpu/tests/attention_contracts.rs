@@ -1107,9 +1107,6 @@ pub(super) fn linear_attn_invert_unit_lower_tri_parity_and_edges() {
     let garbage = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9, -777.0];
     for &batch in &[1_usize, 128] {
         for &n in &[1_usize, 2, 4, 17, 32, 48, 64] {
-            if batch == 128 && (n == 17 || n == 48) {
-                continue;
-            }
             let nn = n * n;
             let mut a_f32 = vec![0.0_f32; batch * nn];
             for b in 0..batch {
@@ -1140,9 +1137,11 @@ pub(super) fn linear_attn_invert_unit_lower_tri_parity_and_edges() {
             let expected = ref_invert_unit_lower_tri_f64(&a_f64, batch, n);
 
             let a_buf = device.upload(&a_f32).expect("upload a_f32");
+            // Pre-fill output with a non-zero sentinel so skipped upper-triangle
+            // zero writes cannot hide behind freshly zeroed pages.
             let out_buf = device
-                .alloc_uninitialized::<f32>(batch * nn)
-                .expect("alloc out_f32");
+                .upload(&vec![-999.0_f32; batch * nn])
+                .expect("upload out_f32 sentinel");
             WgpuLinearAttentionOps
                 .invert_unit_lower_tri_into(&device, &a_buf, &out_buf, batch, n)
                 .expect("gpu trinv f32");
@@ -1172,8 +1171,8 @@ pub(super) fn linear_attn_invert_unit_lower_tri_parity_and_edges() {
                         }
                     }
                 }
-                // Check L * T == I residual on the first batch item for collinear 0.99.
-                if b == 0 {
+                // Check L * T == I residual on both b == 0 (0.99) and b == 1 (alternating +-0.99).
+                if b == 0 || b == 1 {
                     let mut max_res = 0.0_f64;
                     for r in 0..n {
                         for c in 0..n {
@@ -1199,14 +1198,14 @@ pub(super) fn linear_attn_invert_unit_lower_tri_parity_and_edges() {
                 }
             }
 
-            if has_f16 && (batch == 1 || n == 32 || n == 64) {
+            if has_f16 && (batch == 1 || n == 1 || n == 17 || n == 32 || n == 64) {
                 let a_f16: Vec<F16> = a_f32.iter().map(|&v| F16::from_f32(v)).collect();
                 let a_f16_as_f64: Vec<f64> = a_f16.iter().map(|v| f64::from(v.to_f32())).collect();
                 let exp_f16 = ref_invert_unit_lower_tri_f64(&a_f16_as_f64, batch, n);
                 let a16_buf = device.upload(&a_f16).expect("upload a_f16");
                 let out16_buf = device
-                    .alloc_uninitialized::<F16>(batch * nn)
-                    .expect("alloc out_f16");
+                    .upload(&vec![F16::from_f32(-999.0); batch * nn])
+                    .expect("upload out_f16 sentinel");
                 WgpuLinearAttentionOps
                     .invert_unit_lower_tri_into(&device, &a16_buf, &out16_buf, batch, n)
                     .expect("gpu trinv f16");
@@ -1256,4 +1255,36 @@ pub(super) fn linear_attn_invert_unit_lower_tri_parity_and_edges() {
         after.hits > before.hits,
         "expected trinv BindGroupCache hit: before={before:?} after={after:?}"
     );
+
+    // 4. Lightweight 2D-dispatch test (batch = 65_536 > 65_535, n = 2 => grid_y = 2).
+    let batch_2d = 65_536_usize;
+    let mut a_2d = vec![0.0_f32; batch_2d * 4];
+    for b in 0..batch_2d {
+        let base = b * 4;
+        let l10 = (((b % 17) as f32) - 8.0) * 0.1;
+        a_2d[base] = f32::NAN;
+        a_2d[base + 1] = -777.0;
+        a_2d[base + 2] = l10;
+        a_2d[base + 3] = f32::INFINITY;
+    }
+    let a_2d_buf = device.upload(&a_2d).expect("upload a_2d");
+    let out_2d_buf = device
+        .upload(&vec![-999.0_f32; batch_2d * 4])
+        .expect("upload out_2d sentinel");
+    WgpuLinearAttentionOps
+        .invert_unit_lower_tri_into(&device, &a_2d_buf, &out_2d_buf, batch_2d, 2)
+        .expect("2d dispatch trinv");
+    let got_2d = device.download_owned(&out_2d_buf).expect("dl out_2d");
+    for &b in &[0_usize, 65_534, 65_535] {
+        let base = b * 4;
+        let exp_l10 = -a_2d[base + 2];
+        assert_eq!(got_2d[base], 1.0, "2d diag[0,0] at b={b}");
+        assert_eq!(got_2d[base + 1], 0.0, "2d upper[0,1] at b={b}");
+        assert!(
+            (got_2d[base + 2] - exp_l10).abs() < 1e-6,
+            "2d lower[1,0] at b={b}: {} vs {exp_l10}",
+            got_2d[base + 2]
+        );
+        assert_eq!(got_2d[base + 3], 1.0, "2d diag[1,1] at b={b}");
+    }
 }

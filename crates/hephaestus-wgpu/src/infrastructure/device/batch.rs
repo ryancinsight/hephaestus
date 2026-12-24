@@ -525,6 +525,11 @@ impl WgpuDevice {
             if pool.len() < SCRATCH_POOL_MAX_BUFFERS {
                 pool.push(buffer);
                 None
+            } else if let Some((min_idx, _)) =
+                pool.iter().enumerate().min_by_key(|(_, b)| b.size())
+                && buffer.size() > pool[min_idx].size()
+            {
+                Some(std::mem::replace(&mut pool[min_idx], buffer))
             } else {
                 Some(buffer)
             }
@@ -1123,5 +1128,79 @@ impl WgpuDevice {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_pool_evicts_smallest_when_larger_buffer_recycled() {
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-scratch-evict-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let make = |sz: u64| {
+            device.inner().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test-scratch"),
+                size: sz,
+                usage: SCRATCH_USAGES,
+                mapped_at_creation: false,
+            })
+        };
+        device.clear_scratch_pool();
+        for sz in [64_u64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024] {
+            device.recycle_scratch_buffer(make(sz));
+        }
+        // Inserting a 1 MiB buffer must evict the 64 KiB buffer and retain 1 MiB.
+        device.recycle_scratch_buffer(make(1024 * 1024));
+        {
+            let pool = device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(pool.len(), SCRATCH_POOL_MAX_BUFFERS);
+            let mut sizes: Vec<u64> = pool.iter().map(wgpu::Buffer::size).collect();
+            sizes.sort_unstable();
+            assert_eq!(
+                sizes,
+                vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]
+            );
+        }
+        // Inserting a buffer smaller than or equal to the minimum drops incoming.
+        device.recycle_scratch_buffer(make(128 * 1024));
+        {
+            let pool = device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sizes: Vec<u64> = pool.iter().map(wgpu::Buffer::size).collect();
+            sizes.sort_unstable();
+            assert_eq!(
+                sizes,
+                vec![128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024]
+            );
+        }
+        // drain_storage_pool and clear_transient_pools both clear scratch_pool.
+        device.drain_storage_pool();
+        assert!(
+            device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        device.recycle_scratch_buffer(make(64 * 1024));
+        device.clear_transient_pools();
+        assert!(
+            device
+                .scratch_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
     }
 }
