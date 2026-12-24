@@ -7,6 +7,8 @@
 - [patch] core: `validate_csr` rejects a `row_ptr` whose interior entry passes the nonzero count and later decreases, such as `[0, 5, 2]` for two values. It panicked on an out-of-range slice (#608).
 - [patch] host: `HostDevice` allocations and uploads return `HephaestusError::AllocationFailed` when the size is impossible or the allocator refuses it. `alloc_zeroed` panicked with `capacity overflow` (#597), and still takes its pages from the system already zeroed (#597).
 - [patch] python: `Array.reshape` raises `ValueError` for a shape whose element count passes `usize::MAX`. A release build wrapped the product and accepted shapes such as `[2**63 + 1, 16]` for 16 elements (#621).
+- [patch] wgpu, metal: `ErfOp` keeps its relative accuracy near zero. The rendering cancelled there: 1.7% off at 1e-5 and exactly 0 at 1e-7. Below 0.5 it is now an odd polynomial within 1.7e-7; from 0.5 up its values are unchanged. The WGSL spelling reports `SUPPORTS_F64 = false`, since both arms are f32-graded (#604).
+- [patch] wgpu, metal, cuda, rocm: `J0Op` and `J1Op` use the right Hankel coefficients for arguments of 8 and above. Nine were wrong, eight of them by a factor of 10 or 100, for errors up to 7e-6 and a jump at 8. In binary64 the arm is now within 4e-11 (#603).
 
 ## [0.45.0] - 2026-12-24
 
