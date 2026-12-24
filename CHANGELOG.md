@@ -8,6 +8,9 @@
 
 ### Fixed
 
+- [patch] core: `validate_csr` rejects a `row_ptr` whose interior entry passes the nonzero count and later decreases, such as `[0, 5, 2]` for two values. It panicked on an out-of-range slice (#608).
+- [patch] host: `HostDevice` allocations and uploads return `HephaestusError::AllocationFailed` when the size is impossible or the allocator refuses it. `alloc_zeroed` panicked with `capacity overflow` (#597), and still takes its pages from the system already zeroed (#597).
+- [patch] python: `Array.reshape` raises `ValueError` for a shape whose element count passes `usize::MAX`. A release build wrapped the product and accepted shapes such as `[2**63 + 1, 16]` for 16 elements (#621).
 - [patch] host, wgpu, metal, cuda, rocm: `ray_line_integrals_into` integrates a ray along a face, edge or corner of the node box in full. The slab test formed `0 * inf` there and returned 0, while a ray 1e-6 inside returned the whole chord. A ray parallel to an axis is now decided by its coordinate, which forms no infinity or NaN; WGSL defines neither. The kernels take the far corner from the host, because a device compiler may fuse its product and sum and move the face one ULP inward (#605).
 - [patch] host, wgpu, metal, cuda, rocm: a ray midpoint that rounds just outside the node range is clamped to it instead of contributing 0.
 
