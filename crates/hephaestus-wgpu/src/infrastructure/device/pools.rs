@@ -128,6 +128,7 @@ impl WgpuDevice {
         self.staging_pool.clear();
         self.uniform_pool.clear();
         self.clear_uniform_arena_pool();
+        self.clear_scratch_pool();
         // The shadow retained bound must follow the release, or a later decay
         // check would see stale parking (harmless over-clear of an empty
         // pool, but avoidable).
@@ -213,10 +214,12 @@ impl WgpuDevice {
     }
 
     /// Drop every idle buffer currently retained in the size-class storage slab pool
-    /// and clear cached dynamic-offset bind groups that may reference drained slabs.
+    /// and batch scratch pool, and clear cached dynamic-offset bind groups that may
+    /// reference drained allocations.
     #[inline]
     pub fn drain_storage_pool(&self) {
         self.bind_group_cache.clear();
         self.storage_pool.drain();
+        self.clear_scratch_pool();
     }
 }

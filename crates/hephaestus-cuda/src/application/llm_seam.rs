@@ -1,17 +1,18 @@
 //! CUDA implementations of [`hephaestus_core::RmsNormOps`],
-//! [`hephaestus_core::RotaryEmbeddingOps`], and [`hephaestus_core::SwiGluOps`]
-//! for `f32` and `eunomia::F16` with `f32` internal math.
+//! [`hephaestus_core::RotaryEmbeddingOps`], [`hephaestus_core::SwiGluOps`],
+//! [`hephaestus_core::FlashAttentionDecodeOps`], and
+//! [`hephaestus_core::LinearAttentionOps`].
 
 use std::any::TypeId;
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig,
-    HephaestusError, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, to_u32,
-    validate_flash_decode_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_quest_select_config, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape,
+    HephaestusError, LinearAttentionOps, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps,
+    SwiGluOps, invert_unit_lower_tri_f64_slice, to_u32, validate_flash_decode_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config, validate_quest_select_config, validate_rms_norm_shape,
+    validate_rope_shape, validate_swiglu_shape, validate_unit_lower_tri_shape,
 };
 
 use crate::application::pipeline::{
@@ -995,3 +996,59 @@ impl_cuda_flash_decode!(
 );
 
 impl_cuda_llm_ops!(f32, F16);
+
+/// Provider-owned implementation of [`hephaestus_core::LinearAttentionOps`] for CUDA.
+///
+/// Currently uses an `f64` host-snapshot forward-substitution fallback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CudaLinearAttentionOps;
+
+fn invert_unit_lower_tri_cuda_fallback<T: Pod>(
+    device: &CudaDevice,
+    a: &CudaBuffer<T>,
+    out: &CudaBuffer<T>,
+    batch: usize,
+    n: usize,
+    to_f64: fn(T) -> f64,
+    from_f64: fn(f64) -> T,
+) -> Result<()> {
+    if out.aliases(a) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "invert_unit_lower_tri output buffer must not alias input".to_string(),
+        });
+    }
+    validate_unit_lower_tri_shape(a.len(), out.len(), batch, n)?;
+    if batch == 0 || n == 0 {
+        return Ok(());
+    }
+    let a_host = device.download_owned(a)?;
+    let mut o_host = vec![from_f64(0.0); out.len()];
+    invert_unit_lower_tri_f64_slice(&a_host, &mut o_host, batch, n, to_f64, from_f64)?;
+    device.write_buffer(out, &o_host)
+}
+
+macro_rules! impl_cuda_linear_attn_ops {
+    ($($ty:ty => ($to:expr, $from:expr)),+ $(,)?) => {
+        $(
+            impl LinearAttentionOps<CudaDevice, $ty> for CudaLinearAttentionOps {
+                #[allow(clippy::cast_possible_truncation)]
+                fn invert_unit_lower_tri_into(
+                    &self,
+                    device: &CudaDevice,
+                    a: &CudaBuffer<$ty>,
+                    out: &CudaBuffer<$ty>,
+                    batch: usize,
+                    n: usize,
+                ) -> Result<()> {
+                    invert_unit_lower_tri_cuda_fallback(device, a, out, batch, n, $to, $from)
+                }
+            }
+        )+
+    };
+}
+
+impl_cuda_linear_attn_ops!(
+    f32 => (f64::from, |v| v as f32),
+    f64 => (|v| v, |v| v),
+    F16 => (|v: F16| f64::from(v.to_f32()), |v| F16::from_f32(v as f32)),
+);

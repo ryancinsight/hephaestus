@@ -83,7 +83,8 @@ pub use application::linalg::{
     norm_l1, norm_l2, norm_max, pinv, trace,
 };
 pub use application::llm_seam::{
-    CudaFlashAttentionDecodeOps, CudaRmsNormOps, CudaRotaryEmbeddingOps, CudaSwiGluOps,
+    CudaFlashAttentionDecodeOps, CudaLinearAttentionOps, CudaRmsNormOps, CudaRotaryEmbeddingOps,
+    CudaSwiGluOps,
 };
 pub use application::loss::{CtcKernel, CudaCrossEntropyOps, CudaCtcOps};
 pub use application::masked_fill_seam::CudaMaskedFillOps;
