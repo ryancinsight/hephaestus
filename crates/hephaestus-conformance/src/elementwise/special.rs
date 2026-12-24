@@ -8,8 +8,12 @@ use hephaestus_core::{
 
 use super::core::{TAIL_REL_BOUND, unary};
 
-/// Absolute tolerance for the Bessel clauses, derived below.
-const BESSEL_BOUND: f32 = 1e-5;
+/// Absolute tolerance for the J0/J1 clauses, derived at
+/// [`assert_bessel_contract`].
+const BESSEL_J_BOUND: f64 = 2e-6;
+
+/// Absolute tolerance for the K0 clauses, derived at [`assert_k0_contract`].
+const BESSEL_K_BOUND: f32 = 1e-5;
 
 /// Run the `sinc` clause against one backend.
 ///
@@ -40,10 +44,12 @@ where
 /// the rational branch rounds f32 coefficients (~1e-7) through a six-level
 /// Horner evaluation plus one division, and the Hankel branch rounds the
 /// device `sin`/`cos`/`sqrt` (~1-2 ULP each) through a dozen flops. Both
-/// branches land within ~2e-6 absolute on O(1) values; the assertions use
-/// 1e-5, headroom that still fails a wrong coefficient or branch by orders
-/// of magnitude. Oracles are leto's scalar `j0`/`j1` (the 1:1 reference);
-/// test points avoid Bessel zeros so absolute error is the honest metric.
+/// branches land within 2e-6 absolute, and an f32 model of the operations
+/// within 2.5e-7. The references are mpmath values, not another
+/// implementation: the kernels and leto once shared the same misplaced powers
+/// of ten in the Hankel coefficients, and the old 1e-5 bound hid the resulting
+/// error of 7e-6 at `x = 8` (#603). The points stand on both sides of the
+/// branch switch at 8, where that error is largest.
 ///
 /// # Panics
 ///
@@ -64,7 +70,7 @@ where
 
 /// Run the K0 clauses against one backend.
 ///
-/// Shares the `BESSEL_BOUND` derivation: the 9.8.5 branch rounds f32
+/// Derived as the J0/J1 bound is: the 9.8.5 branch rounds f32
 /// coefficients through two six-level Horners plus one `log`, and the 9.8.6
 /// branch rounds one `exp`/`sqrt` plus a six-level series, each landing
 /// within ~2e-6 absolute on O(1) values. Oracles are leto's scalar
@@ -143,23 +149,51 @@ where
     J0Op: UnaryExpr<E::Dialect>,
     J1Op: UnaryExpr<E::Dialect>,
 {
+    // mpmath 1.3, besselj at 25 digits.
+    let j0 = [
+        (0.5_f32, 0.938_469_807_241),
+        (1.0, 0.765_197_686_558),
+        (4.0, -0.397_149_809_864),
+        (7.75, 0.225_234_069_12),
+        (8.0, 0.171_650_807_138),
+        (8.25, 0.109_207_471_506),
+        (9.0, -0.090_333_611_182_9),
+        (-20.0, 0.167_024_664_341),
+    ];
+    assert_matches_references::<_, _, J0Op, 8>(device, ops, "j0", &j0);
+    let j1 = [
+        (0.5_f32, 0.242_268_457_675),
+        (2.0, 0.576_724_807_757),
+        (-3.0, -0.339_058_958_526),
+        (7.75, 0.191_602_592_189),
+        (8.0, 0.234_636_346_854),
+        (8.25, 0.262_203_551_993),
+        (-9.0, -0.245_311_786_573),
+        (20.0, 0.066_833_124_175_9),
+    ];
+    assert_matches_references::<_, _, J1Op, 8>(device, ops, "j1", &j1);
+}
+
+/// Dispatch `Op` once over the arguments of `references` and hold each lane to
+/// its value within [`BESSEL_J_BOUND`].
+fn assert_matches_references<D, E, Op, const LEN: usize>(
+    device: &D,
+    ops: &E,
+    label: &str,
+    references: &[(f32, f64); LEN],
+) where
+    D: ComputeDevice,
+    E: ElementwiseOps<D, f32>,
+    f32: DialectScalar<E::Dialect>,
+    Op: UnaryExpr<E::Dialect>,
+{
     let name = device.backend_name();
-    let points_j0 = [0.5f32, 1.0, 4.0, 7.0, 9.0, 12.0];
-    let got_j0 = unary::<_, _, J0Op, 6>(device, ops, &points_j0);
-    for (lane, (&got, &x)) in got_j0.iter().zip(&points_j0).enumerate() {
-        let expected = leto_ops::j0(f64::from(x)) as f32;
+    let got = unary::<_, _, Op, LEN>(device, ops, &references.map(|(x, _)| x));
+    for (&got, &(x, expected)) in got.iter().zip(references) {
+        let error = (f64::from(got) - expected).abs();
         assert!(
-            (got - expected).abs() < BESSEL_BOUND,
-            "{name}: j0 lane {lane} (x = {x}): got {got}, oracle {expected}"
-        );
-    }
-    let points_j1 = [0.5f32, 2.0, 5.0, -3.0, 10.0, -9.0];
-    let got_j1 = unary::<_, _, J1Op, 6>(device, ops, &points_j1);
-    for (lane, (&got, &x)) in got_j1.iter().zip(&points_j1).enumerate() {
-        let expected = leto_ops::j1(f64::from(x)) as f32;
-        assert!(
-            (got - expected).abs() < BESSEL_BOUND,
-            "{name}: j1 lane {lane} (x = {x}): got {got}, oracle {expected}"
+            error < BESSEL_J_BOUND,
+            "{name}: {label}({x}): got {got}, reference {expected}, error {error:e}"
         );
     }
 }
@@ -203,7 +237,7 @@ where
     for (lane, (&got, &x)) in got.iter().zip(&points).enumerate() {
         let expected = leto_ops::bessel_k0(f64::from(x)) as f32;
         assert!(
-            (got - expected).abs() < BESSEL_BOUND,
+            (got - expected).abs() < BESSEL_K_BOUND,
             "{name}: k0 lane {lane} (x = {x}): got {got}, oracle {expected}"
         );
     }

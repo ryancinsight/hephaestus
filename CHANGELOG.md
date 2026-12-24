@@ -13,6 +13,8 @@
 - [patch] python: `Array.reshape` raises `ValueError` for a shape whose element count passes `usize::MAX`. A release build wrapped the product and accepted shapes such as `[2**63 + 1, 16]` for 16 elements (#621).
 - [patch] host, wgpu, metal, cuda, rocm: `ray_line_integrals_into` integrates a ray along a face, edge or corner of the node box in full. The slab test formed `0 * inf` there and returned 0, while a ray 1e-6 inside returned the whole chord. A ray parallel to an axis is now decided by its coordinate, which forms no infinity or NaN; WGSL defines neither. The kernels take the far corner from the host, because a device compiler may fuse its product and sum and move the face one ULP inward (#605).
 - [patch] host, wgpu, metal, cuda, rocm: a ray midpoint that rounds just outside the node range is clamped to it instead of contributing 0.
+- [patch] wgpu, metal: `ErfOp` keeps its relative accuracy near zero. The rendering cancelled there: 1.7% off at 1e-5 and exactly 0 at 1e-7. Below 0.5 it is now an odd polynomial within 1.7e-7; from 0.5 up its values are unchanged. The WGSL spelling reports `SUPPORTS_F64 = false`, since both arms are f32-graded (#604).
+- [patch] wgpu, metal, cuda, rocm: `J0Op` and `J1Op` use the right Hankel coefficients for arguments of 8 and above. Nine were wrong, eight of them by a factor of 10 or 100, for errors up to 7e-6 and a jump at 8. In binary64 the arm is now within 4e-11 (#603).
 
 ## [0.45.0] - 2026-12-24
 
