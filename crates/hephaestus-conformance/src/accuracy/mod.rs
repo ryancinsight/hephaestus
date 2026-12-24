@@ -52,6 +52,7 @@
 
 mod celu;
 mod elu;
+mod erf;
 mod erfc;
 mod expm1;
 mod gelu;
@@ -69,6 +70,7 @@ mod softplus_grad;
 
 pub use celu::assert_celu_sweep;
 pub use elu::assert_elu_sweep;
+pub use erf::assert_erf_sweep;
 pub use erfc::assert_erfc_sweep;
 pub use expm1::assert_expm1_sweep;
 pub use gelu::assert_gelu_sweep;

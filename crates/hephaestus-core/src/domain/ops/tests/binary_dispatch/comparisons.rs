@@ -32,6 +32,7 @@ fn comparisons_use_scalar_correct_mask_literals() {
     // typed-arm majority keeps the default. Const-evaluated: a wrong flag
     // fails the build, not the suite.
     const _: () = assert!(!<SignOp as UnaryExpr<Wgsl>>::SUPPORTS_F64);
+    const _: () = assert!(!<ErfOp as UnaryExpr<Wgsl>>::SUPPORTS_F64);
     const _: () = assert!(!<ReluGradOp as UnaryExpr<Wgsl>>::SUPPORTS_F64);
     const _: () = assert!(!<HardsigmoidGradOp as UnaryExpr<Wgsl>>::SUPPORTS_F64);
     const _: () = assert!(!<SincOp as UnaryExpr<Wgsl>>::SUPPORTS_F64);

@@ -27,6 +27,10 @@ The active consumer contract remains f32. `erfc` is represented as
 tail-stable approximations are a separate numerical contract and are not
 introduced here.
 
+Amended for #604: the WGSL `erf` keeps the Abramowitz–Stegun form from
+`|x| = 0.5` up, bit for bit. Below that it selects an odd Taylor series through
+`x^11`, because the older form cancels near zero and returned 0 at `1e-7`.
+
 ## Alternatives rejected
 
 - Copy the expressions into Coeus ROCm and Metal: rejected because the
