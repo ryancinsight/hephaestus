@@ -94,4 +94,25 @@ where
             padding_idx,
         )
     }
+
+    fn scatter_add_into_unchecked(
+        &self,
+        device: &MetalDevice,
+        grad_table: &MetalBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &MetalBuffer<u32>,
+        grad_out: &MetalBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        self.inner.scatter_add_into_unchecked(
+            device.wgpu_device(),
+            &grad_table.inner,
+            num_embeddings,
+            embedding_dim,
+            &indices.inner,
+            &grad_out.inner,
+            padding_idx,
+        )
+    }
 }

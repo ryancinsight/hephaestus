@@ -186,6 +186,75 @@ fn main(
     )
 }
 
+pub(crate) fn contig_binary_inplace_shader<T: DialectScalar<Wgsl>>(
+    width: BlockWidth,
+    expr: &str,
+) -> String {
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> cmeta: ContigMeta;
+@group(0) @binding(1) var<storage, read> b: array<{ty}>;
+@group(0) @binding(2) var<storage, read_write> dst: array<{ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = cmeta.len / {wg}u + select(0u, 1u, (cmeta.len % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
+    if (i >= cmeta.len) {{ return; }}
+    let lhs = dst[i];
+    let rhs = b[i];
+    dst[i] = {expr};
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_CONTIG_META,
+        ty = T::TYPE_TOKEN,
+        wg = width.get(),
+        expr = expr,
+    )
+}
+
+pub(crate) fn binary_inplace_shader<T: DialectScalar<Wgsl>>(
+    width: BlockWidth,
+    expr: &str,
+) -> String {
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> lmeta: Meta;
+@group(0) @binding(1) var<storage, read> b: array<{ty}>;
+@group(0) @binding(2) var<storage, read_write> dst: array<{ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {{
+    let g = wid.y * nwg.x + wid.x;
+    let max_g = lmeta.offsets.w / {wg}u + select(0u, 1u, (lmeta.offsets.w % {wg}u) != 0u);
+    if (g >= max_g) {{ return; }}
+    let i = g * {wg}u + lid.x;
+    if (i >= lmeta.offsets.w) {{ return; }}
+{decode}    let lhs = dst[u32(o_off)];
+    let rhs = b[u32(a_off)];
+    dst[u32(o_off)] = {expr};
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = crate::application::strided::WGSL_META,
+        ty = T::TYPE_TOKEN,
+        wg = width.get(),
+        decode = crate::application::strided::WGSL_DECODE,
+        expr = expr,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +267,8 @@ mod tests {
             unary_shader::<eunomia::F16, IdentityOp>(BlockWidth::DEFAULT),
             binary_shader::<eunomia::F16>(BlockWidth::DEFAULT, "lhs + rhs"),
             scalar_shader::<eunomia::F16, AddOp>(BlockWidth::DEFAULT),
+            contig_binary_inplace_shader::<eunomia::F16>(BlockWidth::DEFAULT, "lhs + rhs"),
+            binary_inplace_shader::<eunomia::F16>(BlockWidth::DEFAULT, "lhs + rhs"),
         ] {
             assert!(source.starts_with("enable f16;"), "{source}");
             assert!(source.contains("@builtin(num_workgroups)"), "{source}");

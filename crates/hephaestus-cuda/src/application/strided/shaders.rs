@@ -84,3 +84,30 @@ extern "C" __global__ void scalar_strided_kernel(
         expr = Op::EXPR,
     )
 }
+
+pub(crate) fn binary_inplace_shader<T: DialectScalar<CudaC>>(expr: &'static str) -> String {
+    format!(
+        r#"{prelude}
+{meta}
+extern "C" __global__ void binary_inplace_strided_kernel(
+    Meta lmeta,
+    const {ty}* rhs_ptr,
+    {ty}* dst_ptr
+) {{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= lmeta.offsets[3]) {{
+        return;
+    }}
+{decode}
+    {ty} lhs = dst_ptr[o_off];
+    {ty} rhs = rhs_ptr[a_off];
+    dst_ptr[o_off] = {expr};
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = CUDA_META,
+        ty = T::TYPE_TOKEN,
+        decode = CUDA_DECODE,
+        expr = expr,
+    )
+}

@@ -33,7 +33,7 @@ use eunomia::Pod;
 
 use super::device::ComputeDevice;
 use super::dialect::{DialectScalar, KernelDialect};
-use super::error::Result;
+use super::error::{HephaestusError, Result};
 use super::ops::{BinaryExpr, TypedBinaryExpr, UnaryExpr};
 use super::view::StridedView;
 
@@ -286,4 +286,56 @@ pub trait ElementwiseOps<D: ComputeDevice, T: Pod> {
         device: &D,
         prepared: &Self::PreparedTypedBinary<'_, N>,
     ) -> Result<()>;
+
+    /// Copy elements from `src` into `dst` over the logical indices of
+    /// `dst.layout`, overwriting only the elements addressed by `dst.layout`
+    /// and preserving all other elements of `dst.buffer`.
+    ///
+    /// `src` is broadcast to `dst.layout.shape()`. Unlike [`Self::unary_into`]
+    /// with [`IdentityOp`](crate::IdentityOp), implementations support all
+    /// backend scalar types (including `F16`, `i32`, and `u32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape mismatch, an aliased output (`dst.buffer` aliasing
+    /// `src.buffer`), a non-injective or zero-stride destination layout, a
+    /// storage-length validation failure, or the backend dispatch failure.
+    fn copy_strided_into<const N: usize>(
+        &self,
+        _device: &D,
+        _src: StridedView<'_, D::Buffer<T>, N>,
+        _dst: StridedView<'_, D::Buffer<T>, N>,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: "backend does not support copy_strided_into".to_string(),
+        })
+    }
+
+    /// Update `dst` in place elementwise: `dst[idx] = Op(dst[idx], rhs[idx])`
+    /// over the logical indices of `dst.layout`, broadcasting `rhs` to
+    /// `dst.layout.shape()` and preserving all elements of `dst.buffer`
+    /// outside `dst.layout`.
+    ///
+    /// Every logical index in `dst.layout` must map to a distinct physical
+    /// offset (non-overlapping / no zero-stride aliasing), and `dst.buffer`
+    /// must not alias `rhs.buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape mismatch, an aliased buffer (`dst.buffer` aliasing
+    /// `rhs.buffer`), a non-injective or zero-stride destination layout, a
+    /// storage-length validation failure, or the backend dispatch failure.
+    fn binary_update_inplace_into<Op, const N: usize>(
+        &self,
+        _device: &D,
+        _dst: StridedView<'_, D::Buffer<T>, N>,
+        _rhs: StridedView<'_, D::Buffer<T>, N>,
+    ) -> Result<()>
+    where
+        Op: BinaryExpr<Self::Dialect>,
+    {
+        Err(HephaestusError::Unsupported {
+            message: "backend does not support binary_update_inplace_into".to_string(),
+        })
+    }
 }

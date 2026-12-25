@@ -24,16 +24,19 @@ use std::any::TypeId;
 
 use eunomia::{Pod, Zeroable};
 use hephaestus_core::{
-    BlockWidth, ComputeDevice, DeviceBuffer, DialectScalar, EmbeddingOps, HephaestusError, Result,
-    Wgsl, validate_embedding_gather_shape, validate_embedding_padding_idx,
+    BlockWidth, ComputeDevice, DeviceBuffer, DeviceFeature, DialectScalar, EmbeddingOps,
+    HephaestusError, Result, Wgsl, validate_embedding_gather_shape, validate_embedding_padding_idx,
     validate_embedding_scatter_add_shape,
 };
 
 use crate::application::bindings::BindGroupEntries;
 use crate::application::pipeline::{
-    cached_pipeline, encode_compute_pass, workgroups, workgroups_2d,
+    cached_pipeline, encode_compute_pass, try_cached_pipeline_with_layout, workgroups,
+    workgroups_2d,
 };
+use crate::application::prepared::validate_buffer_owner;
 use crate::application::strided::to_u32;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
@@ -173,6 +176,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 struct EmbeddingScatterAccumulateKernel;
+struct EmbeddingScatterUncheckedKernel;
 
 fn scatter_accumulate_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
@@ -200,6 +204,55 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         }}
         grad_table[table_base + d] = acc;
     }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        meta = WGSL_EMBEDDING_META,
+        ty = T::TYPE_TOKEN,
+        wg = width.get(),
+    )
+}
+
+fn scatter_accumulate_unchecked_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
+    format!(
+        r#"{prelude}{meta}
+@group(0) @binding(0) var<uniform> gmeta: EmbeddingMeta;
+@group(0) @binding(1) var<storage, read> indices: array<u32>;
+@group(0) @binding(2) var<storage, read> grad_output: array<{ty}>;
+@group(0) @binding(3) var<storage, read_write> grad_table: array<{ty}>;
+
+@compute @workgroup_size({wg})
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let dim = gmeta.offsets.x;
+    let num_embeddings = gmeta.offsets.y;
+    let n = gmeta.offsets.z;
+    let padding_idx = gmeta.offsets.w;
+    let total = num_embeddings * dim;
+    let max_g = total / {wg}u + select(0u, 1u, (total % {wg}u) != 0u);
+    let g = wid.y * nwg.x + wid.x;
+    if (g >= max_g) {{
+        return;
+    }}
+    let linear = g * {wg}u + lid.x;
+    if (linear >= total) {{
+        return;
+    }}
+    let e = linear / dim;
+    if (e >= num_embeddings || e == padding_idx) {{
+        return;
+    }}
+    let d = linear % dim;
+    var acc = grad_table[linear];
+    for (var i: u32 = 0u; i < n; i = i + 1u) {{
+        if (indices[i] == e) {{
+            acc = acc + grad_output[i * dim + d];
+        }}
+    }}
+    grad_table[linear] = acc;
 }}
 "#,
         prelude = T::PRELUDE,
@@ -592,6 +645,103 @@ where
         }
         Ok(())
     }
+
+    fn scatter_add_into_unchecked(
+        &self,
+        device: &WgpuDevice,
+        grad_table: &WgpuBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &WgpuBuffer<u32>,
+        grad_output: &WgpuBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        if TypeId::of::<T>() == TypeId::of::<eunomia::F16>()
+            && !device.supports_device_feature(DeviceFeature::ShaderF16)
+        {
+            return Err(HephaestusError::Unsupported {
+                message:
+                    "embedding scatter_add_into_unchecked F16 requires DeviceFeature::ShaderF16"
+                        .to_string(),
+            });
+        }
+        validate_buffer_owner(grad_table, device, "embedding scatter_add grad_table")?;
+        validate_buffer_owner(indices, device, "embedding scatter_add indices")?;
+        validate_buffer_owner(grad_output, device, "embedding scatter_add grad_output")?;
+        if grad_table.aliases(grad_output) || grad_table.aliases(indices) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "embedding scatter_add grad_table must not alias indices or grad_output"
+                    .to_string(),
+            });
+        }
+        let updates = validate_embedding_scatter_add_shape(
+            grad_table.len(),
+            num_embeddings,
+            embedding_dim,
+            indices.len(),
+            grad_output.len(),
+        )?;
+        let padding_idx = validate_embedding_padding_idx(padding_idx, num_embeddings)?;
+        if updates == 0 || num_embeddings == 0 || embedding_dim == 0 {
+            return Ok(());
+        }
+
+        let total = num_embeddings.checked_mul(embedding_dim).ok_or_else(|| {
+            HephaestusError::DispatchFailed {
+                message: "embedding scatter_add total element count overflows usize".to_string(),
+            }
+        })?;
+        let _total_u32 = to_u32(total, "embedding scatter_add total elements")?;
+        let block_width = BlockWidth::DEFAULT;
+        let padding_u32 = padding_idx
+            .map(|idx| to_u32(idx, "embedding padding index"))
+            .transpose()?
+            .unwrap_or(u32::MAX);
+
+        let meta = EmbeddingMeta {
+            offsets: [
+                to_u32(embedding_dim, "embedding dimension")?,
+                to_u32(num_embeddings, "embedding count")?,
+                to_u32(updates, "dispatch size")?,
+                padding_u32,
+            ],
+        };
+        let (groups_x, groups_y) = workgroups_2d(workgroups(total, block_width)?)?;
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemBinary);
+        let pipeline = try_cached_pipeline_with_layout(
+            device,
+            (
+                TypeId::of::<EmbeddingScatterUncheckedKernel>(),
+                TypeId::of::<T>(),
+                block_width.get(),
+            ),
+            "hephaestus-embedding-scatter-unchecked",
+            bgl,
+            || scatter_accumulate_unchecked_shader::<T>(block_width),
+        )?;
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+        let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+        let bind_group = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::ElemBinary,
+            "hephaestus-embedding-scatter-unchecked",
+            &[
+                (u_buf, u_size),
+                (&indices.buffer, None),
+                (&grad_output.buffer, None),
+                (&grad_table.buffer, None),
+            ],
+            cacheable,
+        );
+        device.submit_pass_or_batch_retained(
+            "hephaestus-embedding-scatter-unchecked",
+            meta_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +763,16 @@ mod tests {
         assert!(
             scatter.contains("e == gmeta.offsets.w"),
             "scatter shader missing padding_idx guard: {scatter}"
+        );
+        let scatter_unchecked =
+            scatter_accumulate_unchecked_shader::<eunomia::F16>(BlockWidth::DEFAULT);
+        assert!(
+            scatter_unchecked.starts_with("enable f16;"),
+            "unchecked scatter shader missing enable f16 prelude: {scatter_unchecked}"
+        );
+        assert!(
+            scatter_unchecked.contains("e >= num_embeddings || e == padding_idx"),
+            "unchecked scatter shader missing bounds/padding guard: {scatter_unchecked}"
         );
     }
 }

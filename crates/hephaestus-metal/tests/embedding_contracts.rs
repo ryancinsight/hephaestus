@@ -162,4 +162,66 @@ fn metal_embedding_scatter_add_with_padding_f32_and_f16() {
             0x3C00, 0x4000, 0x4200, // row 2: 1.0, 2.0, 3.0
         ]
     );
+
+    // Unchecked scatter_add parity (f32 and F16, duplicate indices, padding_idx, silent OOB)
+    let f32_unchecked_tbl = device
+        .upload(&[
+            10.0_f32, 20.0, 30.0, 99.0, 98.0, 97.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0,
+        ])
+        .expect("upload f32 unchecked tbl");
+    ops.scatter_add_into_unchecked(
+        &device,
+        &f32_unchecked_tbl,
+        4,
+        3,
+        &indices,
+        &grad_out,
+        Some(1),
+    )
+    .expect("f32 scatter_add_into_unchecked");
+    assert_eq!(
+        device
+            .download_owned(&f32_unchecked_tbl)
+            .expect("download f32 unchecked"),
+        got
+    );
+
+    let oob_tbl = device.upload(&[2.0_f32; 12]).expect("upload oob tbl");
+    ops.scatter_add_into_unchecked(
+        &device,
+        &oob_tbl,
+        4,
+        3,
+        &bad_indices,
+        &bad_grad_out,
+        Some(1),
+    )
+    .expect("metal unchecked scatter_add silent OOB no-op");
+    assert_eq!(
+        device.download_owned(&oob_tbl).expect("dl oob tbl"),
+        vec![2.0_f32; 12]
+    );
+
+    let f16_unchecked_tbl = device
+        .upload(&[eunomia::F16::ZERO; 9])
+        .expect("upload f16 unchecked tbl");
+    ops.scatter_add_into_unchecked(
+        &device,
+        &f16_unchecked_tbl,
+        3,
+        3,
+        &f16_indices,
+        &f16_grad_out,
+        Some(1),
+    )
+    .expect("f16 scatter_add_into_unchecked");
+    assert_eq!(
+        device
+            .download_owned(&f16_unchecked_tbl)
+            .expect("dl f16 unchecked")
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        f16_grad_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }

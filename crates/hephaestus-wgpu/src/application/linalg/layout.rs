@@ -51,7 +51,15 @@ const _: () = assert!(core::mem::size_of::<GpuBatchedMatrixLayouts>() == 96);
 
 pub(crate) struct MatmulKernel<T>(PhantomData<T>);
 
+pub(crate) struct TiledMatmul64Kernel<T>(PhantomData<T>);
+
+pub(crate) struct TiledMatmul32Kernel<T>(PhantomData<T>);
+
 pub(crate) struct BatchedMatmulKernel<T>(PhantomData<T>);
+
+pub(crate) struct TiledBatchedMatmul64Kernel<T>(PhantomData<T>);
+
+pub(crate) struct TiledBatchedMatmul32Kernel<T>(PhantomData<T>);
 
 pub(crate) struct GemvTransposedVec8Kernel<T>(PhantomData<T>);
 

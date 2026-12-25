@@ -131,4 +131,51 @@ impl<T: Pod + Copy + AddAssign> EmbeddingOps<HostDevice, T> for HostEmbeddingOps
         }
         Ok(())
     }
+
+    fn scatter_add_into_unchecked(
+        &self,
+        _device: &HostDevice,
+        grad_table: &HostBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &HostBuffer<u32>,
+        grad_output: &HostBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        if grad_table.aliases(grad_output) || grad_table.aliases(indices) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "output buffer must not alias either input buffer".to_string(),
+            });
+        }
+
+        let index_cells = indices.read();
+        let grad_cells = grad_output.read();
+        let updates = validate_embedding_scatter_add_shape(
+            grad_table.read().len(),
+            num_embeddings,
+            embedding_dim,
+            index_cells.len(),
+            grad_cells.len(),
+        )?;
+        let padding_idx = validate_embedding_padding_idx(padding_idx, num_embeddings)?;
+        if updates == 0 || num_embeddings == 0 || embedding_dim == 0 {
+            return Ok(());
+        }
+
+        let mut table_cells = grad_table.write();
+        for row in 0..updates {
+            let Ok(index) = usize::try_from(index_cells[row]) else {
+                continue;
+            };
+            if index >= num_embeddings || padding_idx == Some(index) {
+                continue;
+            }
+            let table_base = index * embedding_dim;
+            let grad_base = row * embedding_dim;
+            for d in 0..embedding_dim {
+                table_cells[table_base + d] += grad_cells[grad_base + d];
+            }
+        }
+        Ok(())
+    }
 }

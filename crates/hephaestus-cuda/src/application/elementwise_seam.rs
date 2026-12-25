@@ -1,7 +1,7 @@
 use eunomia::Pod;
 use hephaestus_core::{
-    BinaryExpr, BlockWidth, CudaC, DialectScalar, ElementwiseOps, Result, StridedView,
-    TypedBinaryExpr, UnaryExpr,
+    BinaryExpr, BlockWidth, CudaC, DialectScalar, ElementwiseOps, HephaestusError, IdentityOp,
+    Result, StridedView, TypedBinaryExpr, UnaryExpr,
 };
 
 use crate::application::prepared_strided_elementwise::{
@@ -9,7 +9,9 @@ use crate::application::prepared_strided_elementwise::{
     prepare_binary_elementwise_strided_into, prepare_binary_elementwise_strided_typed_into,
     prepare_scalar_elementwise_strided_into, prepare_unary_elementwise_strided_into,
 };
-use crate::application::strided::StridedOperand;
+use crate::application::strided::{
+    StridedOperand, launch_binary_inplace_strided, map_layout_err, unary_strided_meta,
+};
 use crate::infrastructure::buffer::CudaBuffer;
 use crate::infrastructure::device::CudaDevice;
 
@@ -185,5 +187,95 @@ where
         prepared: &Self::PreparedTypedBinary<'_, N>,
     ) -> Result<()> {
         prepared.dispatch(device)
+    }
+
+    fn copy_strided_into<const N: usize>(
+        &self,
+        device: &CudaDevice,
+        src: StridedView<'_, CudaBuffer<T>, N>,
+        dst: StridedView<'_, CudaBuffer<T>, N>,
+    ) -> Result<()> {
+        const {
+            assert!(N <= crate::application::strided::MAX_STRIDED_RANK);
+        }
+        if !src.buffer.belongs_to(device) || !dst.buffer.belongs_to(device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA copy_strided_into buffer belongs to a different device".to_string(),
+            });
+        }
+        if dst.buffer.aliases(src.buffer) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "output buffer must not alias input buffer".to_string(),
+            });
+        }
+        if !dst.layout.is_injective().map_err(map_layout_err)? {
+            return Err(HephaestusError::DispatchFailed {
+                message: "output layout must be non-overlapping".to_string(),
+            });
+        }
+        let prepared = prepare_unary_elementwise_strided_into::<IdentityOp, T, N>(
+            device,
+            StridedOperand {
+                buffer: src.buffer,
+                layout: src.layout,
+            },
+            StridedOperand {
+                buffer: dst.buffer,
+                layout: dst.layout,
+            },
+            BlockWidth::DEFAULT,
+        )?;
+        prepared.dispatch(device)
+    }
+
+    fn binary_update_inplace_into<Op, const N: usize>(
+        &self,
+        device: &CudaDevice,
+        dst: StridedView<'_, CudaBuffer<T>, N>,
+        rhs: StridedView<'_, CudaBuffer<T>, N>,
+    ) -> Result<()>
+    where
+        Op: BinaryExpr<Self::Dialect>,
+    {
+        const {
+            assert!(N <= crate::application::strided::MAX_STRIDED_RANK);
+        }
+        if !dst.buffer.belongs_to(device) || !rhs.buffer.belongs_to(device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA binary_update_inplace_into buffer belongs to a different device"
+                    .to_string(),
+            });
+        }
+        if dst.buffer.aliases(rhs.buffer) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "destination buffer must not alias rhs buffer".to_string(),
+            });
+        }
+        if !dst.layout.is_injective().map_err(map_layout_err)? {
+            return Err(HephaestusError::DispatchFailed {
+                message: "output layout must be non-overlapping".to_string(),
+            });
+        }
+        let Some((meta, len)) = unary_strided_meta(
+            &StridedOperand {
+                buffer: rhs.buffer,
+                layout: rhs.layout,
+            },
+            &StridedOperand {
+                buffer: dst.buffer,
+                layout: dst.layout,
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        launch_binary_inplace_strided::<Op, T>(
+            device,
+            rhs.buffer,
+            dst.buffer,
+            meta,
+            BlockWidth::DEFAULT,
+            len,
+        )
     }
 }

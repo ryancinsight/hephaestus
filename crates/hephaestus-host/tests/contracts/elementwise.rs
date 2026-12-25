@@ -11,7 +11,9 @@ use hephaestus_conformance::{
     assert_k0_contract, assert_mish_contract, assert_sinc_contract, assert_softplus_contract,
     assert_typed_elementwise_contract,
 };
-use hephaestus_core::{AddOp, ComputeDevice, ElementwiseOps, ExpOp, PowOp, StridedView};
+use hephaestus_core::{
+    AddOp, ComputeDevice, ElementwiseOps, ExpOp, HephaestusError, MulOp, PowOp, StridedView,
+};
 use hephaestus_host::{HostDevice, HostElementwiseOps};
 use leto::Layout;
 
@@ -157,4 +159,81 @@ fn a_real_only_unary_operator_on_an_integer_scalar_is_the_typed_dispatch_failure
         )
         .expect_err("i32 has no real-valued unary application");
     assert!(format!("{error}").contains("ExpOp"));
+}
+
+#[test]
+fn host_copy_strided_and_binary_update_inplace_contracts() {
+    let device = HostDevice::new();
+    let ops = HostElementwiseOps;
+
+    // F16 copy_strided_into and binary_update_inplace_into (including outside preservation)
+    let h_dst = device
+        .upload(&[F16::from_f32(10.0); 6])
+        .expect("h_dst upload");
+    let h_src = device
+        .upload(&[F16::from_f32(2.0), F16::from_f32(3.0)])
+        .expect("h_src upload");
+    let src_l = Layout::c_contiguous([2]).expect("src_l");
+    let dst_l = Layout::try_new([2], [2], 1).expect("dst_l");
+    ops.copy_strided_into(
+        &device,
+        StridedView::new(&h_src, &src_l),
+        StridedView::new(&h_dst, &dst_l),
+    )
+    .expect("host F16 copy_strided_into");
+    ops.binary_update_inplace_into::<MulOp, 1>(
+        &device,
+        StridedView::new(&h_dst, &dst_l),
+        StridedView::new(&h_src, &src_l),
+    )
+    .expect("host F16 binary_update_inplace_into");
+    assert_eq!(
+        device
+            .download_owned(&h_dst)
+            .expect("dl")
+            .into_iter()
+            .map(F16::to_f32)
+            .collect::<Vec<_>>(),
+        vec![10.0, 4.0, 10.0, 9.0, 10.0, 10.0]
+    );
+
+    // i32 strided copy & RMW
+    let i_dst = device.upload(&[100_i32; 5]).expect("i_dst");
+    let i_src = device.upload(&[-5_i32, 7]).expect("i_src");
+    ops.copy_strided_into(
+        &device,
+        StridedView::new(&i_src, &src_l),
+        StridedView::new(&i_dst, &dst_l),
+    )
+    .expect("host i32 copy_strided_into");
+    ops.binary_update_inplace_into::<AddOp, 1>(
+        &device,
+        StridedView::new(&i_dst, &dst_l),
+        StridedView::new(&i_src, &src_l),
+    )
+    .expect("host i32 binary_update_inplace_into");
+    assert_eq!(
+        device.download_owned(&i_dst).expect("dl i_dst"),
+        vec![100, -10, 100, 14, 100]
+    );
+
+    // Aliasing and zero-stride dst rejections
+    assert!(matches!(
+        ops.copy_strided_into(
+            &device,
+            StridedView::new(&i_dst, &dst_l),
+            StridedView::new(&i_dst, &dst_l),
+        ),
+        Err(HephaestusError::DispatchFailed { .. })
+    ));
+    let zs = Layout::try_new([2, 2], [0, 1], 0).expect("zero stride");
+    let rhs_l = Layout::c_contiguous([2, 2]).expect("2x2");
+    assert!(matches!(
+        ops.binary_update_inplace_into::<AddOp, 2>(
+            &device,
+            StridedView::new(&i_dst, &zs),
+            StridedView::new(&i_src, &rhs_l),
+        ),
+        Err(HephaestusError::DispatchFailed { .. })
+    ));
 }

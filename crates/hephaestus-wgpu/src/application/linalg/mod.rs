@@ -19,6 +19,7 @@ mod identity;
 mod kron;
 mod layout;
 mod matmul;
+mod matmul_tiled;
 mod matpow;
 mod ops;
 mod properties;

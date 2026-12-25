@@ -157,6 +157,15 @@ mod retained_reduction_contracts;
 #[path = "roll_contracts.rs"]
 mod roll_contracts;
 
+#[path = "rmw_and_scatter_unchecked_contracts.rs"]
+mod rmw_and_scatter_unchecked_contracts;
+
+#[path = "tiled_gemm_and_cache_contracts.rs"]
+mod tiled_gemm_and_cache_contracts;
+
+#[path = "challenger_cycle11_contracts.rs"]
+mod challenger_cycle11_contracts;
+
 #[path = "scan_contracts.rs"]
 mod scan_contracts;
 
