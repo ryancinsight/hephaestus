@@ -121,6 +121,14 @@ impl MetalDevice {
     pub fn drain_storage_pool(&self) {
         self.inner.drain_storage_pool();
     }
+
+    /// Selectively evict cached dynamic-offset bind groups referencing any
+    /// buffer in `buffers`, releasing their retained GPU handles without
+    /// clearing unrelated hot entries.
+    #[inline]
+    pub fn evict_bind_group_cache_buffers(&self, buffers: &[&hephaestus_wgpu::wgpu::Buffer]) {
+        self.inner.evict_bind_group_cache_buffers(buffers);
+    }
 }
 
 impl ComputeDevice for MetalDevice {

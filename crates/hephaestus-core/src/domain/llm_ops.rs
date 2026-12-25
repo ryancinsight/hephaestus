@@ -524,7 +524,37 @@ pub struct Q4Group64Packed {
     pub scales_biases: Vec<u32>,
 }
 
-/// Device-neutral affine 4-bit group-64 quantized matrix multiplication seam.
+/// Number of weights sharing a single `(scale, bias)` half-precision pair in
+/// [`Q8Group64Packed`] affine 8-bit quantization (`8.50` bits/weight).
+pub const Q8_GROUP_SIZE: usize = 64;
+
+/// Number of unsigned 8-bit weights packed little-endian per `u32` word.
+pub const Q8_WEIGHTS_PER_U32: usize = 4;
+
+/// Host-side affine 8-bit group-64 quantized weight matrix `[n, k]` (`k % 64 == 0`).
+///
+/// Each group of 64 consecutive weights along `k` is encoded as:
+/// - 16 `u32` words in `q_weights` (4 unsigned 8-bit values `q in 0..=255` per `u32`,
+///   lane `j` in bits `(8 * j)..(8 * j + 8)`), and
+/// - 1 `u32` word in `scales_biases` packing `(scale: F16, bias: F16)` in
+///   `(low 16 bits, high 16 bits)` matching WGSL `unpack2x16float`.
+///
+/// Dequantization reconstructs `w = f32(q) * scale + bias`, offering `256×` lower
+/// quantization variance than [`Q4Group64Packed`] at `8.50` bits/weight (`1.88×`
+/// smaller than `F16`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q8Group64Packed {
+    /// Number of output rows `N`.
+    pub n: usize,
+    /// Number of input columns `K` (multiple of [`Q8_GROUP_SIZE`]).
+    pub k: usize,
+    /// Packed 8-bit weights of length `n * (k / 4)`.
+    pub q_weights: Vec<u32>,
+    /// Packed `(scale_f16, bias_f16)` pairs of length `n * (k / 64)`.
+    pub scales_biases: Vec<u32>,
+}
+
+/// Device-neutral affine 4-bit and 8-bit group-64 quantized matrix multiplication seam.
 ///
 /// Computes `out[m, n] = sum_{k=0}^{K-1} a[m, k] * dequant(W[n, k])` with `f32`
 /// accumulation for `f32` and `eunomia::F16` activations.
@@ -577,6 +607,67 @@ pub trait QuantizedMatmulOps<D: ComputeDevice, T: Pod> {
         Err(HephaestusError::Unsupported {
             message: format!(
                 "{} does not implement q4_gate_up_swiglu_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute `out = a @ dequant_q8(q_weights, scales_biases)^T` where `a` has
+    /// shape `[m, k]`, `W` has logical shape `[n, k]` (`k % 64 == 0`), and `out`
+    /// has shape `[m, n]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `k` is not a
+    /// multiple of 64, buffer lengths mismatch, or `out` aliases `a`;
+    /// [`HephaestusError::Unsupported`] when a backend does not override this
+    /// method.
+    #[allow(clippy::too_many_arguments)]
+    fn q8_matmul_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _q_weights: &D::Buffer<u32>,
+        _scales_biases: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q8_matmul_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute fused 8-bit group-64 SwiGLU MLP projection:
+    /// `out[m, n] = silu((a @ W_gate^T)[m, n]) * (a @ W_up^T)[m, n]`
+    /// in a single dispatch without materializing intermediate `[m, n]` buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on shape mismatch or
+    /// aliasing; [`HephaestusError::Unsupported`] when a backend does not
+    /// override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn q8_gate_up_swiglu_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _gate_q: &D::Buffer<u32>,
+        _gate_sb: &D::Buffer<u32>,
+        _up_q: &D::Buffer<u32>,
+        _up_sb: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q8_gate_up_swiglu_into",
                 core::any::type_name::<Self>()
             ),
         })
@@ -1746,6 +1837,244 @@ pub fn dequantize_q4_group64_f32(
                     #[allow(clippy::cast_precision_loss)]
                     let val = (q as f32).mul_add(scale, bias);
                     out[out_base + w_idx * Q4_WEIGHTS_PER_U32 + nib] = val;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate [`QuantizedMatmulOps::q8_matmul_into`] shapes and buffer lengths.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`, any
+/// product overflows `usize`, or any buffer length mismatches `(m, n, k)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_q8_matmul_shapes(
+    a_len: usize,
+    q_len: usize,
+    sb_len: usize,
+    out_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if !k.is_multiple_of(Q8_GROUP_SIZE) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("q8_matmul requires k to be a multiple of {Q8_GROUP_SIZE}, got k={k}"),
+        });
+    }
+    let expected_a = m
+        .checked_mul(k)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "q8_matmul m * k overflows usize".to_string(),
+        })?;
+    let expected_q = n.checked_mul(k / Q8_WEIGHTS_PER_U32).ok_or_else(|| {
+        HephaestusError::InvalidConfiguration {
+            message: "q8_matmul n * (k / 4) overflows usize".to_string(),
+        }
+    })?;
+    let expected_sb =
+        n.checked_mul(k / Q8_GROUP_SIZE)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "q8_matmul n * (k / 64) overflows usize".to_string(),
+            })?;
+    let expected_out = m
+        .checked_mul(n)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "q8_matmul m * n overflows usize".to_string(),
+        })?;
+    if a_len != expected_a
+        || q_len != expected_q
+        || sb_len != expected_sb
+        || out_len != expected_out
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "q8_matmul buffer mismatch for m={m}, n={n}, k={k}: \
+                 a={a_len} (exp {expected_a}), q={q_len} (exp {expected_q}), \
+                 sb={sb_len} (exp {expected_sb}), out={out_len} (exp {expected_out})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate [`QuantizedMatmulOps::q8_gate_up_swiglu_into`] shapes and buffer lengths.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`, any
+/// product overflows `usize`, or any buffer length mismatches `(m, n, k)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_q8_gate_up_swiglu_shapes(
+    a_len: usize,
+    gate_q_len: usize,
+    gate_sb_len: usize,
+    up_q_len: usize,
+    up_sb_len: usize,
+    out_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    validate_q8_matmul_shapes(a_len, gate_q_len, gate_sb_len, out_len, m, n, k)?;
+    validate_q8_matmul_shapes(a_len, up_q_len, up_sb_len, out_len, m, n, k)
+}
+
+/// Quantize a row-major `[n, k]` `f32` weight matrix into affine 8-bit group-64
+/// packed representation (`k % 64 == 0`).
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`,
+/// `weights.len() != n * k`, or any weight is non-finite or overflows `F16`
+/// group scale/bias.
+pub fn quantize_q8_group64_f32(weights: &[f32], n: usize, k: usize) -> Result<Q8Group64Packed> {
+    if !k.is_multiple_of(Q8_GROUP_SIZE) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quantize_q8_group64 requires k to be a multiple of {Q8_GROUP_SIZE}, got k={k}"
+            ),
+        });
+    }
+    let total = n
+        .checked_mul(k)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quantize_q8_group64 n * k overflows usize".to_string(),
+        })?;
+    if weights.len() != total {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quantize_q8_group64 length mismatch: expected {total}, got {}",
+                weights.len()
+            ),
+        });
+    }
+    let groups_per_row = k / Q8_GROUP_SIZE;
+    let words_per_row = k / Q8_WEIGHTS_PER_U32;
+    let mut q_weights = vec![0_u32; n * words_per_row];
+    let mut scales_biases = vec![0_u32; n * groups_per_row];
+
+    for row in 0..n {
+        let row_slice = &weights[row * k..(row + 1) * k];
+        for g in 0..groups_per_row {
+            let group = &row_slice[g * Q8_GROUP_SIZE..(g + 1) * Q8_GROUP_SIZE];
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &w in group {
+                if !w.is_finite() {
+                    return Err(HephaestusError::InvalidConfiguration {
+                        message: format!(
+                            "quantize_q8_group64 encountered non-finite weight {w} at row={row}, group={g}"
+                        ),
+                    });
+                }
+                if w < min_v {
+                    min_v = w;
+                }
+                if w > max_v {
+                    max_v = w;
+                }
+            }
+            let bias_h = F16::from_f32(min_v);
+            let bias = bias_h.to_f32();
+            if !bias.is_finite() {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "quantize_q8_group64 weight minimum {min_v} overflows F16 bias at row={row}, group={g}"
+                    ),
+                });
+            }
+            let span = (max_v - bias).max(0.0);
+            let scale_h = F16::from_f32(span / 255.0);
+            let scale = scale_h.to_f32();
+            if !scale.is_finite() {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "quantize_q8_group64 group span {span} overflows F16 scale at row={row}, group={g}"
+                    ),
+                });
+            }
+            scales_biases[row * groups_per_row + g] =
+                u32::from(scale_h.to_bits()) | (u32::from(bias_h.to_bits()) << 16);
+
+            let inv_scale = if scale > 0.0 && scale.is_finite() {
+                1.0 / scale
+            } else {
+                0.0
+            };
+            let q_base = row * words_per_row + g * (Q8_GROUP_SIZE / Q8_WEIGHTS_PER_U32);
+            for w_idx in 0..(Q8_GROUP_SIZE / Q8_WEIGHTS_PER_U32) {
+                let mut packed = 0_u32;
+                for lane in 0..Q8_WEIGHTS_PER_U32 {
+                    let val = group[w_idx * Q8_WEIGHTS_PER_U32 + lane];
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let q = if inv_scale > 0.0 {
+                        ((val - bias) * inv_scale).round().clamp(0.0, 255.0) as u32
+                    } else {
+                        0_u32
+                    };
+                    packed |= (q & 0xFF) << (lane * 8);
+                }
+                q_weights[q_base + w_idx] = packed;
+            }
+        }
+    }
+
+    Ok(Q8Group64Packed {
+        n,
+        k,
+        q_weights,
+        scales_biases,
+    })
+}
+
+/// Quantize a row-major `[n, k]` `F16` weight matrix into affine 8-bit group-64
+/// packed representation (`k % 64 == 0`).
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`,
+/// `weights.len() != n * k`, or any weight is non-finite.
+pub fn quantize_q8_group64_f16(weights: &[F16], n: usize, k: usize) -> Result<Q8Group64Packed> {
+    let widened: Vec<f32> = weights.iter().map(|&v| v.to_f32()).collect();
+    quantize_q8_group64_f32(&widened, n, k)
+}
+
+/// Dequantize affine 8-bit group-64 buffers back into a row-major `[n, k]` `f32`
+/// weight matrix.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid shape or length.
+pub fn dequantize_q8_group64_f32(
+    q_weights: &[u32],
+    scales_biases: &[u32],
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    validate_q8_matmul_shapes(0, q_weights.len(), scales_biases.len(), 0, 0, n, k)?;
+    let groups_per_row = k / Q8_GROUP_SIZE;
+    let words_per_row = k / Q8_WEIGHTS_PER_U32;
+    let mut out = vec![0.0_f32; n * k];
+    for row in 0..n {
+        for g in 0..groups_per_row {
+            let sb = scales_biases[row * groups_per_row + g];
+            #[allow(clippy::cast_possible_truncation)]
+            let scale = F16::from_bits((sb & 0xFFFF) as u16).to_f32();
+            #[allow(clippy::cast_possible_truncation)]
+            let bias = F16::from_bits((sb >> 16) as u16).to_f32();
+            let q_base = row * words_per_row + g * (Q8_GROUP_SIZE / Q8_WEIGHTS_PER_U32);
+            let out_base = row * k + g * Q8_GROUP_SIZE;
+            for w_idx in 0..(Q8_GROUP_SIZE / Q8_WEIGHTS_PER_U32) {
+                let packed = q_weights[q_base + w_idx];
+                for lane in 0..Q8_WEIGHTS_PER_U32 {
+                    let q = (packed >> (lane * 8)) & 0xFF;
+                    #[allow(clippy::cast_precision_loss)]
+                    let val = (q as f32).mul_add(scale, bias);
+                    out[out_base + w_idx * Q8_WEIGHTS_PER_U32 + lane] = val;
                 }
             }
         }

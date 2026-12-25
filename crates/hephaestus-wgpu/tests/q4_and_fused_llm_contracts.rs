@@ -8,9 +8,10 @@ use std::time::Instant;
 use eunomia::{F16, Pod};
 use hephaestus_core::{
     ArgReduceOps, ComputeDevice, DeviceBuffer, DeviceFeature, FlashAttentionDecodeOps,
-    FlashDecodeConfig, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, QkNormRopeKvWriteConfig,
-    QuantizedMatmulOps, RmsNormOps, RotaryEmbeddingOps, StridedView, dequantize_q4_group64_f32,
-    quantize_q4_group64_f32,
+    FlashDecodeConfig, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
+    QkNormRopeKvWriteConfig, QuantizedMatmulOps, RmsNormOps, RotaryEmbeddingOps, StridedView,
+    dequantize_q4_group64_f32, dequantize_q8_group64_f32, quantize_q4_group64_f32,
+    quantize_q8_group64_f32,
 };
 use hephaestus_wgpu::{
     StridedOperand, WgpuArgReduceOps, WgpuBuffer, WgpuDevice, WgpuFlashAttentionDecodeOps,
@@ -1631,4 +1632,485 @@ fn flash_decode_vec4_4sg_paged_two_tier_and_multi_query_match_reference_f32_and_
             .is_err(),
         "q_out aliasing q_norm_weight must error"
     );
+}
+
+#[test]
+fn q8_matmul_and_gate_up_swiglu_f32_and_f16_match_host_across_m_tiles() {
+    let Some(gpu) = acquire_metal_or_default() else {
+        return;
+    };
+    let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
+
+    for &(m, n, k) in &[
+        (1, 32, 64),
+        (2, 67, 128),
+        (4, 128, 256),
+        (5, 73, 192),
+        (8, 96, 1024),
+    ] {
+        let a_f32: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let w_gate_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 43 + 11) % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let w_up_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 61 + 5) % 89) as f32 - 44.0) * 0.015)
+            .collect();
+
+        let q8g = quantize_q8_group64_f32(&w_gate_f32, n, k).expect("quantize q8 gate");
+        let q8u = quantize_q8_group64_f32(&w_up_f32, n, k).expect("quantize q8 up");
+        let deq8 = dequantize_q8_group64_f32(&q8g.q_weights, &q8g.scales_biases, n, k)
+            .expect("dequantize q8 gate");
+        let q4g = quantize_q4_group64_f32(&w_gate_f32, n, k).expect("quantize q4 gate");
+        let deq4 = dequantize_q4_group64_f32(&q4g.q_weights, &q4g.scales_biases, n, k)
+            .expect("dequantize q4 gate");
+
+        let rmse8 = (w_gate_f32
+            .iter()
+            .zip(&deq8)
+            .map(|(&a, &b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / (w_gate_f32.len() as f64))
+            .sqrt();
+        let rmse4 = (w_gate_f32
+            .iter()
+            .zip(&deq4)
+            .map(|(&a, &b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / (w_gate_f32.len() as f64))
+            .sqrt();
+        assert!(
+            rmse8 * 10.0 < rmse4,
+            "Q8 RMSE ({rmse8:.6}) must be >10x smaller than Q4 RMSE ({rmse4:.6})"
+        );
+
+        let deq8_u = dequantize_q8_group64_f32(&q8u.q_weights, &q8u.scales_biases, n, k)
+            .expect("dequantize q8 up");
+        let mut ref_mm = vec![0.0_f32; m * n];
+        let mut ref_sw = vec![0.0_f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut g_acc = 0.0_f64;
+                let mut u_acc = 0.0_f64;
+                for kk in 0..k {
+                    let av = f64::from(a_f32[r * k + kk]);
+                    g_acc += av * f64::from(deq8[c * k + kk]);
+                    u_acc += av * f64::from(deq8_u[c * k + kk]);
+                }
+                ref_mm[r * n + c] = g_acc as f32;
+                let silu_g = g_acc / (1.0 + (-g_acc).exp());
+                ref_sw[r * n + c] = (silu_g * u_acc) as f32;
+            }
+        }
+
+        let ga = gpu.upload(&a_f32).expect("gpu a");
+        let ggq = gpu.upload(&q8g.q_weights).expect("gpu gq");
+        let ggsb = gpu.upload(&q8g.scales_biases).expect("gpu gsb");
+        let guq = gpu.upload(&q8u.q_weights).expect("gpu uq");
+        let gusb = gpu.upload(&q8u.scales_biases).expect("gpu usb");
+        let g_mm = gpu.alloc_uninitialized::<f32>(m * n).expect("gpu mm");
+        let g_sw = gpu.alloc_uninitialized::<f32>(m * n).expect("gpu sw");
+        gpu.with_batch(|dev| {
+            WgpuQuantizedMatmulOps.q8_matmul_into(dev, &ga, &ggq, &ggsb, &g_mm, m, n, k)?;
+            WgpuQuantizedMatmulOps
+                .q8_gate_up_swiglu_into(dev, &ga, &ggq, &ggsb, &guq, &gusb, &g_sw, m, n, k)
+        })
+        .expect("gpu q8 f32");
+        assert_close_f32(
+            &dl(&gpu, &g_mm),
+            &ref_mm,
+            2e-4,
+            &format!("q8_matmul_f32_{m}x{n}x{k}"),
+        );
+        assert_close_f32(
+            &dl(&gpu, &g_sw),
+            &ref_sw,
+            2e-4,
+            &format!("q8_swiglu_f32_{m}x{n}x{k}"),
+        );
+
+        if has_f16 {
+            let a_f16: Vec<F16> = a_f32.iter().map(|&x| F16::from_f32(x)).collect();
+            let ga16 = gpu.upload(&a_f16).expect("gpu a16");
+            let g_mm16 = gpu.alloc_uninitialized::<F16>(m * n).expect("gpu mm16");
+            let g_sw16 = gpu.alloc_uninitialized::<F16>(m * n).expect("gpu sw16");
+            gpu.with_batch(|dev| {
+                WgpuQuantizedMatmulOps.q8_matmul_into(dev, &ga16, &ggq, &ggsb, &g_mm16, m, n, k)?;
+                WgpuQuantizedMatmulOps
+                    .q8_gate_up_swiglu_into(dev, &ga16, &ggq, &ggsb, &guq, &gusb, &g_sw16, m, n, k)
+            })
+            .expect("gpu q8 f16");
+            assert_close_f32(
+                &dl_f16_as_f32(&gpu, &g_mm16),
+                &ref_mm,
+                1.5e-2,
+                &format!("q8_matmul_f16_{m}x{n}x{k}"),
+            );
+            assert_close_f32(
+                &dl_f16_as_f32(&gpu, &g_sw16),
+                &ref_sw,
+                1.5e-2,
+                &format!("q8_swiglu_f16_{m}x{n}x{k}"),
+            );
+        }
+    }
+
+    assert!(quantize_q8_group64_f32(&[0.0; 32], 1, 32).is_err());
+    let mut overflow_w = vec![0.0_f32; 64];
+    overflow_w[0] = 1.0e30;
+    assert!(quantize_q8_group64_f32(&overflow_w, 1, 64).is_err());
+    let ga = gpu.upload(&[0.0_f32; 64]).expect("a");
+    let gq = gpu.upload(&[0_u32; 16]).expect("q");
+    let gsb = gpu.upload(&[0_u32; 1]).expect("sb");
+    assert!(
+        WgpuQuantizedMatmulOps
+            .q8_matmul_into(&gpu, &ga, &gq, &gsb, &ga, 1, 1, 64)
+            .is_err(),
+        "q8_matmul aliasing a==out must error"
+    );
+}
+
+#[test]
+fn public_evict_bind_group_cache_buffers_selectively_releases_only_target_entries() {
+    let Some(gpu) = acquire_metal_or_default() else {
+        return;
+    };
+    gpu.clear_bind_group_cache();
+
+    let (m, n, k) = (1, 16, 64);
+    let q8 = quantize_q8_group64_f32(&vec![0.1_f32; n * k], n, k).expect("q8");
+    let a1 = gpu.upload(&vec![1.0_f32; m * k]).expect("a1");
+    let a2 = gpu.upload(&vec![2.0_f32; m * k]).expect("a2");
+    let qw = gpu.upload(&q8.q_weights).expect("qw");
+    let sb = gpu.upload(&q8.scales_biases).expect("sb");
+    let o1 = gpu.alloc_uninitialized::<f32>(m * n).expect("o1");
+    let o2 = gpu.alloc_uninitialized::<f32>(m * n).expect("o2");
+
+    gpu.with_batch(|dev| {
+        WgpuQuantizedMatmulOps.q8_matmul_into(dev, &a1, &qw, &sb, &o1, m, n, k)?;
+        WgpuQuantizedMatmulOps.q8_matmul_into(dev, &a2, &qw, &sb, &o2, m, n, k)
+    })
+    .expect("warm two bind groups");
+
+    let before = gpu.bind_group_cache_stats();
+    assert!(before.entries >= 2, "expected >=2 entries, got {before:?}");
+
+    // Evict only buffers belonging to the first dispatch (a1, o1).
+    gpu.evict_bind_group_cache_buffers(&[a1.raw(), o1.raw()]);
+    let after_evict = gpu.bind_group_cache_stats();
+    assert_eq!(
+        after_evict.entries,
+        before.entries - 1,
+        "selective eviction must remove only the 1 bind group referencing a1/o1: before={before:?} after={after_evict:?}"
+    );
+
+    // Re-running dispatch #2 (a2, o2) must be a 100% cache hit!
+    gpu.with_batch(|dev| WgpuQuantizedMatmulOps.q8_matmul_into(dev, &a2, &qw, &sb, &o2, m, n, k))
+        .expect("re-run dispatch 2");
+    let after_hit = gpu.bind_group_cache_stats();
+    assert_eq!(
+        after_hit.misses, after_evict.misses,
+        "unaffected entry (a2/o2) must remain hot after selective eviction"
+    );
+    assert_eq!(after_hit.hits, after_evict.hits + 1);
+}
+
+#[test]
+#[ignore = "live Apple Silicon M4 Max 28-layer Qwen3-0.6B Q8Group64 fused decode benchmark"]
+fn bench_qwen3_0_6b_q8_fused_decode_m4_max() {
+    let Some(gpu) = acquire_metal_or_default() else {
+        eprintln!("No Metal/WGPU device available");
+        return;
+    };
+    if !gpu.supports_device_feature(DeviceFeature::ShaderF16) {
+        eprintln!("Skipping: ShaderF16 not supported");
+        return;
+    }
+
+    let layers = 28usize;
+    let d = 1024usize;
+    let inter = 3072usize;
+    let n_q = 16usize;
+    let n_kv = 8usize;
+    let d_head = 128usize;
+    let q_dim = n_q * d_head;
+    let kv_dim = n_kv * d_head;
+    let qkv_dim = q_dim + 2 * kv_dim;
+    let vocab = 151_936usize;
+    let kv_stride = 512usize;
+    let kv_len = 256usize;
+    let max_m = 8usize;
+
+    let make_q8 = |n: usize, k: usize| -> (WgpuBuffer<u32>, WgpuBuffer<u32>) {
+        let qw = vec![0x80_7F_81_7E_u32; n * (k / Q8_WEIGHTS_PER_U32)];
+        let sb_word = u32::from(F16::from_f32(0.002).to_bits())
+            | (u32::from(F16::from_f32(-0.25).to_bits()) << 16);
+        let sb = vec![sb_word; n * (k / Q8_GROUP_SIZE)];
+        (
+            gpu.upload(&qw).expect("upload qw"),
+            gpu.upload(&sb).expect("upload sb"),
+        )
+    };
+
+    struct Q8Layer {
+        in_norm: WgpuBuffer<F16>,
+        post_norm: WgpuBuffer<F16>,
+        q_norm: WgpuBuffer<F16>,
+        k_norm: WgpuBuffer<F16>,
+        qkv_q: WgpuBuffer<u32>,
+        qkv_sb: WgpuBuffer<u32>,
+        o_q: WgpuBuffer<u32>,
+        o_sb: WgpuBuffer<u32>,
+        gate_q: WgpuBuffer<u32>,
+        gate_sb: WgpuBuffer<u32>,
+        up_q: WgpuBuffer<u32>,
+        up_sb: WgpuBuffer<u32>,
+        down_q: WgpuBuffer<u32>,
+        down_sb: WgpuBuffer<u32>,
+        k_cache: WgpuBuffer<F16>,
+        v_cache: WgpuBuffer<F16>,
+    }
+
+    let ones_d = vec![F16::from_f32(1.0); d];
+    let ones_h = vec![F16::from_f32(1.0); d_head];
+    let mut model_layers = Vec::with_capacity(layers);
+    for _ in 0..layers {
+        let (qkv_q, qkv_sb) = make_q8(qkv_dim, d);
+        let (o_q, o_sb) = make_q8(d, q_dim);
+        let (gate_q, gate_sb) = make_q8(inter, d);
+        let (up_q, up_sb) = make_q8(inter, d);
+        let (down_q, down_sb) = make_q8(d, inter);
+        model_layers.push(Q8Layer {
+            in_norm: gpu.upload(&ones_d).expect("in_norm"),
+            post_norm: gpu.upload(&ones_d).expect("post_norm"),
+            q_norm: gpu.upload(&ones_h).expect("q_norm"),
+            k_norm: gpu.upload(&ones_h).expect("k_norm"),
+            qkv_q,
+            qkv_sb,
+            o_q,
+            o_sb,
+            gate_q,
+            gate_sb,
+            up_q,
+            up_sb,
+            down_q,
+            down_sb,
+            k_cache: gpu
+                .alloc_zeroed::<F16>(n_kv * kv_stride * d_head)
+                .expect("k"),
+            v_cache: gpu
+                .alloc_zeroed::<F16>(n_kv * kv_stride * d_head)
+                .expect("v"),
+        });
+    }
+    let final_norm = gpu.upload(&ones_d).expect("final_norm");
+    let (lm_q, lm_sb) = make_q8(vocab, d);
+    let cos = gpu
+        .upload(&vec![F16::from_f32(1.0); kv_stride * (d_head / 2)])
+        .expect("cos");
+    let sin = gpu
+        .upload(&vec![F16::from_f32(0.0); kv_stride * (d_head / 2)])
+        .expect("sin");
+
+    let q8_bytes =
+        (layers * (qkv_dim * d + d * q_dim + 2 * inter * d + d * inter) + vocab * d) * 17 / 16;
+    eprintln!(
+        "\n=== Qwen3-0.6B Q8Group64 Fused Decode Benchmark (28L, d={d}, inter={inter}, V={vocab}, q8_weights={:.1} MB, 8.50 bpw) ===",
+        q8_bytes as f64 / 1e6
+    );
+
+    let scale = 1.0_f32 / (d_head as f32).sqrt();
+    for &m in &[1usize, 4, 8] {
+        assert!(m <= max_m);
+        let h_buf = gpu.upload(&vec![F16::from_f32(0.05); m * d]).expect("h");
+        let normed_buf = gpu.alloc_uninitialized::<F16>(m * d).expect("normed");
+        let qkv_buf = gpu.alloc_uninitialized::<F16>(m * qkv_dim).expect("qkv");
+        let q_rot_buf = gpu.alloc_uninitialized::<F16>(m * q_dim).expect("q_rot");
+        let attn_buf = gpu.alloc_uninitialized::<F16>(m * q_dim).expect("attn");
+        let proj_buf = gpu.alloc_uninitialized::<F16>(m * d).expect("proj");
+        let mlp_buf = gpu.alloc_uninitialized::<F16>(m * inter).expect("mlp");
+        let logits_buf = gpu.alloc_uninitialized::<F16>(m * vocab).expect("logits");
+        let argmax_buf = gpu.alloc_uninitialized::<u32>(m).expect("argmax");
+        let logits_layout = Layout::c_contiguous([m, vocab]).expect("logits layout");
+        let argmax_layout = Layout::c_contiguous([m, 1]).expect("argmax layout");
+
+        let run_step = |step_i: usize| -> hephaestus_core::Result<()> {
+            let pos = (kv_len - m) + (step_i % 64);
+            gpu.with_batch(|dev| {
+                WgpuRmsNormOps.rms_norm_into(
+                    dev,
+                    &h_buf,
+                    &model_layers[0].in_norm,
+                    &normed_buf,
+                    m,
+                    d,
+                    1e-6,
+                )?;
+                for (li, layer) in model_layers.iter().enumerate() {
+                    WgpuQuantizedMatmulOps.q8_matmul_into(
+                        dev,
+                        &normed_buf,
+                        &layer.qkv_q,
+                        &layer.qkv_sb,
+                        &qkv_buf,
+                        m,
+                        qkv_dim,
+                        d,
+                    )?;
+                    WgpuRotaryEmbeddingOps.qk_norm_rope_kv_write_into(
+                        dev,
+                        &qkv_buf,
+                        &layer.q_norm,
+                        &layer.k_norm,
+                        &cos,
+                        &sin,
+                        &q_rot_buf,
+                        &layer.k_cache,
+                        &layer.v_cache,
+                        QkNormRopeKvWriteConfig {
+                            batch: 1,
+                            seq_len: m,
+                            n_q,
+                            n_kv,
+                            d_head,
+                            pos_offset: pos,
+                            kv_stride,
+                            kv_write_offset: pos,
+                            eps: 1e-6,
+                            apply_qk_norm: true,
+                        },
+                    )?;
+                    let fd_cfg = FlashDecodeConfig {
+                        batch: 1,
+                        n_q,
+                        n_kv,
+                        d_head,
+                        kv_stride,
+                        kv_len: pos + m,
+                        scale,
+                        window_size: None,
+                        num_sink_tokens: 0,
+                    };
+                    if m == 1 {
+                        WgpuFlashAttentionDecodeOps.flash_decode_into(
+                            dev,
+                            &q_rot_buf,
+                            &layer.k_cache,
+                            &layer.v_cache,
+                            &attn_buf,
+                            fd_cfg,
+                        )?;
+                    } else {
+                        WgpuFlashAttentionDecodeOps.flash_decode_multi_query_into(
+                            dev,
+                            &q_rot_buf,
+                            &layer.k_cache,
+                            &layer.v_cache,
+                            &attn_buf,
+                            fd_cfg,
+                            m,
+                        )?;
+                    }
+                    WgpuQuantizedMatmulOps.q8_matmul_into(
+                        dev,
+                        &attn_buf,
+                        &layer.o_q,
+                        &layer.o_sb,
+                        &proj_buf,
+                        m,
+                        d,
+                        q_dim,
+                    )?;
+                    WgpuRmsNormOps.rms_norm_residual_into(
+                        dev,
+                        &h_buf,
+                        &proj_buf,
+                        &layer.post_norm,
+                        &h_buf,
+                        &normed_buf,
+                        m,
+                        d,
+                        1e-6,
+                    )?;
+                    WgpuQuantizedMatmulOps.q8_gate_up_swiglu_into(
+                        dev,
+                        &normed_buf,
+                        &layer.gate_q,
+                        &layer.gate_sb,
+                        &layer.up_q,
+                        &layer.up_sb,
+                        &mlp_buf,
+                        m,
+                        inter,
+                        d,
+                    )?;
+                    WgpuQuantizedMatmulOps.q8_matmul_into(
+                        dev,
+                        &mlp_buf,
+                        &layer.down_q,
+                        &layer.down_sb,
+                        &proj_buf,
+                        m,
+                        d,
+                        inter,
+                    )?;
+                    let next_norm = if li + 1 < layers {
+                        &model_layers[li + 1].in_norm
+                    } else {
+                        &final_norm
+                    };
+                    WgpuRmsNormOps.rms_norm_residual_into(
+                        dev,
+                        &h_buf,
+                        &proj_buf,
+                        next_norm,
+                        &h_buf,
+                        &normed_buf,
+                        m,
+                        d,
+                        1e-6,
+                    )?;
+                }
+                WgpuQuantizedMatmulOps.q8_matmul_into(
+                    dev,
+                    &normed_buf,
+                    &lm_q,
+                    &lm_sb,
+                    &logits_buf,
+                    m,
+                    vocab,
+                    d,
+                )?;
+                WgpuArgReduceOps.argmax_axis_into(
+                    dev,
+                    StridedView::new(&logits_buf, &logits_layout),
+                    1,
+                    StridedView::new(&argmax_buf, &argmax_layout),
+                )
+            })
+        };
+
+        for w in 0..5 {
+            run_step(w).expect("warmup");
+        }
+        gpu.synchronize().expect("sync warmup");
+        let bg_before = gpu.bind_group_cache_stats();
+        let iters = 64usize;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            run_step(i).expect("timed");
+        }
+        gpu.synchronize().expect("sync timed");
+        let elapsed = t0.elapsed().as_secs_f64();
+        let bg_after = gpu.bind_group_cache_stats();
+        let step_ms = elapsed * 1000.0 / (iters as f64);
+        let tok_s = (iters * m) as f64 / elapsed;
+        let eff_gb_s = (q8_bytes as f64 * iters as f64) / elapsed / 1e9;
+        eprintln!(
+            "  Q8Group64 M={m}: {step_ms:.3} ms/step => {tok_s:.1} tok/s (eff_bw={eff_gb_s:.1} GB/s, bg_hits=+{}/misses=+{})",
+            bg_after.hits - bg_before.hits,
+            bg_after.misses - bg_before.misses,
+        );
+    }
 }
