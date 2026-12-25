@@ -1020,6 +1020,15 @@ fn dispatch_rms_norm_residual<T: DialectScalar<Wgsl> + Pod>(
         return Ok(());
     }
     let in_place_sum = alias_x || alias_res;
+    let required_storage = if in_place_sum { 4 } else { 5 };
+    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    if max_storage < required_storage {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "rms_norm_residual requires max_storage_buffers_per_shader_stage >= {required_storage}, device has {max_storage}"
+            ),
+        });
+    }
     let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
     let use_vec4 = hidden.is_multiple_of(4)
         && x.raw().size().is_multiple_of(vec4_bytes)
@@ -1306,6 +1315,14 @@ fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
     }
     if cfg.batch == 0 || cfg.seq_len == 0 || cfg.d_head == 0 || (cfg.n_q == 0 && cfg.n_kv == 0) {
         return Ok(());
+    }
+    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    if max_storage < 8 {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "qk_norm_rope_kv_write requires max_storage_buffers_per_shader_stage >= 8, device has {max_storage}"
+            ),
+        });
     }
     let total_heads = cfg.n_q + 2 * cfg.n_kv;
     let wg_x = to_u32(total_heads, "qk_norm_rope_kv_write workgroups_x")?;

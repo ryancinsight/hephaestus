@@ -232,6 +232,56 @@ macro_rules! impl_metal_llm_ops {
                         k,
                     )
                 }
+
+                fn q8_matmul_into(
+                    &self,
+                    device: &MetalDevice,
+                    a: &MetalBuffer<$ty>,
+                    q_weights: &MetalBuffer<u32>,
+                    scales_biases: &MetalBuffer<u32>,
+                    out: &MetalBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    self.inner.q8_matmul_into(
+                        device.wgpu_device(),
+                        &a.inner,
+                        &q_weights.inner,
+                        &scales_biases.inner,
+                        &out.inner,
+                        m,
+                        n,
+                        k,
+                    )
+                }
+
+                fn q8_gate_up_swiglu_into(
+                    &self,
+                    device: &MetalDevice,
+                    a: &MetalBuffer<$ty>,
+                    gate_q: &MetalBuffer<u32>,
+                    gate_sb: &MetalBuffer<u32>,
+                    up_q: &MetalBuffer<u32>,
+                    up_sb: &MetalBuffer<u32>,
+                    out: &MetalBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    self.inner.q8_gate_up_swiglu_into(
+                        device.wgpu_device(),
+                        &a.inner,
+                        &gate_q.inner,
+                        &gate_sb.inner,
+                        &up_q.inner,
+                        &up_sb.inner,
+                        &out.inner,
+                        m,
+                        n,
+                        k,
+                    )
+                }
             }
 
             impl SwiGluOps<MetalDevice, $ty> for MetalSwiGluOps {

@@ -246,7 +246,7 @@ fn create_layout(device: &wgpu::Device, kind: CanonicalLayoutKind) -> wgpu::Bind
         count: None,
     }; MAX_SLOTS];
     for (idx, slot) in schema.iter().enumerate() {
-        let binding = u32::try_from(idx).expect("invariant: schema len <= MAX_SLOTS (8)");
+        let binding = u32::try_from(idx).expect("invariant: schema len <= MAX_SLOTS (9)");
         let ty = match slot {
             SlotKind::Ro => wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -408,7 +408,7 @@ fn build_bind_group(
         } else {
             entries_key[0]
         };
-        let binding = u32::try_from(idx).expect("invariant: bind group len <= MAX_SLOTS (8)");
+        let binding = u32::try_from(idx).expect("invariant: bind group len <= MAX_SLOTS (9)");
         wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -489,6 +489,17 @@ impl BindGroupCache {
         if victims.is_empty() {
             return;
         }
+        let refs: Vec<&wgpu::Buffer> = victims.iter().collect();
+        self.evict_buffer_refs(&refs);
+    }
+
+    /// Selectively remove only cached bind groups referencing any buffer in
+    /// `victims`, bumping shard generations so concurrent misses cannot
+    /// re-insert stale handles while keeping all unaffected entries hot.
+    pub(crate) fn evict_buffer_refs(&self, victims: &[&wgpu::Buffer]) {
+        if victims.is_empty() {
+            return;
+        }
         for shard in &self.shards {
             let removed = {
                 let mut inner = shard
@@ -508,7 +519,7 @@ impl BindGroupCache {
                             entry.slots[..usize::from(entry.len)]
                                 .iter()
                                 .flatten()
-                                .any(|(buf, _)| victims.iter().any(|v| v == buf))
+                                .any(|(buf, _)| victims.contains(&buf))
                         });
                         if matches_victim && let Some(entry) = slot.take() {
                             ref_bits[set_idx] &= !(1_u8 << way);
@@ -580,7 +591,7 @@ impl BindGroupCache {
         }
         let candidate = CacheEntry {
             layout: canonical,
-            len: u8::try_from(bindings.len()).expect("invariant: bind group len <= MAX_SLOTS (8)"),
+            len: u8::try_from(bindings.len()).expect("invariant: bind group len <= MAX_SLOTS (9)"),
             slots,
             bind_group: bind_group.clone(),
         };
@@ -670,6 +681,18 @@ impl WgpuDevice {
     #[inline]
     pub fn clear_bind_group_cache(&self) {
         self.bind_group_cache.clear();
+    }
+
+    /// Selectively evict cached dynamic-offset `wgpu::BindGroup` entries that
+    /// reference any buffer in `buffers`, releasing their retained GPU handles
+    /// without disturbing unrelated hot cache entries.
+    ///
+    /// Intended for callers that manage persistent non-pooled GPU workspaces
+    /// (such as KV caches or model weight sets) and need to reclaim VRAM
+    /// promptly on resize or drop.
+    #[inline]
+    pub fn evict_bind_group_cache_buffers(&self, buffers: &[&wgpu::Buffer]) {
+        self.bind_group_cache.evict_buffer_refs(buffers);
     }
 }
 

@@ -6,12 +6,14 @@
 use eunomia::{F16, Pod};
 use hephaestus_core::{
     FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps, Q4_GROUP_SIZE,
-    Q4_WEIGHTS_PER_U32, QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, Result,
-    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice,
-    validate_flash_decode_config, validate_flash_decode_multi_query_config,
-    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
-    validate_flash_decode_two_tier_config, validate_q4_gate_up_swiglu_shapes,
-    validate_q4_matmul_shapes, validate_qk_norm_rope_kv_write_config, validate_quest_select_config,
+    Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, QkNormRopeKvWriteConfig,
+    QuantizedMatmulOps, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+    invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
+    validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    validate_q4_gate_up_swiglu_shapes, validate_q4_matmul_shapes,
+    validate_q8_gate_up_swiglu_shapes, validate_q8_matmul_shapes,
+    validate_qk_norm_rope_kv_write_config, validate_quest_select_config,
     validate_rms_norm_offset_shape, validate_rms_norm_residual_shape, validate_rms_norm_shape,
     validate_rope_shape, validate_swiglu_shape,
 };
@@ -1142,6 +1144,127 @@ fn q4_gate_up_swiglu_host<T: HostLlmFloat>(
     Ok(())
 }
 
+fn q8_dot_row(a_row: &[f32], q_row: &[u32], sb_row: &[u32], k: usize) -> f64 {
+    let groups = k / Q8_GROUP_SIZE;
+    let words_per_group = Q8_GROUP_SIZE / Q8_WEIGHTS_PER_U32;
+    let mut acc = 0.0_f64;
+    for (g, &sb) in sb_row.iter().enumerate().take(groups) {
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = f64::from(F16::from_bits((sb & 0xFFFF) as u16).to_f32());
+        #[allow(clippy::cast_possible_truncation)]
+        let bias = f64::from(F16::from_bits((sb >> 16) as u16).to_f32());
+        let mut dot_aq = 0.0_f64;
+        let mut sum_a = 0.0_f64;
+        let q_base = g * words_per_group;
+        let a_base = g * Q8_GROUP_SIZE;
+        for w_idx in 0..words_per_group {
+            let packed = q_row[q_base + w_idx];
+            for lane in 0..Q8_WEIGHTS_PER_U32 {
+                let av = f64::from(a_row[a_base + w_idx * Q8_WEIGHTS_PER_U32 + lane]);
+                let q = f64::from((packed >> (lane * 8)) & 0xFF);
+                dot_aq += av * q;
+                sum_a += av;
+            }
+        }
+        acc += dot_aq * scale + sum_a * bias;
+    }
+    acc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q8_matmul_host<T: HostLlmFloat>(
+    a: &HostBuffer<T>,
+    q_weights: &HostBuffer<u32>,
+    scales_biases: &HostBuffer<u32>,
+    out: &HostBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
+    let q_v = q_weights.read().to_vec();
+    let sb_v = scales_biases.read().to_vec();
+    validate_q8_matmul_shapes(a_v.len(), q_v.len(), sb_v.len(), out.read().len(), m, n, k)?;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    let words_per_row = k / Q8_WEIGHTS_PER_U32;
+    let groups_per_row = k / Q8_GROUP_SIZE;
+    let mut res = vec![T::from_f32_val(0.0); m * n];
+    for row in 0..m {
+        let a_row = &a_v[row * k..(row + 1) * k];
+        for col in 0..n {
+            let q_row = &q_v[col * words_per_row..(col + 1) * words_per_row];
+            let sb_row = &sb_v[col * groups_per_row..(col + 1) * groups_per_row];
+            #[allow(clippy::cast_possible_truncation)]
+            let val = q8_dot_row(a_row, q_row, sb_row, k) as f32;
+            res[row * n + col] = T::from_f32_val(val);
+        }
+    }
+    out.write().copy_from_slice(&res);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q8_gate_up_swiglu_host<T: HostLlmFloat>(
+    a: &HostBuffer<T>,
+    gate_q: &HostBuffer<u32>,
+    gate_sb: &HostBuffer<u32>,
+    up_q: &HostBuffer<u32>,
+    up_sb: &HostBuffer<u32>,
+    out: &HostBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
+    let gq_v = gate_q.read().to_vec();
+    let gsb_v = gate_sb.read().to_vec();
+    let uq_v = up_q.read().to_vec();
+    let usb_v = up_sb.read().to_vec();
+    validate_q8_gate_up_swiglu_shapes(
+        a_v.len(),
+        gq_v.len(),
+        gsb_v.len(),
+        uq_v.len(),
+        usb_v.len(),
+        out.read().len(),
+        m,
+        n,
+        k,
+    )?;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    let words_per_row = k / Q8_WEIGHTS_PER_U32;
+    let groups_per_row = k / Q8_GROUP_SIZE;
+    let mut res = vec![T::from_f32_val(0.0); m * n];
+    for row in 0..m {
+        let a_row = &a_v[row * k..(row + 1) * k];
+        for col in 0..n {
+            let g = q8_dot_row(
+                a_row,
+                &gq_v[col * words_per_row..(col + 1) * words_per_row],
+                &gsb_v[col * groups_per_row..(col + 1) * groups_per_row],
+                k,
+            );
+            let u = q8_dot_row(
+                a_row,
+                &uq_v[col * words_per_row..(col + 1) * words_per_row],
+                &usb_v[col * groups_per_row..(col + 1) * groups_per_row],
+                k,
+            );
+            let silu_g = g / (1.0 + (-g).exp());
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                res[row * n + col] = T::from_f32_val((silu_g * u) as f32);
+            }
+        }
+    }
+    out.write().copy_from_slice(&res);
+    Ok(())
+}
+
 macro_rules! impl_host_llm_ops {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -1262,6 +1385,36 @@ macro_rules! impl_host_llm_ops {
                     k: usize,
                 ) -> Result<()> {
                     q4_gate_up_swiglu_host(a, gate_q, gate_sb, up_q, up_sb, out, m, n, k)
+                }
+
+                fn q8_matmul_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    q_weights: &HostBuffer<u32>,
+                    scales_biases: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    q8_matmul_host(a, q_weights, scales_biases, out, m, n, k)
+                }
+
+                fn q8_gate_up_swiglu_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    gate_q: &HostBuffer<u32>,
+                    gate_sb: &HostBuffer<u32>,
+                    up_q: &HostBuffer<u32>,
+                    up_sb: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    q8_gate_up_swiglu_host(a, gate_q, gate_sb, up_q, up_sb, out, m, n, k)
                 }
             }
 
@@ -2020,6 +2173,56 @@ mod tests {
             .expect("qk_norm_rope_kv_write");
         for &v in q_out.read().iter() {
             assert!((v - 1.0).abs() < 1e-4, "expected normalized 1.0, got {v}");
+        }
+    }
+
+    #[test]
+    fn host_q8_matmul_and_swiglu_contracts() {
+        let dev = HostDevice;
+        let m = 2usize;
+        let n = 5usize;
+        let k = 128usize;
+        let a: Vec<f32> = (0..m * k).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let wg: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let wu: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.04)
+            .collect();
+        let qg = hephaestus_core::quantize_q8_group64_f32(&wg, n, k).expect("qg");
+        let qu = hephaestus_core::quantize_q8_group64_f32(&wu, n, k).expect("qu");
+        let dg = hephaestus_core::dequantize_q8_group64_f32(&qg.q_weights, &qg.scales_biases, n, k)
+            .expect("dg");
+        let du = hephaestus_core::dequantize_q8_group64_f32(&qu.q_weights, &qu.scales_biases, n, k)
+            .expect("du");
+
+        let ga = dev.upload(&a).expect("ga");
+        let ggq = dev.upload(&qg.q_weights).expect("ggq");
+        let ggsb = dev.upload(&qg.scales_biases).expect("ggsb");
+        let guq = dev.upload(&qu.q_weights).expect("guq");
+        let gusb = dev.upload(&qu.scales_biases).expect("gusb");
+        let gout_mm = dev.alloc_zeroed::<f32>(m * n).expect("mm");
+        let gout_sw = dev.alloc_zeroed::<f32>(m * n).expect("sw");
+
+        HostQuantizedMatmulOps
+            .q8_matmul_into(&dev, &ga, &ggq, &ggsb, &gout_mm, m, n, k)
+            .expect("q8_matmul");
+        HostQuantizedMatmulOps
+            .q8_gate_up_swiglu_into(&dev, &ga, &ggq, &ggsb, &guq, &gusb, &gout_sw, m, n, k)
+            .expect("q8_swiglu");
+
+        for row in 0..m {
+            for col in 0..n {
+                let mut g = 0.0_f64;
+                let mut u = 0.0_f64;
+                for kk in 0..k {
+                    g += f64::from(a[row * k + kk]) * f64::from(dg[col * k + kk]);
+                    u += f64::from(a[row * k + kk]) * f64::from(du[col * k + kk]);
+                }
+                let sw = (g / (1.0 + (-g).exp())) * u;
+                assert!((f64::from(gout_mm.read()[row * n + col]) - g).abs() < 1e-4);
+                assert!((f64::from(gout_sw.read()[row * n + col]) - sw).abs() < 1e-4);
+            }
         }
     }
 }
