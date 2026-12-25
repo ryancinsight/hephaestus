@@ -886,21 +886,26 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
         );
     }
 
-    // Phase breakdown for M=1: isolate lm_head Q4 GEMV, 28L Q4 GEMVs, 28L fused norms/RoPE, 28L flash_decode, argmax.
-    {
-        let h_buf = gpu.upload(&vec![F16::from_f32(0.05); d]).expect("test op");
-        let normed_buf = gpu.alloc_uninitialized::<F16>(d).expect("test op");
-        let qkv_buf = gpu.alloc_uninitialized::<F16>(qkv_dim).expect("test op");
-        let q_rot_buf = gpu.alloc_uninitialized::<F16>(q_dim).expect("test op");
-        let attn_buf = gpu.alloc_uninitialized::<F16>(q_dim).expect("test op");
-        let proj_buf = gpu.alloc_uninitialized::<F16>(d).expect("test op");
-        let mlp_buf = gpu.alloc_uninitialized::<F16>(inter).expect("test op");
-        let logits_buf = gpu.alloc_uninitialized::<F16>(vocab).expect("test op");
-        let argmax_buf = gpu.alloc_uninitialized::<u32>(1).expect("test op");
-        let logits_layout = Layout::c_contiguous([1, vocab]).expect("test op");
-        let argmax_layout = Layout::c_contiguous([1, 1]).expect("test op");
-        let mut tok = [0_u32; 1];
+    // Phase breakdown for M in {1, 4, 8}: isolate lm_head Q4 GEMV, 28L Q4 GEMVs, 28L fused norms/RoPE, 28L flash_decode, argmax.
+    for &pm in &[1usize, 4, 8] {
+        let h_buf = gpu
+            .upload(&vec![F16::from_f32(0.05); pm * d])
+            .expect("test op");
+        let normed_buf = gpu.alloc_uninitialized::<F16>(pm * d).expect("test op");
+        let qkv_buf = gpu
+            .alloc_uninitialized::<F16>(pm * qkv_dim)
+            .expect("test op");
+        let q_rot_buf = gpu.alloc_uninitialized::<F16>(pm * q_dim).expect("test op");
+        let attn_buf = gpu.alloc_uninitialized::<F16>(pm * q_dim).expect("test op");
+        let proj_buf = gpu.alloc_uninitialized::<F16>(pm * d).expect("test op");
+        let mlp_buf = gpu.alloc_uninitialized::<F16>(pm * inter).expect("test op");
+        let logits_buf = gpu.alloc_uninitialized::<F16>(pm * vocab).expect("test op");
+        let argmax_buf = gpu.alloc_uninitialized::<u32>(pm).expect("test op");
+        let logits_layout = Layout::c_contiguous([pm, vocab]).expect("test op");
+        let argmax_layout = Layout::c_contiguous([pm, 1]).expect("test op");
+        let mut tok = vec![0_u32; pm];
 
+        println!("--- Phase breakdown M={pm} ---");
         let mut time_phase = |name: &str, bytes_gb: f64, iters: usize, f: &dyn Fn(&WgpuDevice)| {
             for _ in 0..4 {
                 gpu.with_batch(|dev| {
@@ -928,7 +933,7 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
             println!("  [phase {name:26}] {ms:.3} ms ({gbs:.1} GB/s)");
         };
 
-        time_phase("lm_head_q4 (87.5MB, 1dp)", 0.0875, 64, &|dev| {
+        time_phase("lm_head_q4 (87.5MB, 1dp)", 0.0875, 32, &|dev| {
             WgpuQuantizedMatmulOps
                 .q4_matmul_into(
                     dev,
@@ -936,13 +941,13 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                     &lm_head_q,
                     &lm_head_sb,
                     &logits_buf,
-                    1,
+                    pm,
                     vocab,
                     d,
                 )
                 .expect("test op");
         });
-        time_phase("28L_q4_gemvs (248MB,112dp)", 0.2477, 64, &|dev| {
+        time_phase("28L_q4_gemvs (248MB,112dp)", 0.2477, 32, &|dev| {
             for layer in &q4_layers {
                 WgpuQuantizedMatmulOps
                     .q4_matmul_into(
@@ -951,7 +956,7 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         &layer.qkv_q,
                         &layer.qkv_sb,
                         &qkv_buf,
-                        1,
+                        pm,
                         qkv_dim,
                         d,
                     )
@@ -963,7 +968,7 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         &layer.o_q,
                         &layer.o_sb,
                         &proj_buf,
-                        1,
+                        pm,
                         d,
                         q_dim,
                     )
@@ -977,7 +982,7 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         &layer.up_q,
                         &layer.up_sb,
                         &mlp_buf,
-                        1,
+                        pm,
                         inter,
                         d,
                     )
@@ -989,16 +994,16 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         &layer.down_q,
                         &layer.down_sb,
                         &proj_buf,
-                        1,
+                        pm,
                         d,
                         inter,
                     )
                     .expect("test op");
             }
         });
-        time_phase("28L_norms+qk_rope (85dp)", 0.0, 64, &|dev| {
+        time_phase("28L_norms+qk_rope (85dp)", 0.0, 32, &|dev| {
             WgpuRmsNormOps
-                .rms_norm_into(dev, &h_buf, &q4_layers[0].in_norm, &normed_buf, 1, d, 1e-6)
+                .rms_norm_into(dev, &h_buf, &q4_layers[0].in_norm, &normed_buf, pm, d, 1e-6)
                 .expect("test op");
             for (li, layer) in q4_layers.iter().enumerate() {
                 WgpuRotaryEmbeddingOps
@@ -1014,7 +1019,7 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         &layer.v_cache,
                         QkNormRopeKvWriteConfig {
                             batch: 1,
-                            seq_len: 1,
+                            seq_len: pm,
                             n_q,
                             n_kv,
                             d_head,
@@ -1034,7 +1039,7 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         &layer.post_norm,
                         &h_buf,
                         &normed_buf,
-                        1,
+                        pm,
                         d,
                         1e-6,
                     )
@@ -1052,18 +1057,16 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                         next_norm,
                         &h_buf,
                         &normed_buf,
-                        1,
+                        pm,
                         d,
                         1e-6,
                     )
                     .expect("test op");
             }
         });
-        for &kv_probe in &[1usize, 16, 64, 128, 129, 256] {
-            let label = format!("28L_flash_decode (kv={kv_probe})");
-            let bytes_gb = (layers * n_kv * kv_probe * d_head * 4) as f64 * 1e-9;
-            time_phase(&label, bytes_gb, 64, &|dev| {
-                for layer in &q4_layers {
+        time_phase("28L_flash_decode (kv=256)", 0.0294, 32, &|dev| {
+            for layer in &q4_layers {
+                if pm == 1 {
                     WgpuFlashAttentionDecodeOps
                         .flash_decode_into(
                             dev,
@@ -1077,17 +1080,39 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                                 n_kv,
                                 d_head,
                                 kv_stride,
-                                kv_len: kv_probe,
+                                kv_len: 256,
                                 scale: 1.0 / (d_head as f32).sqrt(),
                                 window_size: None,
                                 num_sink_tokens: 0,
                             },
                         )
                         .expect("test op");
+                } else {
+                    WgpuFlashAttentionDecodeOps
+                        .flash_decode_multi_query_into(
+                            dev,
+                            &q_rot_buf,
+                            &layer.k_cache,
+                            &layer.v_cache,
+                            &attn_buf,
+                            FlashDecodeConfig {
+                                batch: 1,
+                                n_q,
+                                n_kv,
+                                d_head,
+                                kv_stride,
+                                kv_len: 256,
+                                scale: 1.0 / (d_head as f32).sqrt(),
+                                window_size: None,
+                                num_sink_tokens: 0,
+                            },
+                            pm,
+                        )
+                        .expect("test op");
                 }
-            });
-        }
-        time_phase("argmax_vocab (1dp)", 0.0003, 64, &|dev| {
+            }
+        });
+        time_phase("argmax_vocab (1dp)", 0.0003 * (pm as f64), 32, &|dev| {
             WgpuArgReduceOps
                 .argmax_axis_into(
                     dev,

@@ -667,11 +667,11 @@ fn flash_decode_stage1_vec4_4sg_shader<T: DialectScalar<Wgsl>>(
 @group(0) @binding(3) var<storage, read> v: array<vec4<{ty}>>;
 {out_bindings}
 
-var<workgroup> smem_m: array<f32, 4>;
-var<workgroup> smem_l: array<f32, 4>;
-var<workgroup> smem_o: array<array<vec4<f32>, 32>, 4>;
+var<workgroup> smem_m: array<f32, 8>;
+var<workgroup> smem_l: array<f32, 8>;
+var<workgroup> smem_o: array<array<vec4<f32>, 32>, 8>;
 
-@compute @workgroup_size(32, 4)
+@compute @workgroup_size(32, 8)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -700,7 +700,7 @@ fn main(
     var m_i: f32 = -3.402823466e38;
     var l_i: f32 = 0.0;
 
-    for (var vi: u32 = split_start + sg; vi < split_end; vi = vi + 4u) {{
+    for (var vi: u32 = split_start + sg; vi < split_end; vi = vi + 8u) {{
         let pos = select(params.win_start + (vi - params.sink_end), vi, vi < params.sink_end);
         {phys_pos_expr}
         let kv_row = kv_base + phys_pos * d4;
@@ -727,7 +727,7 @@ fn main(
     if (sg == 0u) {{
         var m_max: f32 = -3.402823466e38;
         var has_any: bool = false;
-        for (var s: u32 = 0u; s < 4u; s = s + 1u) {{
+        for (var s: u32 = 0u; s < 8u; s = s + 1u) {{
             if (smem_l[s] > 0.0) {{
                 let ms = smem_m[s];
                 if (!has_any || ms > m_max) {{
@@ -739,7 +739,7 @@ fn main(
         var l_total: f32 = 0.0;
         var o_total = vec4<f32>(0.0);
         if (has_any) {{
-            for (var s: u32 = 0u; s < 4u; s = s + 1u) {{
+            for (var s: u32 = 0u; s < 8u; s = s + 1u) {{
                 let ls = smem_l[s];
                 if (ls > 0.0) {{
                     let ms = smem_m[s];
@@ -1584,85 +1584,9 @@ struct FlashDecodeMultiQueryMeta {
 }
 ";
 
-fn flash_decode_multi_query_vec4_4sg_shader<T: DialectScalar<Wgsl>>(seq_q: usize) -> String {
+fn flash_decode_multi_query_vec4_8sg_shader<T: DialectScalar<Wgsl>>() -> String {
     let ty = T::TYPE_TOKEN;
     let prelude = T::PRELUDE;
-    let mut q_decls = String::new();
-    let mut loop_body = String::new();
-    let mut merge_body = String::new();
-
-    for qi in 0..seq_q {
-        let _ = write!(
-            q_decls,
-            "    let qv{qi} = select(vec4<f32>(0.0), vec4<f32>(q[q_base + {qi}u * d4 + safe_tid]), lane_ok);\n\
-             \x20   var ov{qi} = vec4<f32>(0.0);\n\
-             \x20   var m{qi}: f32 = -3.402823466e38;\n\
-             \x20   var l{qi}: f32 = 0.0;\n\
-             \x20   let end{qi} = params.kv_len - params.seq_q + 1u + {qi}u;\n\
-             \x20   let sink_end{qi} = select(min(params.sink_tokens, end{qi}), end{qi}, params.has_window == 0u);\n\
-             \x20   let win_start{qi} = select(max(end{qi} - min(end{qi}, params.window_size), sink_end{qi}), end{qi}, params.has_window == 0u);\n"
-        );
-        let _ = write!(
-            loop_body,
-            "        let dot{qi} = subgroupAdd(dot(qv{qi}, kv));\n\
-             \x20       if (pos < sink_end{qi} || (pos >= win_start{qi} && pos < end{qi})) {{\n\
-             \x20           let score = dot{qi} * params.scale;\n\
-             \x20           let is_first = l{qi} == 0.0;\n\
-             \x20           let m_new = select(max(m{qi}, score), score, is_first);\n\
-             \x20           let alpha = select(select(exp(m{qi} - m_new), 1.0, m{qi} == m_new), 0.0, is_first);\n\
-             \x20           let beta = select(exp(score - m_new), 1.0, score == m_new);\n\
-             \x20           m{qi} = m_new;\n\
-             \x20           l{qi} = l{qi} * alpha + beta;\n\
-             \x20           ov{qi} = ov{qi} * alpha + vv * beta;\n\
-             \x20       }}\n"
-        );
-        let trailing_barrier = if qi + 1 < seq_q {
-            "    workgroupBarrier();\n"
-        } else {
-            ""
-        };
-        let _ = write!(
-            merge_body,
-            "    if (tid == 0u) {{\n\
-             \x20       smem_m[sg] = m{qi};\n\
-             \x20       smem_l[sg] = l{qi};\n\
-             \x20   }}\n\
-             \x20   smem_o[sg][tid] = ov{qi};\n\
-             \x20   workgroupBarrier();\n\
-             \x20   if (sg == 0u) {{\n\
-             \x20       var m_max: f32 = -3.402823466e38;\n\
-             \x20       var has_any: bool = false;\n\
-             \x20       for (var s: u32 = 0u; s < 4u; s = s + 1u) {{\n\
-             \x20           if (smem_l[s] > 0.0) {{\n\
-             \x20               let ms = smem_m[s];\n\
-             \x20               if (!has_any || ms > m_max) {{\n\
-             \x20                   m_max = ms;\n\
-             \x20                   has_any = true;\n\
-             \x20               }}\n\
-             \x20           }}\n\
-             \x20       }}\n\
-             \x20       var l_total: f32 = 0.0;\n\
-             \x20       var o_total = vec4<f32>(0.0);\n\
-             \x20       if (has_any) {{\n\
-             \x20           for (var s: u32 = 0u; s < 4u; s = s + 1u) {{\n\
-             \x20               let ls = smem_l[s];\n\
-             \x20               if (ls > 0.0) {{\n\
-             \x20                   let ms = smem_m[s];\n\
-             \x20                   let w = select(exp(ms - m_max), 1.0, ms == m_max);\n\
-             \x20                   l_total = l_total + w * ls;\n\
-             \x20                   o_total = o_total + smem_o[s][tid] * w;\n\
-             \x20               }}\n\
-             \x20           }}\n\
-             \x20       }}\n\
-             \x20       let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);\n\
-             \x20       if (lane_ok) {{\n\
-             \x20           out[q_base + {qi}u * d4 + tid] = vec4<{ty}>(o_total * inv_l);\n\
-             \x20       }}\n\
-             \x20   }}\n\
-             {trailing_barrier}"
-        );
-    }
-
     format!(
         r#"{prelude}{WGSL_FLASH_DECODE_MQ_META}
 @group(0) @binding(0) var<uniform> params: FlashDecodeMultiQueryMeta;
@@ -1671,17 +1595,18 @@ fn flash_decode_multi_query_vec4_4sg_shader<T: DialectScalar<Wgsl>>(seq_q: usize
 @group(0) @binding(3) var<storage, read> v: array<vec4<{ty}>>;
 @group(0) @binding(4) var<storage, read_write> out: array<vec4<{ty}>>;
 
-var<workgroup> smem_m: array<f32, 4>;
-var<workgroup> smem_l: array<f32, 4>;
-var<workgroup> smem_o: array<array<vec4<f32>, 32>, 4>;
+var<workgroup> smem_m: array<f32, 8>;
+var<workgroup> smem_l: array<f32, 8>;
+var<workgroup> smem_o: array<array<vec4<f32>, 32>, 8>;
 
-@compute @workgroup_size(32, 4)
+@compute @workgroup_size(32, 8)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {{
-    let q_head = wid.x;
-    let b = wid.y;
+    let qi = wid.x;
+    let q_head = wid.y;
+    let b = wid.z;
     let tid = lid.x;
     let sg = lid.y;
 
@@ -1691,17 +1616,73 @@ fn main(
 
     let n_rep = params.n_q / params.n_kv;
     let kv_head = q_head / n_rep;
-    let q_base = (b * params.n_q + q_head) * params.seq_q * d4;
+    let qo_base = ((b * params.n_q + q_head) * params.seq_q + qi) * d4;
     let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * d4;
 
-{q_decls}
-    for (var pos: u32 = sg; pos < params.kv_len; pos = pos + 4u) {{
+    let end_pos = params.kv_len - params.seq_q + 1u + qi;
+    let sink_end = select(min(params.sink_tokens, end_pos), end_pos, params.has_window == 0u);
+    let win_start = select(max(end_pos - min(end_pos, params.window_size), sink_end), end_pos, params.has_window == 0u);
+    let total_visible = sink_end + (end_pos - win_start);
+
+    let qv = select(vec4<f32>(0.0), vec4<f32>(q[qo_base + safe_tid]), lane_ok);
+    var ov = vec4<f32>(0.0);
+    var m_i: f32 = -3.402823466e38;
+    var l_i: f32 = 0.0;
+
+    for (var vi: u32 = sg; vi < total_visible; vi = vi + 8u) {{
+        let pos = select(win_start + (vi - sink_end), vi, vi < sink_end);
         let kv_row = kv_base + pos * d4;
         let kv = select(vec4<f32>(0.0), vec4<f32>(k[kv_row + safe_tid]), lane_ok);
+        let full_dot = subgroupAdd(dot(qv, kv));
+        let score = full_dot * params.scale;
+        let is_first = l_i == 0.0;
+        let m_new = select(max(m_i, score), score, is_first);
+        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+        let beta = select(exp(score - m_new), 1.0, score == m_new);
+        m_i = m_new;
+        l_i = l_i * alpha + beta;
         let vv = select(vec4<f32>(0.0), vec4<f32>(v[kv_row + safe_tid]), lane_ok);
-{loop_body}    }}
+        ov = ov * alpha + vv * beta;
+    }}
 
-{merge_body}}}
+    if (tid == 0u) {{
+        smem_m[sg] = m_i;
+        smem_l[sg] = l_i;
+    }}
+    smem_o[sg][tid] = ov;
+    workgroupBarrier();
+
+    if (sg == 0u) {{
+        var m_max: f32 = -3.402823466e38;
+        var has_any: bool = false;
+        for (var s: u32 = 0u; s < 8u; s = s + 1u) {{
+            if (smem_l[s] > 0.0) {{
+                let ms = smem_m[s];
+                if (!has_any || ms > m_max) {{
+                    m_max = ms;
+                    has_any = true;
+                }}
+            }}
+        }}
+        var l_total: f32 = 0.0;
+        var o_total = vec4<f32>(0.0);
+        if (has_any) {{
+            for (var s: u32 = 0u; s < 8u; s = s + 1u) {{
+                let ls = smem_l[s];
+                if (ls > 0.0) {{
+                    let ms = smem_m[s];
+                    let w = select(exp(ms - m_max), 1.0, ms == m_max);
+                    l_total = l_total + w * ls;
+                    o_total = o_total + smem_o[s][tid] * w;
+                }}
+            }}
+        }}
+        let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);
+        if (lane_ok) {{
+            out[qo_base + tid] = vec4<{ty}>(o_total * inv_l);
+        }}
+    }}
+}}
 "#
     )
 }
@@ -1817,24 +1798,32 @@ fn dispatch_flash_decode_multi_query<T: DialectScalar<Wgsl> + Pod>(
         && v.raw().size().is_multiple_of(vec4_bytes)
         && out.raw().size().is_multiple_of(vec4_bytes);
 
+    let max_wg = device.limits().max_compute_workgroups_per_dimension as usize;
+    if cfg.batch > max_wg || cfg.n_q > max_wg || seq_q > max_wg {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query dispatch grid ({seq_q}, {}, {}) exceeds max_compute_workgroups_per_dimension={max_wg}",
+                cfg.n_q, cfg.batch
+            ),
+        });
+    }
     let (pipeline, wg_x, wg_y, wg_z) = if use_vec4 {
-        let seq_q_u32 = to_u32(seq_q, "flash_decode_mq seq_q")?;
         if let Ok(p) = try_cached_pipeline_with_layout(
             device,
             (
                 TypeId::of::<FlashDecodeMultiQueryVec4Kernel>(),
                 TypeId::of::<T>(),
-                seq_q_u32,
+                1,
             ),
-            "hephaestus-flash-decode-mq-vec4-4sg",
+            "hephaestus-flash-decode-mq-vec4-8sg",
             bgl,
-            || flash_decode_multi_query_vec4_4sg_shader::<T>(seq_q),
+            || flash_decode_multi_query_vec4_8sg_shader::<T>(),
         ) {
             (
                 p,
-                to_u32(cfg.n_q, "flash_decode_mq wg_x")?,
-                to_u32(cfg.batch, "flash_decode_mq wg_y")?,
-                1_u32,
+                to_u32(seq_q, "flash_decode_mq wg_x")?,
+                to_u32(cfg.n_q, "flash_decode_mq wg_y")?,
+                to_u32(cfg.batch, "flash_decode_mq wg_z")?,
             )
         } else {
             let d_cap = cfg.d_head.div_ceil(32);
