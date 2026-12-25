@@ -16,6 +16,19 @@
 - [patch] wgpu, metal: `ErfOp` keeps its relative accuracy near zero. The rendering cancelled there: 1.7% off at 1e-5 and exactly 0 at 1e-7. Below 0.5 it is now an odd polynomial within 1.7e-7; from 0.5 up its values are unchanged. The WGSL spelling reports `SUPPORTS_F64 = false`, since both arms are f32-graded (#604).
 - [patch] wgpu, metal, cuda, rocm: `J0Op` and `J1Op` use the right Hankel coefficients for arguments of 8 and above. Nine were wrong, eight of them by a factor of 10 or 100, for errors up to 7e-6 and a jump at 8. In binary64 the arm is now within 4e-11 (#603).
 
+## [0.48.0] - 2026-12-25
+
+`hephaestus-core` 0.48.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.46.0, `hephaestus-host` 0.45.0.
+
+### Added
+
+- [minor] Add `Q8Group64` affine 8-bit group-64 quantized GEMV and fused Gate+Up SwiGLU (`Q8_GROUP_SIZE = 64`, `Q8_WEIGHTS_PER_U32 = 4`, `Q8Group64Packed`, `quantize_q8_group64_f32`, `quantize_q8_group64_f16`, `dequantize_q8_group64_f32`, `validate_q8_matmul_shapes`, `validate_q8_gate_up_swiglu_shapes`, defaulted `QuantizedMatmulOps::{q8_matmul_into, q8_gate_up_swiglu_into}`) across `hephaestus-core`, `hephaestus-host`, `hephaestus-wgpu`, and `hephaestus-metal` (`8.50` bpw, `256×` lower quantization variance than Q4, `426.9 tok/s` `M=1` / `1,258.7 tok/s` `M=4` / `1,832.7 tok/s` `M=8` with `270.4 GB/s` effective bandwidth on Apple M4 Max 28L 0.6B benchmark).
+- [minor] Expose `WgpuDevice::evict_bind_group_cache_buffers` and `MetalDevice::evict_bind_group_cache_buffers` for selective zero-leak bind-group cache eviction on persistent non-pooled GPU workspaces.
+
+### Fixed
+
+- [patch] Add explicit `max_storage_buffers_per_shader_stage` capability guards (`>= 5`/`6`/`8`) in `dispatch_rms_norm_residual`, `dispatch_q4_gate_up_swiglu`, `dispatch_q8_gate_up_swiglu`, and `dispatch_qk_norm_rope_kv_write` so downlevel adapters return `HephaestusError::Unsupported` cleanly instead of failing WGPU validation.
+
 ## [0.47.0] - 2026-12-25
 
 `hephaestus-core` 0.47.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.45.0, `hephaestus-host` 0.44.0.
