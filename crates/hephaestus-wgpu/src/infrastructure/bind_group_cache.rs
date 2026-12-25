@@ -23,7 +23,7 @@ const SHARD_SHIFT: u32 = NUM_SHARDS.trailing_zeros();
 const SETS_PER_SHARD: usize = 128;
 const NUM_WAYS: usize = 8;
 const MAX_SLOTS: usize = 8;
-const CANONICAL_LAYOUT_COUNT: usize = 11;
+const CANONICAL_LAYOUT_COUNT: usize = 13;
 
 const _: () = assert!(NUM_SHARDS.is_power_of_two());
 const _: () = assert!(SETS_PER_SHARD.is_power_of_two());
@@ -92,6 +92,10 @@ pub(crate) enum DynamicLayoutKind {
     QuestSelectFused = 17,
     /// `[dyn_uniform, ro, rw]` for 2-stage Quest block selection Stage 2.
     QuestSelectStage2 = 18,
+    /// `[dyn_uniform, dyn_uniform, rw, ro, rw]` for 1-state stateful updates (e.g. SGD).
+    StatefulUpdate1 = 19,
+    /// `[dyn_uniform, dyn_uniform, rw, ro, rw, rw]` for 2-state stateful updates (e.g. Adam/AdamW).
+    StatefulUpdate2 = 20,
 }
 
 /// Deduplicated canonical binding schemas shared by [`DynamicLayoutKind`] variants.
@@ -120,6 +124,10 @@ enum CanonicalLayoutKind {
     DynRo5RwRo = 9,
     /// `[dyn_uniform, ro, dyn_uniform, rw]` — scalar elementwise.
     DynRoDynRw = 10,
+    /// `[dyn_uniform, dyn_uniform, rw, ro, rw]` — 1-state stateful parameter update.
+    Dyn2RwRoRw = 11,
+    /// `[dyn_uniform, dyn_uniform, rw, ro, rw, rw]` — 2-state stateful parameter update.
+    Dyn2RwRoRw2 = 12,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +155,8 @@ impl CanonicalLayoutKind {
             Self::DynRo5Rw => "hephaestus-bgl-dyn-ro5-rw",
             Self::DynRo5RwRo => "hephaestus-bgl-dyn-ro5-rw-ro",
             Self::DynRoDynRw => "hephaestus-bgl-dyn-ro-dyn-rw",
+            Self::Dyn2RwRoRw => "hephaestus-bgl-dyn2-rw-ro-rw",
+            Self::Dyn2RwRoRw2 => "hephaestus-bgl-dyn2-rw-ro-rw2",
         }
     }
 
@@ -164,6 +174,8 @@ impl CanonicalLayoutKind {
             Self::DynRo5Rw => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw],
             Self::DynRo5RwRo => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Ro],
             Self::DynRoDynRw => &[DynUniform, Ro, DynUniform, Rw],
+            Self::Dyn2RwRoRw => &[DynUniform, DynUniform, Rw, Ro, Rw],
+            Self::Dyn2RwRoRw2 => &[DynUniform, DynUniform, Rw, Ro, Rw, Rw],
         }
     }
 }
@@ -186,6 +198,8 @@ impl DynamicLayoutKind {
             Self::FlashDecodeTwoTier => CanonicalLayoutKind::DynRo5Rw,
             Self::FlashDecodePagedTwoTier => CanonicalLayoutKind::DynRo5RwRo,
             Self::ElemScalar => CanonicalLayoutKind::DynRoDynRw,
+            Self::StatefulUpdate1 => CanonicalLayoutKind::Dyn2RwRoRw,
+            Self::StatefulUpdate2 => CanonicalLayoutKind::Dyn2RwRoRw2,
         }
     }
 
@@ -693,6 +707,16 @@ mod tests {
                 DynamicLayoutKind::QuestSelectStage2,
                 CanonicalLayoutKind::DynRoRw,
                 &[DynUniform, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::StatefulUpdate1,
+                CanonicalLayoutKind::Dyn2RwRoRw,
+                &[DynUniform, DynUniform, Rw, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::StatefulUpdate2,
+                CanonicalLayoutKind::Dyn2RwRoRw2,
+                &[DynUniform, DynUniform, Rw, Ro, Rw, Rw],
             ),
         ];
         let mut seen = [false; CANONICAL_LAYOUT_COUNT];

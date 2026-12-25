@@ -5,13 +5,13 @@ use core::marker::PhantomData;
 use eunomia::Pod;
 use hephaestus_core::{
     BlockWidth, DeviceFeature, DialectScalar, HephaestusError, StatefulUpdateAliasing,
-    StatefulUpdateMeta, StatefulUpdateOperands, StatefulUpdateOps, StatefulUpdateRule, UpdateWidth,
-    Wgsl, plan_stateful_update,
+    StatefulUpdateOperands, StatefulUpdateOps, StatefulUpdateRule, UpdateWidth, Wgsl,
+    plan_stateful_update,
 };
 
-use crate::application::elementwise::encode_elementwise;
-use crate::application::pipeline::{cached_pipeline, workgroups};
+use crate::application::pipeline::{cached_pipeline_with_layout, workgroups};
 use crate::application::prepared::validate_buffer_owner;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::{Result, WgpuBuffer, WgpuDevice};
 
 struct StatefulKernel<Rule>(PhantomData<Rule>);
@@ -156,82 +156,71 @@ where
         return Ok(());
     }
     let width = BlockWidth::DEFAULT;
+    let layout_kind = if operands.states.len() > 1 {
+        DynamicLayoutKind::StatefulUpdate2
+    } else {
+        DynamicLayoutKind::StatefulUpdate1
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     let key = (
         core::any::TypeId::of::<StatefulKernel<Rule>>(),
         core::any::TypeId::of::<T>(),
         width.get(),
     );
-    let pipeline = cached_pipeline(device, key, "hephaestus-stateful-update", || {
-        shader_source::<Rule, T>(width, ty)
-    });
-    let meta_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<StatefulUpdateMeta>(1)?)?;
-
-    let parameter_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<P>(1)?)?;
-
-    device
-        .queue()
-        .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&plan.metadata()));
-    device
-        .queue()
-        .write_buffer(&parameter_buffer, 0, eunomia::layout::bytes_of(parameters));
+    let pipeline =
+        cached_pipeline_with_layout(device, key, "hephaestus-stateful-update", bgl, || {
+            shader_source::<Rule, T>(width, ty)
+        });
+    let param_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(parameters))?;
+    let (meta_binding, param_binding) =
+        device.stage_uniform_pair(eunomia::layout::bytes_of(&plan.metadata()), &param_bytes)?;
+    let (m_buf, m_size, m_off, m_cache) = meta_binding.dynamic_binding();
+    let (p_buf, p_size, p_off, p_cache) = param_binding.dynamic_binding();
+    let cacheable = m_cache && p_cache;
     let state_zero = operands
         .states
         .first()
         .expect("invariant: planner validated state zero");
-    let meta_handle = wgpu::Buffer::clone(&meta_buffer);
-    let parameter_handle = wgpu::Buffer::clone(&parameter_buffer);
-    let common = [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: meta_handle.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: parameter_handle.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: operands.parameter.buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: operands.gradient.buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 4,
-            resource: state_zero.buffer.as_entire_binding(),
-        },
-    ];
-    if let Some(state_one) = operands.states.get(1) {
-        let entries = [
-            common[0].clone(),
-            common[1].clone(),
-            common[2].clone(),
-            common[3].clone(),
-            common[4].clone(),
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: state_one.buffer.as_entire_binding(),
-            },
-        ];
-        encode_elementwise(
-            device,
-            &pipeline,
+    let groups = workgroups(plan.len(), width)?;
+    let bind_group = if let Some(state_one) = operands.states.get(1) {
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::StatefulUpdate2,
             "hephaestus-stateful-update",
-            &entries,
-            [meta_buffer, parameter_buffer],
-            workgroups(plan.len(), width)?,
+            &[
+                (m_buf, m_size),
+                (p_buf, p_size),
+                (&operands.parameter.buffer.buffer, None),
+                (&operands.gradient.buffer.buffer, None),
+                (&state_zero.buffer.buffer, None),
+                (&state_one.buffer.buffer, None),
+            ],
+            cacheable,
         )
     } else {
-        encode_elementwise(
-            device,
-            &pipeline,
+        device.cached_dynamic_bind_group(
+            DynamicLayoutKind::StatefulUpdate1,
             "hephaestus-stateful-update",
-            &common,
-            [meta_buffer, parameter_buffer],
-            workgroups(plan.len(), width)?,
+            &[
+                (m_buf, m_size),
+                (p_buf, p_size),
+                (&operands.parameter.buffer.buffer, None),
+                (&operands.gradient.buffer.buffer, None),
+                (&state_zero.buffer.buffer, None),
+            ],
+            cacheable,
         )
-    }
+    };
+    device.submit_pass_or_batch_retained(
+        "hephaestus-stateful-update",
+        [meta_binding.into_retained(), param_binding.into_retained()]
+            .into_iter()
+            .flatten(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[m_off, p_off]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        },
+    )
 }
 
 /// Provider-owned WGPU implementation of stateful parameter updates.

@@ -8,13 +8,14 @@ use hephaestus_core::{
 use leto::Layout;
 
 use crate::application::canary;
-use crate::application::pipeline::cached_pipeline;
+use crate::application::pipeline::cached_pipeline_with_layout;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
-use super::encode::encode_strided;
+use super::encode::encode_strided_meta;
 use super::shaders::binary_shader;
-use super::types::{StridedBinaryKernel, StridedOperand};
+use super::types::{StridedDynBinaryKernel, StridedOperand};
 use super::validate::validate_out;
 
 /// Run `out[idx] = op(a[idx], b[idx])` over logical indices of `out_layout`,
@@ -75,18 +76,20 @@ where
             to_u32(len, "dispatch size")?,
         ],
     };
-    let pipeline = cached_pipeline(
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemBinary);
+    let pipeline = cached_pipeline_with_layout(
         device,
         (operation, TypeId::of::<T>(), width.get()),
         "hephaestus-strided-binary",
+        bgl,
         || binary_shader::<T>(width, expr),
     );
-    encode_strided(
+    encode_strided_meta(
         device,
         &pipeline,
+        DynamicLayoutKind::ElemBinary,
         &meta,
         &[&a.buffer.buffer, &b.buffer.buffer, &out.buffer.buffer],
-        [],
         len,
         width,
         "hephaestus-strided-binary",
@@ -111,7 +114,7 @@ where
         b,
         out,
         width,
-        TypeId::of::<StridedBinaryKernel<Op>>(),
+        TypeId::of::<StridedDynBinaryKernel<Op>>(),
         <Op as TypedBinaryExpr<Wgsl, T>>::EXPR,
     )
 }
@@ -166,7 +169,7 @@ where
         b,
         out,
         width,
-        TypeId::of::<StridedBinaryKernel<Op>>(),
+        TypeId::of::<StridedDynBinaryKernel<Op>>(),
         <Op as BinaryExpr<Wgsl>>::EXPR,
     )
 }

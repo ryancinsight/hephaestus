@@ -9,13 +9,14 @@ use leto::Layout;
 
 use crate::application::canary;
 use crate::application::elementwise::reject_unsupported_unary;
-use crate::application::pipeline::cached_pipeline;
+use crate::application::pipeline::cached_pipeline_with_layout;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
-use super::encode::encode_strided;
+use super::encode::encode_strided_meta;
 use super::shaders::unary_shader;
-use super::types::{StridedOperand, StridedUnaryKernel};
+use super::types::{StridedDynUnaryKernel, StridedOperand};
 use super::validate::validate_out;
 
 /// Run `out[idx] = op(a[idx])` over logical indices of `out_layout`, with `a`
@@ -62,22 +63,24 @@ where
             to_u32(len, "dispatch size")?,
         ],
     };
-    let pipeline = cached_pipeline(
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemUnary);
+    let pipeline = cached_pipeline_with_layout(
         device,
         (
-            TypeId::of::<StridedUnaryKernel<Op>>(),
+            TypeId::of::<StridedDynUnaryKernel<Op>>(),
             TypeId::of::<T>(),
             width.get(),
         ),
         "hephaestus-strided-unary",
+        bgl,
         || unary_shader::<Op, T>(width),
     );
-    encode_strided(
+    encode_strided_meta(
         device,
         &pipeline,
+        DynamicLayoutKind::ElemUnary,
         &meta,
         &[&a.buffer.buffer, &out.buffer.buffer],
-        [],
         len,
         width,
         "hephaestus-strided-unary",

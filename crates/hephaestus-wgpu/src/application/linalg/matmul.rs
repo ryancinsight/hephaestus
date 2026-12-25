@@ -4,6 +4,12 @@ use super::dispatch::{stage_binary_op_layouts, validate_binary_op_operands};
 use super::layout::{
     BatchedMatmulKernel, GemvRowMajorKernel, GemvTransposedScalarKernel, GemvTransposedVec4Kernel,
     GemvTransposedVec8Kernel, GpuBatchedMatrixLayout, GpuBatchedMatrixLayouts, MatmulKernel,
+    TiledBatchedMatmul32Kernel, TiledBatchedMatmul64Kernel, TiledMatmul32Kernel,
+    TiledMatmul64Kernel,
+};
+use super::matmul_tiled::{
+    TiledLoadMode, select_a_load_mode, select_b_load_mode, tiled_matmul_32x32_shader_source,
+    tiled_matmul_64x64_shader_source,
 };
 use super::scalars::MatmulZero;
 use crate::application::pipeline::{
@@ -13,7 +19,7 @@ use crate::application::strided::{StridedOperand, map_layout_err, to_i32, to_u32
 use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
-use eunomia::Pod;
+use eunomia::{F16, Pod};
 use hephaestus_core::{
     ComputeDevice, DeviceFeature, DialectScalar, HephaestusError, Result, Wgsl,
     ceiling_quotient_source,
@@ -603,70 +609,69 @@ where
 
     validate_binary_op_operands(&lhs, &rhs, &out, "matmul")?;
 
+    if TypeId::of::<T>() == TypeId::of::<F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: "F16 matmul requires DeviceFeature::ShaderF16".to_string(),
+        });
+    }
+
     if rows == 0 || cols == 0 || lhs_shared == 0 {
         return Ok(());
     }
 
-    let (pipeline, workgroups_x, workgroups_y, label) =
-        if T::IS_F32_OR_F16 && rows <= GEMV_MAX_ROWS && lhs_shared >= GEMV_MIN_K {
-            if rhs.layout.strides()[0] == 1
-                && lhs.layout.strides()[1] == 1
-                && cols.div_ceil(4) <= MAX_WORKGROUPS_PER_DIM as usize
-            {
-                let vec_width = if can_use_transposed_f16_vec8(&lhs, &rhs, rows, lhs_shared) {
-                    8
-                } else if can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared) {
-                    4
-                } else {
-                    1
-                };
-                let pipeline = gemv_transposed_pipeline::<T>(device, vec_width);
-                (
-                    pipeline,
-                    to_u32(cols.div_ceil(4), "gemv workgroup_x")?,
-                    to_u32(rows, "gemv workgroup_y")?,
-                    match vec_width {
-                        8 => "hephaestus-gemv-t-vec8",
-                        4 => "hephaestus-gemv-t-vec4",
-                        _ => "hephaestus-gemv-t-scalar",
-                    },
-                )
-            } else if rhs.layout.strides()[1] == 1
-                && cols.div_ceil(256) <= MAX_WORKGROUPS_PER_DIM as usize
-            {
-                let key = (
-                    TypeId::of::<GemvRowMajorKernel<T>>(),
-                    TypeId::of::<T>(),
-                    256,
-                );
-                let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
-                let pipeline =
-                    cached_pipeline_with_layout(device, key, "hephaestus-gemv-rm", bgl, || {
-                        gemv_row_major_shader_source::<T>()
-                    });
-                (
-                    pipeline,
-                    to_u32(cols.div_ceil(256), "gemv workgroup_x")?,
-                    1,
-                    "hephaestus-gemv-rm",
-                )
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
+    let non_negative_strides = lhs.layout.strides().iter().all(|&s| s >= 0)
+        && rhs.layout.strides().iter().all(|&s| s >= 0)
+        && out.layout.strides().iter().all(|&s| s >= 0);
+
+    let (pipeline, workgroups_x, workgroups_y, label) = if T::IS_F32_OR_F16
+        && rows <= GEMV_MAX_ROWS
+        && lhs_shared >= GEMV_MIN_K
+    {
+        if rhs.layout.strides()[0] == 1
+            && lhs.layout.strides()[1] == 1
+            && cols.div_ceil(4) <= MAX_WORKGROUPS_PER_DIM as usize
+        {
+            let vec_width = if can_use_transposed_f16_vec8(&lhs, &rhs, rows, lhs_shared) {
+                8
+            } else if can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared) {
+                4
             } else {
-                let key = (TypeId::of::<MatmulKernel<T>>(), TypeId::of::<T>(), 16);
-                let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
-                let pipeline =
-                    cached_pipeline_with_layout(device, key, "hephaestus-matmul", bgl, || {
-                        matmul_shader_source::<T>()
-                    });
-                (
-                    pipeline,
-                    to_u32(cols.div_ceil(16), "matmul workgroup_x")?,
-                    to_u32(rows.div_ceil(16), "matmul workgroup_y")?,
-                    "hephaestus-matmul",
-                )
-            }
+                1
+            };
+            let pipeline = gemv_transposed_pipeline::<T>(device, vec_width);
+            (
+                pipeline,
+                to_u32(cols.div_ceil(4), "gemv workgroup_x")?,
+                to_u32(rows, "gemv workgroup_y")?,
+                match vec_width {
+                    8 => "hephaestus-gemv-t-vec8",
+                    4 => "hephaestus-gemv-t-vec4",
+                    _ => "hephaestus-gemv-t-scalar",
+                },
+            )
+        } else if rhs.layout.strides()[1] == 1
+            && cols.div_ceil(256) <= MAX_WORKGROUPS_PER_DIM as usize
+        {
+            let key = (
+                TypeId::of::<GemvRowMajorKernel<T>>(),
+                TypeId::of::<T>(),
+                256,
+            );
+            let pipeline =
+                cached_pipeline_with_layout(device, key, "hephaestus-gemv-rm", bgl, || {
+                    gemv_row_major_shader_source::<T>()
+                });
+            (
+                pipeline,
+                to_u32(cols.div_ceil(256), "gemv workgroup_x")?,
+                1,
+                "hephaestus-gemv-rm",
+            )
         } else {
             let key = (TypeId::of::<MatmulKernel<T>>(), TypeId::of::<T>(), 16);
-            let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
             let pipeline =
                 cached_pipeline_with_layout(device, key, "hephaestus-matmul", bgl, || {
                     matmul_shader_source::<T>()
@@ -677,7 +682,80 @@ where
                 to_u32(rows.div_ceil(16), "matmul workgroup_y")?,
                 "hephaestus-matmul",
             )
-        };
+        }
+    } else if T::IS_F32_OR_F16 && rows > GEMV_MAX_ROWS && non_negative_strides {
+        if rows <= 32 && cols <= 32 {
+            let key = (
+                TypeId::of::<TiledMatmul32Kernel<T>>(),
+                TypeId::of::<T>(),
+                32,
+            );
+            let pipeline =
+                cached_pipeline_with_layout(device, key, "hephaestus-matmul-tiled32", bgl, || {
+                    tiled_matmul_32x32_shader_source::<T>(false)
+                });
+            (
+                pipeline,
+                to_u32(cols.div_ceil(32), "matmul workgroup_x")?,
+                to_u32(rows.div_ceil(32), "matmul workgroup_y")?,
+                "hephaestus-matmul-tiled32",
+            )
+        } else {
+            let a_mode = select_a_load_mode::<T>(
+                rows,
+                lhs_shared,
+                [lhs.layout.strides()[0], lhs.layout.strides()[1]],
+                lhs.layout.offset(),
+                1,
+                0,
+                lhs.buffer.buffer.size(),
+            );
+            let b_mode = select_b_load_mode::<T>(
+                lhs_shared,
+                cols,
+                [rhs.layout.strides()[0], rhs.layout.strides()[1]],
+                rhs.layout.offset(),
+                1,
+                0,
+                rhs.buffer.buffer.size(),
+            );
+            let mode_tag = TiledLoadMode::encode_pair(a_mode, b_mode);
+            let key = (
+                TypeId::of::<TiledMatmul64Kernel<T>>(),
+                TypeId::of::<T>(),
+                mode_tag,
+            );
+            let pipeline =
+                cached_pipeline_with_layout(device, key, "hephaestus-matmul-tiled64", bgl, || {
+                    tiled_matmul_64x64_shader_source::<T>(false, a_mode, b_mode)
+                });
+            (
+                pipeline,
+                to_u32(cols.div_ceil(64), "matmul workgroup_x")?,
+                to_u32(rows.div_ceil(64), "matmul workgroup_y")?,
+                "hephaestus-matmul-tiled64",
+            )
+        }
+    } else {
+        let key = (TypeId::of::<MatmulKernel<T>>(), TypeId::of::<T>(), 16);
+        let pipeline = cached_pipeline_with_layout(device, key, "hephaestus-matmul", bgl, || {
+            matmul_shader_source::<T>()
+        });
+        (
+            pipeline,
+            to_u32(cols.div_ceil(16), "matmul workgroup_x")?,
+            to_u32(rows.div_ceil(16), "matmul workgroup_y")?,
+            "hephaestus-matmul",
+        )
+    };
+
+    if workgroups_x > MAX_WORKGROUPS_PER_DIM || workgroups_y > MAX_WORKGROUPS_PER_DIM {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "matmul grid ({workgroups_x}, {workgroups_y}, 1) exceeds per-dimension dispatch limit ({MAX_WORKGROUPS_PER_DIM})"
+            ),
+        });
+    }
 
     let layout_binding = stage_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
     let (u_buf, u_size, u_off, cacheable) = layout_binding.dynamic_binding();
@@ -793,6 +871,14 @@ where
         });
     }
 
+    if TypeId::of::<T>() == TypeId::of::<F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: "F16 batched matmul requires DeviceFeature::ShaderF16".to_string(),
+        });
+    }
+
     if batch == 0 || m == 0 || n == 0 || lhs_k == 0 {
         return Ok(());
     }
@@ -804,16 +890,7 @@ where
             ),
         });
     }
-    let groups_x = to_u32(n.div_ceil(16), "batched_matmul workgroup_x")?;
-    let groups_y = to_u32(m.div_ceil(16), "batched_matmul workgroup_y")?;
     let groups_z = to_u32(batch, "batched_matmul workgroup_z")?;
-    if groups_x > MAX_WORKGROUPS_PER_DIM || groups_y > MAX_WORKGROUPS_PER_DIM {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!(
-                "batched matmul grid ({groups_x}, {groups_y}, {groups_z}) exceeds per-dimension dispatch limit ({MAX_WORKGROUPS_PER_DIM})"
-            ),
-        });
-    }
 
     let lhs_batch_stride = if lhs_batch == 1 {
         0
@@ -888,22 +965,108 @@ where
         b: rhs_meta,
         c: out_meta,
     };
-    let key = (
-        TypeId::of::<BatchedMatmulKernel<T>>(),
-        TypeId::of::<T>(),
-        16,
-    );
+
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
-    let pipeline =
-        cached_pipeline_with_layout(device, key, "hephaestus-batched-matmul", bgl, || {
-            batched_matmul_shader_source::<T>()
+    let non_negative_strides = lhs.layout.strides()[1] >= 0
+        && lhs.layout.strides()[2] >= 0
+        && rhs.layout.strides()[1] >= 0
+        && rhs.layout.strides()[2] >= 0
+        && out.layout.strides()[1] >= 0
+        && out.layout.strides()[2] >= 0
+        && (batch == 1
+            || (lhs_batch_stride >= 0 && rhs_batch_stride >= 0 && out_batch_stride >= 0));
+
+    let (pipeline, groups_x, groups_y, label) =
+        if T::IS_F32_OR_F16 && m > GEMV_MAX_ROWS && non_negative_strides {
+            if m <= 32 && n <= 32 {
+                let key = (
+                    TypeId::of::<TiledBatchedMatmul32Kernel<T>>(),
+                    TypeId::of::<T>(),
+                    32,
+                );
+                let pipeline = cached_pipeline_with_layout(
+                    device,
+                    key,
+                    "hephaestus-batched-matmul-tiled32",
+                    bgl,
+                    || tiled_matmul_32x32_shader_source::<T>(true),
+                );
+                (
+                    pipeline,
+                    to_u32(n.div_ceil(32), "batched_matmul workgroup_x")?,
+                    to_u32(m.div_ceil(32), "batched_matmul workgroup_y")?,
+                    "hephaestus-batched-matmul-tiled32",
+                )
+            } else {
+                let a_mode = select_a_load_mode::<T>(
+                    m,
+                    lhs_k,
+                    [lhs.layout.strides()[1], lhs.layout.strides()[2]],
+                    lhs.layout.offset(),
+                    batch,
+                    lhs_batch_stride,
+                    lhs.buffer.buffer.size(),
+                );
+                let b_mode = select_b_load_mode::<T>(
+                    rhs_k,
+                    n,
+                    [rhs.layout.strides()[1], rhs.layout.strides()[2]],
+                    rhs.layout.offset(),
+                    batch,
+                    rhs_batch_stride,
+                    rhs.buffer.buffer.size(),
+                );
+                let mode_tag = TiledLoadMode::encode_pair(a_mode, b_mode);
+                let key = (
+                    TypeId::of::<TiledBatchedMatmul64Kernel<T>>(),
+                    TypeId::of::<T>(),
+                    mode_tag,
+                );
+                let pipeline = cached_pipeline_with_layout(
+                    device,
+                    key,
+                    "hephaestus-batched-matmul-tiled64",
+                    bgl,
+                    || tiled_matmul_64x64_shader_source::<T>(true, a_mode, b_mode),
+                );
+                (
+                    pipeline,
+                    to_u32(n.div_ceil(64), "batched_matmul workgroup_x")?,
+                    to_u32(m.div_ceil(64), "batched_matmul workgroup_y")?,
+                    "hephaestus-batched-matmul-tiled64",
+                )
+            }
+        } else {
+            let key = (
+                TypeId::of::<BatchedMatmulKernel<T>>(),
+                TypeId::of::<T>(),
+                16,
+            );
+            let pipeline =
+                cached_pipeline_with_layout(device, key, "hephaestus-batched-matmul", bgl, || {
+                    batched_matmul_shader_source::<T>()
+                });
+            (
+                pipeline,
+                to_u32(n.div_ceil(16), "batched_matmul workgroup_x")?,
+                to_u32(m.div_ceil(16), "batched_matmul workgroup_y")?,
+                "hephaestus-batched-matmul",
+            )
+        };
+
+    if groups_x > MAX_WORKGROUPS_PER_DIM || groups_y > MAX_WORKGROUPS_PER_DIM {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "batched matmul grid ({groups_x}, {groups_y}, {groups_z}) exceeds per-dimension dispatch limit ({MAX_WORKGROUPS_PER_DIM})"
+            ),
         });
+    }
 
     let layout_binding = device.stage_uniform(eunomia::layout::bytes_of(&packed_layouts))?;
     let (u_buf, u_size, u_off, cacheable) = layout_binding.dynamic_binding();
     let bind_group = device.cached_dynamic_bind_group(
         DynamicLayoutKind::Matmul,
-        "hephaestus-batched-matmul",
+        label,
         &[
             (&lhs.buffer.buffer, None),
             (&rhs.buffer.buffer, None),
@@ -913,15 +1076,11 @@ where
         cacheable,
     );
 
-    device.submit_pass_or_batch_retained(
-        "hephaestus-batched-matmul",
-        layout_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[u_off]);
-            pass.dispatch_workgroups(groups_x, groups_y, groups_z);
-        },
-    )
+    device.submit_pass_or_batch_retained(label, layout_binding.into_retained(), |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[u_off]);
+        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+    })
 }
 
 /// Allocate and compute batched matrix multiplication on the GPU.

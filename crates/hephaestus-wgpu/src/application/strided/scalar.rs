@@ -8,13 +8,14 @@ use hephaestus_core::{
 use leto::Layout;
 
 use crate::application::canary;
-use crate::application::pipeline::cached_pipeline;
+use crate::application::pipeline::cached_pipeline_with_layout;
+use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
 
-use super::encode::encode_strided;
+use super::encode::encode_strided_scalar;
 use super::shaders::scalar_shader;
-use super::types::{StridedOperand, StridedScalarKernel};
+use super::types::{StridedDynScalarKernel, StridedOperand};
 use super::validate::validate_out;
 
 /// Run `out[idx] = op(a[idx], scalar)` over logical indices of `out_layout`,
@@ -68,33 +69,26 @@ where
         ],
     };
 
-    // Pooled uniform scalar (matches the contiguous scalar path): no per-call
-    // storage operand allocation. queue.write_buffer is queue-ordered, so the
-    // recycled uniform cannot race in-flight dispatches.
     let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
-    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
-
-    device
-        .queue()
-        .write_buffer(&scalar_buffer, 0, &scalar_bytes);
-
-    let pipeline = cached_pipeline(
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemScalar);
+    let pipeline = cached_pipeline_with_layout(
         device,
         (
-            TypeId::of::<StridedScalarKernel<Op>>(),
+            TypeId::of::<StridedDynScalarKernel<Op>>(),
             TypeId::of::<T>(),
             width.get(),
         ),
         "hephaestus-strided-scalar",
+        bgl,
         || scalar_shader::<Op, T>(width),
     );
-    let scalar_handle = wgpu::Buffer::clone(&scalar_buffer);
-    encode_strided(
+    encode_strided_scalar(
         device,
         &pipeline,
         &meta,
-        &[&a.buffer.buffer, &scalar_handle, &out.buffer.buffer],
-        [scalar_buffer],
+        &a.buffer.buffer,
+        &scalar_bytes,
+        &out.buffer.buffer,
         len,
         width,
         "hephaestus-strided-scalar",

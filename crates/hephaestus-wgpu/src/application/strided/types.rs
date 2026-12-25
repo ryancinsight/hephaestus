@@ -12,10 +12,11 @@ use crate::infrastructure::buffer::WgpuBuffer;
 pub type StridedOperand<'a, T, const N: usize> =
     hephaestus_core::StridedOperand<'a, WgpuBuffer<T>, N>;
 
-/// Pipeline-cache discriminators so strided kernels never collide with the
-/// contiguous kernels of the same `Op` in the `(TypeId, TypeId)` cache key.
-pub(crate) struct StridedBinaryKernel<Op>(PhantomData<Op>);
-pub(crate) struct StridedUnaryKernel<Op>(PhantomData<Op>);
-pub(crate) struct StridedScalarKernel<Op>(PhantomData<Op>);
+/// Pipeline-cache discriminators so strided dynamic-layout kernels never
+/// collide with other kernels of the same `Op` in the `(TypeId, TypeId, u32)`
+/// cache key.
+pub(crate) struct StridedDynBinaryKernel<Op>(PhantomData<Op>);
+pub(crate) struct StridedDynUnaryKernel<Op>(PhantomData<Op>);
+pub(crate) struct StridedDynScalarKernel<Op>(PhantomData<Op>);
 
 const _: () = assert!(core::mem::size_of::<StridedMeta>() == 144);
