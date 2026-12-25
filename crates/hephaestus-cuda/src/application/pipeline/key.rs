@@ -94,6 +94,11 @@ pub(crate) enum PipelineKey {
         scalar: TypeId,
         width: u32,
     },
+    StridedBinaryInPlace {
+        op: TypeId,
+        scalar: TypeId,
+        width: u32,
+    },
     StridedUnary {
         op: TypeId,
         scalar: TypeId,
@@ -177,6 +182,10 @@ pub(crate) enum PipelineKey {
         width: u32,
     },
     EmbeddingScatter {
+        scalar: TypeId,
+        width: u32,
+    },
+    EmbeddingScatterUnchecked {
         scalar: TypeId,
         width: u32,
     },

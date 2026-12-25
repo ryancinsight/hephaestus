@@ -3,8 +3,8 @@ use std::marker::PhantomData;
 
 use eunomia::Pod;
 use hephaestus_core::{
-    BinaryExpr, BlockWidth, DialectScalar, ElementwiseOps, HephaestusError, Result, StridedView,
-    TypedBinaryExpr, UnaryExpr, Wgsl,
+    BinaryExpr, BlockWidth, DeviceFeature, DialectScalar, ElementwiseOps, HephaestusError,
+    IdentityOp, Result, StridedView, TypedBinaryExpr, UnaryExpr, Wgsl,
 };
 
 use crate::application::canary;
@@ -20,8 +20,8 @@ use super::binary::prepare_binary_inner;
 use super::dispatch::dispatch_prepared;
 use super::scalar::{prepare_scalar_inner, scalar_shader};
 use super::shaders::{
-    ContigMeta, binary_shader, contig_binary_shader, contig_scalar_shader, contig_unary_shader,
-    unary_shader,
+    ContigMeta, binary_inplace_shader, binary_shader, contig_binary_inplace_shader,
+    contig_binary_shader, contig_scalar_shader, contig_unary_shader, unary_shader,
 };
 use super::typed::SeamTypedExpr;
 use super::types::PreparedElementwise;
@@ -31,12 +31,26 @@ use super::validate::validate_rank;
 
 struct ContigUnaryKernel<Op>(PhantomData<Op>);
 struct ContigBinaryKernel<Op>(PhantomData<Op>);
+struct ContigBinaryInPlaceKernel<Op>(PhantomData<Op>);
 struct ContigScalarKernel<Op>(PhantomData<Op>);
 // Dedicated markers so direct dynamic-layout strided pipelines never collide
 // in `pipeline_cache` with `PreparedElementwise`'s auto-derived static layouts.
 struct DirectStridedUnaryKernel<Op>(PhantomData<Op>);
 struct DirectStridedBinaryKernel<Op>(PhantomData<Op>);
+struct DirectStridedBinaryInPlaceKernel<Op>(PhantomData<Op>);
 struct DirectStridedScalarKernel<Op>(PhantomData<Op>);
+
+#[inline]
+fn require_f16_feature<T: 'static>(device: &WgpuDevice, operation: &str) -> Result<()> {
+    if TypeId::of::<T>() == TypeId::of::<eunomia::F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: format!("{operation} F16 requires DeviceFeature::ShaderF16"),
+        });
+    }
+    Ok(())
+}
 
 #[inline]
 fn is_contig_zero_offset<const N: usize>(layout: &leto::Layout<N>) -> bool {
@@ -466,6 +480,138 @@ where
     )
 }
 
+fn direct_binary_update_inplace_into<Op, T, const N: usize>(
+    device: &WgpuDevice,
+    dst: StridedView<'_, WgpuBuffer<T>, N>,
+    rhs: StridedView<'_, WgpuBuffer<T>, N>,
+) -> Result<()>
+where
+    Op: BinaryExpr<Wgsl> + 'static,
+    T: DialectScalar<Wgsl> + Pod + 'static,
+{
+    let expr = <Op as BinaryExpr<Wgsl>>::EXPR;
+    canary::require_template_safe::<T>(device, expr, "in-place binary elementwise")?;
+    require_f16_feature::<T>(device, "binary_update_inplace_into")?;
+    validate_rank::<N>()?;
+    validate_buffer_owner(dst.buffer, device, "in-place binary elementwise dst")?;
+    validate_buffer_owner(rhs.buffer, device, "in-place binary elementwise rhs")?;
+
+    let dst_layout = dst.layout;
+    if dst.buffer.aliases(rhs.buffer) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "destination buffer must not alias rhs buffer".to_string(),
+        });
+    }
+    let len = validate_out(dst.buffer, dst_layout)?;
+    let fast_contig = is_contig_zero_offset(dst_layout)
+        && is_contig_zero_offset(rhs.layout)
+        && rhs.layout.shape() == dst_layout.shape();
+
+    if fast_contig {
+        rhs.layout
+            .validate_storage_len(rhs.buffer.len)
+            .map_err(map_layout_err)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let meta = ContigMeta {
+            len: to_u32(len, "dispatch size")?,
+            _pad: [0; 3],
+        };
+        let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemUnary);
+        let pipeline = try_cached_pipeline_with_layout(
+            device,
+            (
+                TypeId::of::<ContigBinaryInPlaceKernel<Op>>(),
+                TypeId::of::<T>(),
+                BlockWidth::DEFAULT.get(),
+            ),
+            "hephaestus-seam-binary-inplace-contig",
+            bgl,
+            || contig_binary_inplace_shader::<T>(BlockWidth::DEFAULT, expr),
+        )?;
+        let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+        let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+        let bind_group = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::ElemUnary,
+            "hephaestus-seam-binary-inplace-contig",
+            &[
+                (u_buf, u_size),
+                (&rhs.buffer.buffer, None),
+                (&dst.buffer.buffer, None),
+            ],
+            cacheable,
+        );
+        return device.submit_pass_or_batch_retained(
+            "hephaestus-seam-binary-inplace-contig",
+            meta_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            },
+        );
+    }
+
+    let rhs_layout = rhs
+        .layout
+        .broadcast(dst_layout.shape())
+        .map_err(map_layout_err)?;
+    rhs_layout
+        .validate_storage_len(rhs.buffer.len)
+        .map_err(map_layout_err)?;
+    if len == 0 {
+        return Ok(());
+    }
+    let meta = crate::application::strided::StridedMeta {
+        shape: pad_shape(dst_layout.shape())?,
+        a_strides: pad_strides(rhs_layout.strides())?,
+        b_strides: [0; 8],
+        out_strides: pad_strides(dst_layout.strides())?,
+        offsets: [
+            to_u32(rhs_layout.offset(), "rhs offset")?,
+            0,
+            to_u32(dst_layout.offset(), "dst offset")?,
+            to_u32(len, "dispatch size")?,
+        ],
+    };
+    let (groups_x, groups_y) = workgroups_2d(workgroups(len, BlockWidth::DEFAULT)?)?;
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemUnary);
+    let pipeline = try_cached_pipeline_with_layout(
+        device,
+        (
+            TypeId::of::<DirectStridedBinaryInPlaceKernel<Op>>(),
+            TypeId::of::<T>(),
+            BlockWidth::DEFAULT.get(),
+        ),
+        "hephaestus-seam-binary-inplace",
+        bgl,
+        || binary_inplace_shader::<T>(BlockWidth::DEFAULT, expr),
+    )?;
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::ElemUnary,
+        "hephaestus-seam-binary-inplace",
+        &[
+            (u_buf, u_size),
+            (&rhs.buffer.buffer, None),
+            (&dst.buffer.buffer, None),
+        ],
+        cacheable,
+    );
+    device.submit_pass_or_batch_retained(
+        "hephaestus-seam-binary-inplace",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        },
+    )
+}
+
 impl<T> ElementwiseOps<WgpuDevice, T> for WgpuElementwiseOps
 where
     T: DialectScalar<Wgsl> + Pod + Send + Sync + 'static,
@@ -634,5 +780,27 @@ where
             output,
             <Op as TypedBinaryExpr<Wgsl, T>>::EXPR,
         )
+    }
+
+    fn copy_strided_into<const N: usize>(
+        &self,
+        device: &WgpuDevice,
+        src: StridedView<'_, WgpuBuffer<T>, N>,
+        dst: StridedView<'_, WgpuBuffer<T>, N>,
+    ) -> Result<()> {
+        require_f16_feature::<T>(device, "copy_strided_into")?;
+        direct_unary_into::<IdentityOp, T, N>(device, src, dst)
+    }
+
+    fn binary_update_inplace_into<Op, const N: usize>(
+        &self,
+        device: &WgpuDevice,
+        dst: StridedView<'_, WgpuBuffer<T>, N>,
+        rhs: StridedView<'_, WgpuBuffer<T>, N>,
+    ) -> Result<()>
+    where
+        Op: BinaryExpr<Self::Dialect>,
+    {
+        direct_binary_update_inplace_into::<Op, T, N>(device, dst, rhs)
     }
 }

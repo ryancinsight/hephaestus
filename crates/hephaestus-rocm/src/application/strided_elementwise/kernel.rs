@@ -122,3 +122,29 @@ extern "C" __global__ void scalar_strided_kernel(
         expr = Op::EXPR,
     )
 }
+
+pub(crate) fn binary_inplace_shader<T: DialectScalar<HipC>>(expr: &'static str) -> String {
+    format!(
+        r#"
+{meta}
+extern "C" __global__ void binary_inplace_strided_kernel(
+    Meta lmeta,
+    const {ty}* rhs_ptr,
+    {ty}* dst_ptr
+) {{
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= lmeta.offsets[3]) {{
+        return;
+    }}
+{decode}
+    {ty} lhs = dst_ptr[out_offset];
+    {ty} rhs = rhs_ptr[a_offset];
+    dst_ptr[out_offset] = {expr};
+}}
+"#,
+        meta = hip_meta(),
+        decode = hip_decode(),
+        ty = T::TYPE_TOKEN,
+        expr = expr,
+    )
+}

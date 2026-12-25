@@ -154,4 +154,35 @@ where
             prepared,
         )
     }
+
+    fn copy_strided_into<const N: usize>(
+        &self,
+        device: &MetalDevice,
+        src: StridedView<'_, MetalBuffer<T>, N>,
+        dst: StridedView<'_, MetalBuffer<T>, N>,
+    ) -> Result<()> {
+        <WgpuElementwiseOps as ElementwiseOps<WgpuDevice, T>>::copy_strided_into::<N>(
+            &self.inner,
+            device.wgpu_device(),
+            StridedView::new(&src.buffer.inner, src.layout),
+            StridedView::new(&dst.buffer.inner, dst.layout),
+        )
+    }
+
+    fn binary_update_inplace_into<Op, const N: usize>(
+        &self,
+        device: &MetalDevice,
+        dst: StridedView<'_, MetalBuffer<T>, N>,
+        rhs: StridedView<'_, MetalBuffer<T>, N>,
+    ) -> Result<()>
+    where
+        Op: BinaryExpr<Self::Dialect>,
+    {
+        <WgpuElementwiseOps as ElementwiseOps<WgpuDevice, T>>::binary_update_inplace_into::<Op, N>(
+            &self.inner,
+            device.wgpu_device(),
+            StridedView::new(&dst.buffer.inner, dst.layout),
+            StridedView::new(&rhs.buffer.inner, rhs.layout),
+        )
+    }
 }

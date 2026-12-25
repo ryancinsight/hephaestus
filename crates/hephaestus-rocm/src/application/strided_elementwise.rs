@@ -15,7 +15,7 @@ pub(crate) mod kernel;
 pub(crate) mod metadata;
 
 pub use hephaestus_core::MAX_STRIDED_RANK;
-use kernel::{binary_shader, scalar_shader, unary_shader};
+use kernel::{binary_inplace_shader, binary_shader, scalar_shader, unary_shader};
 use metadata::{
     StridedMeta, binary_strided_meta, map_layout_err, scalar_strided_meta, unary_strided_meta,
 };
@@ -395,4 +395,40 @@ where
         width,
     )?;
     Ok(output)
+}
+
+pub(crate) fn launch_binary_inplace<Op, T>(
+    device: &RocmDevice,
+    rhs: &RocmBuffer<T>,
+    dst: &RocmBuffer<T>,
+    meta: StridedMeta,
+    width: BlockWidth,
+    len: usize,
+) -> Result<()>
+where
+    Op: BinaryExpr<HipC>,
+    T: DialectScalar<HipC> + Pod,
+{
+    let key = PipelineKey::StridedBinaryInPlace {
+        op: core::any::TypeId::of::<Op>(),
+        scalar: core::any::TypeId::of::<T>(),
+        width: width.get(),
+    };
+    let kernel = cached_kernel(device, key, "binary_inplace_strided_kernel", || {
+        binary_inplace_shader::<T>(<Op as BinaryExpr<HipC>>::EXPR)
+    })?;
+    let mut meta = meta;
+    let mut rhs_ptr: DevicePtr = rhs.raw();
+    let mut dst_ptr: DevicePtr = dst.raw();
+    let mut args: [*mut core::ffi::c_void; 3] = [
+        core::ptr::addr_of_mut!(meta).cast::<StridedMeta>().cast(),
+        core::ptr::addr_of_mut!(rhs_ptr).cast::<DevicePtr>().cast(),
+        core::ptr::addr_of_mut!(dst_ptr).cast::<DevicePtr>().cast(),
+    ];
+    launch_kernel(
+        device,
+        &kernel,
+        LaunchConfig::linear(grid_size(len, width)?, width),
+        &mut args,
+    )
 }

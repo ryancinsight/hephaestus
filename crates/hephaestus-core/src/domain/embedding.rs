@@ -143,6 +143,44 @@ pub trait EmbeddingOps<D: ComputeDevice, T: Pod> {
             }),
         }
     }
+
+    /// Scatter-add the upstream gradient into the table gradient, in place,
+    /// optionally ignoring updates whose index equals `padding_idx`, without
+    /// device-to-host out-of-range index readback.
+    ///
+    /// Callers must guarantee every index in `indices` is `< num_embeddings`
+    /// (or accept a safe no-op for out-of-range indices). The default
+    /// implementation delegates to [`Self::scatter_add_into_with_padding`];
+    /// backends may override this with a zero-readback dispatch suitable for
+    /// command-encoder batching.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed dispatch error when the buffer lengths do not agree
+    /// with `num_embeddings`/`embedding_dim`, when `padding_idx` is out of
+    /// range, when buffers violate aliasing/ownership rules, or when the
+    /// backend dispatch fails.
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_add_into_unchecked(
+        &self,
+        device: &D,
+        grad_table: &D::Buffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &D::Buffer<u32>,
+        grad_output: &D::Buffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        self.scatter_add_into_with_padding(
+            device,
+            grad_table,
+            num_embeddings,
+            embedding_dim,
+            indices,
+            grad_output,
+            padding_idx,
+        )
+    }
 }
 
 /// Validate an optional embedding padding index against `num_embeddings`.

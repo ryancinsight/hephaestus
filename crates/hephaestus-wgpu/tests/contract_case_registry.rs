@@ -303,15 +303,18 @@ contract_cases!(
     slab_and_batch_contracts::batch_uniform_arena_consecutive_batches_no_clobbering,
     slab_and_batch_contracts::bind_group_cache_hits_invalidation_and_prepared_isolation,
     h2_kernels_contracts::h2_review_edge_regressions,
+    rmw_and_scatter_unchecked_contracts::scatter_add_into_unchecked_parity_padding_oob_and_batch,
+    rmw_and_scatter_unchecked_contracts::copy_strided_into_preserves_outside_and_rejects_aliases,
+    rmw_and_scatter_unchecked_contracts::binary_update_inplace_into_rmw_preserves_outside_and_rejects_aliases,
 );
 
-// The registration inventory partitions into disjoint sets: 182 unconditional
+// The registration inventory partitions into disjoint sets: 185 unconditional
 // cases, 44 decomposition-only cases, two sparse-only cases, and three cases
 // enabled by either optional feature. Native-precision capability/rejection
 // contracts belong to the unconditional set. These cardinalities retain the
 // independent migration guard for every feature combination.
 pub(crate) const EXPECTED_CONTRACT_CASES: usize =
-    182 + if cfg!(feature = "decomposition") {
+    185 + if cfg!(feature = "decomposition") {
         44
     } else {
         0

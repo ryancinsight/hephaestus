@@ -105,6 +105,40 @@ fn scatter_source<T: DialectScalar<HipC> + IdentityToken<SumOp, HipC>>() -> Stri
     )
 }
 
+fn scatter_unchecked_source<T: DialectScalar<HipC> + IdentityToken<SumOp, HipC>>() -> String {
+    format!(
+        r#"{prelude}extern "C" __global__ void embedding_scatter_unchecked_kernel(
+    const {ty}* grad_out,
+    const unsigned int* indices,
+    {ty}* grad_table,
+    unsigned int embedding_dim,
+    unsigned int num_embeddings,
+    unsigned int rows,
+    unsigned int padding_idx
+) {{
+    unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < num_embeddings) {{
+        if (r == padding_idx) {{
+            return;
+        }}
+        for (unsigned int d = 0u; d < embedding_dim; ++d) {{
+            {ty} acc = {identity};
+            for (unsigned int i = 0u; i < rows; ++i) {{
+                if (indices[i] == r) {{
+                    acc = acc + grad_out[i * embedding_dim + d];
+                }}
+            }}
+            grad_table[r * embedding_dim + d] = grad_table[r * embedding_dim + d] + acc;
+        }}
+    }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        ty = T::TYPE_TOKEN,
+        identity = <T as IdentityToken<SumOp, HipC>>::TOKEN,
+    )
+}
+
 /// Shared gather/scatter dispatch plumbing: kernel fetch, argument
 /// marshalling, launch, and error-flag download.
 ///
@@ -308,5 +342,85 @@ where
             num_embeddings,
         }
         .run()
+    }
+
+    fn scatter_add_into_unchecked(
+        &self,
+        device: &RocmDevice,
+        grad_table: &RocmBuffer<T>,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        indices: &RocmBuffer<u32>,
+        grad_out: &RocmBuffer<T>,
+        padding_idx: Option<usize>,
+    ) -> Result<()> {
+        if !grad_table.belongs_to(device)
+            || !indices.belongs_to(device)
+            || !grad_out.belongs_to(device)
+        {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm embedding scatter-add buffer belongs to a different device"
+                    .to_string(),
+            });
+        }
+        if grad_table.aliases(grad_out) || grad_table.aliases(indices) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "embedding scatter_add grad_table must not alias indices or grad_out"
+                    .to_string(),
+            });
+        }
+        let rows = validate_embedding_scatter_add_shape(
+            grad_table.len(),
+            num_embeddings,
+            embedding_dim,
+            indices.len(),
+            grad_out.len(),
+        )?;
+        let padding_idx = validate_embedding_padding_idx(padding_idx, num_embeddings)?;
+        if rows == 0 || num_embeddings == 0 || embedding_dim == 0 {
+            return Ok(());
+        }
+
+        let width = BlockWidth::DEFAULT;
+        let kernel = cached_kernel(
+            device,
+            PipelineKey::EmbeddingScatterUnchecked {
+                scalar: TypeId::of::<T>(),
+                width: width.get(),
+            },
+            "embedding_scatter_unchecked_kernel",
+            scatter_unchecked_source::<T>,
+        )?;
+        let mut grad_out_ptr: DevicePtr = grad_out.raw();
+        let mut indices_ptr: DevicePtr = indices.raw();
+        let mut grad_table_ptr: DevicePtr = grad_table.raw();
+        let mut dim_val = to_u32(embedding_dim, "embedding dimension")?;
+        let mut num_val = to_u32(num_embeddings, "embedding count")?;
+        let mut rows_val = to_u32(rows, "embedding row count")?;
+        let mut padding_val = padding_idx
+            .map(|idx| to_u32(idx, "embedding padding index"))
+            .transpose()?
+            .unwrap_or(u32::MAX);
+        let mut args: [*mut core::ffi::c_void; 7] = [
+            core::ptr::addr_of_mut!(grad_out_ptr)
+                .cast::<DevicePtr>()
+                .cast(),
+            core::ptr::addr_of_mut!(indices_ptr)
+                .cast::<DevicePtr>()
+                .cast(),
+            core::ptr::addr_of_mut!(grad_table_ptr)
+                .cast::<DevicePtr>()
+                .cast(),
+            core::ptr::addr_of_mut!(dim_val).cast::<u32>().cast(),
+            core::ptr::addr_of_mut!(num_val).cast::<u32>().cast(),
+            core::ptr::addr_of_mut!(rows_val).cast::<u32>().cast(),
+            core::ptr::addr_of_mut!(padding_val).cast::<u32>().cast(),
+        ];
+        launch_kernel(
+            device,
+            &kernel,
+            LaunchConfig::linear(grid_size(num_embeddings, width)?, width),
+            &mut args,
+        )
     }
 }
