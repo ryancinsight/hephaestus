@@ -391,7 +391,6 @@ fn gemv_transposed_shader_source<T: MatmulZero>(
 
     let ty = T::TYPE_TOKEN;
     let mut sg_reduce = String::new();
-    let mut smem_reduce = String::new();
     for r in 0..m_tile {
         let _ = writeln!(sg_reduce, "    let sg_sum{r} = subgroupAdd(acc{r});");
     }
@@ -405,30 +404,68 @@ fn gemv_transposed_shader_source<T: MatmulZero>(
              \x20           }}\n"
         );
     }
+    let mut smem_store = String::new();
+    let mut smem_step16 = String::new();
+    let mut smem_step8 = String::new();
+    let mut smem_step4 = String::new();
+    let mut smem_step2 = String::new();
+    let mut smem_write = String::new();
     for r in 0..m_tile {
+        let slot = format!("lane_col * {m_tile}u + {r}u");
+        let _ = writeln!(smem_store, "    smem[{slot}][tid] = acc{r};");
+        let _ = writeln!(
+            smem_step16,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 16u];"
+        );
+        let _ = writeln!(
+            smem_step8,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 8u];"
+        );
+        let _ = writeln!(
+            smem_step4,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 4u];"
+        );
+        let _ = writeln!(
+            smem_step2,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 2u];"
+        );
         let _ = write!(
-            smem_reduce,
-            "    smem[lane_col][tid] = acc{r};\n\
-             \x20   workgroupBarrier();\n\
-             \x20   if (tid < 16u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 16u]; }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20   if (tid < 8u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 8u]; }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20   if (tid < 4u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 4u]; }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20   if (tid < 2u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 2u]; }}\n\
-             \x20   workgroupBarrier();\n\
-             \x20   if (tid == 0u && col < n && {r}u < m) {{\n\
-             \x20       let offset_c = i32(c_layout.offset) + {r} * c_layout.strides.x + i32(col) * c_layout.strides.y;\n\
-             \x20       c[u32(offset_c)] = {ty}(smem[lane_col][0] + smem[lane_col][1]);\n\
-             \x20   }}\n\
-             \x20   workgroupBarrier();\n"
+            smem_write,
+            "        if ({r}u < m) {{\n\
+             \x20           let offset_c = i32(c_layout.offset) + {r} * c_layout.strides.x + i32(col) * c_layout.strides.y;\n\
+             \x20           c[u32(offset_c)] = {ty}(smem[{slot}][0] + smem[{slot}][1]);\n\
+             \x20       }}\n"
         );
     }
+    let smem_reduce = format!(
+        "{smem_store}\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 16u) {{\n\
+         {smem_step16}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 8u) {{\n\
+         {smem_step8}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 4u) {{\n\
+         {smem_step4}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 2u) {{\n\
+         {smem_step2}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid == 0u && col < n) {{\n\
+         {smem_write}\
+         \x20   }}\n"
+    );
+    let smem_rows = 4 * m_tile;
+    let smem_decl_str = format!("var<workgroup> smem: array<array<f32, 32>, {smem_rows}>;");
 
     let (smem_decl, sg_builtins, reduce_block) = if use_subgroups {
         (
-            "var<workgroup> smem: array<array<f32, 32>, 4>;",
+            smem_decl_str,
             "\n    @builtin(subgroup_size) sg_size: u32,",
             format!(
                 "{sg_reduce}\
@@ -442,11 +479,7 @@ fn gemv_transposed_shader_source<T: MatmulZero>(
             ),
         )
     } else {
-        (
-            "var<workgroup> smem: array<array<f32, 32>, 4>;",
-            "",
-            smem_reduce,
-        )
+        (smem_decl_str, "", smem_reduce)
     };
     format!(
         r#"{prelude}

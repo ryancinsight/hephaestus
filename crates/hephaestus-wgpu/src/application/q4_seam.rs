@@ -195,9 +195,17 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     let ty = T::TYPE_TOKEN;
     let mut sg_reduce = String::new();
     let mut sg_store = String::new();
-    let mut smem_reduce = String::new();
+    let mut smem_store = String::new();
+    let mut smem_step16 = String::new();
+    let mut smem_step8 = String::new();
+    let mut smem_step4 = String::new();
+    let mut smem_step2 = String::new();
+    let mut smem_write = String::new();
+    let slots_per_sg = n_per_sg * m_tile;
     for c in 0..n_per_sg {
         for r in 0..m_tile {
+            let local_idx = c * m_tile + r;
+            let slot = format!("lane_col * {slots_per_sg}u + {local_idx}u");
             let _ = writeln!(
                 sg_reduce,
                 "    let sg_sum_{c}_{r} = subgroupAdd(acc_{c}_{r});"
@@ -208,27 +216,57 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
                  \x20               out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(sg_sum_{c}_{r});\n\
                  \x20           }}\n"
             );
+            let _ = writeln!(smem_store, "    smem[{slot}][tid] = acc_{c}_{r};");
+            let _ = writeln!(
+                smem_step16,
+                "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 16u];"
+            );
+            let _ = writeln!(
+                smem_step8,
+                "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 8u];"
+            );
+            let _ = writeln!(
+                smem_step4,
+                "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 4u];"
+            );
+            let _ = writeln!(
+                smem_step2,
+                "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 2u];"
+            );
             let _ = write!(
-                smem_reduce,
-                "    smem[lane_col][tid] = acc_{c}_{r};\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 16u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 16u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 8u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 8u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 4u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 4u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 2u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 2u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid == 0u && (col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
-                 \x20       out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(smem[lane_col][0] + smem[lane_col][1]);\n\
-                 \x20   }}\n\
-                 \x20   workgroupBarrier();\n"
+                smem_write,
+                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
+                 \x20           out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(smem[{slot}][0] + smem[{slot}][1]);\n\
+                 \x20       }}\n"
             );
         }
     }
+    let smem_reduce = format!(
+        "{smem_store}\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 16u) {{\n\
+         {smem_step16}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 8u) {{\n\
+         {smem_step8}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 4u) {{\n\
+         {smem_step4}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 2u) {{\n\
+         {smem_step2}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid == 0u) {{\n\
+         {smem_write}\
+         \x20   }}\n"
+    );
 
-    let smem_str = format!("var<workgroup> smem: array<array<f32, 32>, {wg_y_threads}>;\n\n");
+    let smem_rows = wg_y_threads * slots_per_sg;
+    let smem_str = format!("var<workgroup> smem: array<array<f32, 32>, {smem_rows}>;\n\n");
     let (smem_decl, sg_builtins, reduce_block) = if use_subgroups && fixed_32_sg {
         (
             String::new(),
@@ -454,9 +492,17 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     let ty = T::TYPE_TOKEN;
     let mut sg_reduce = String::new();
     let mut sg_store = String::new();
-    let mut smem_reduce = String::new();
+    let mut smem_store = String::new();
+    let mut smem_step16 = String::new();
+    let mut smem_step8 = String::new();
+    let mut smem_step4 = String::new();
+    let mut smem_step2 = String::new();
+    let mut smem_write = String::new();
+    let slots_per_sg = n_per_sg * m_tile;
     for c in 0..n_per_sg {
         for r in 0..m_tile {
+            let local_idx = c * m_tile + r;
+            let slot = format!("lane_col * {slots_per_sg}u + {local_idx}u");
             let _ = write!(
                 sg_reduce,
                 "    let sg_g_{c}_{r} = subgroupAdd(acc_g_{c}_{r});\n    let sg_u_{c}_{r} = subgroupAdd(acc_u_{c}_{r});\n"
@@ -469,32 +515,64 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
                  \x20           }}\n"
             );
             let _ = write!(
-                smem_reduce,
-                "    smem_g[lane_col][tid] = acc_g_{c}_{r};\n\
-                 \x20   smem_u[lane_col][tid] = acc_u_{c}_{r};\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 16u) {{ smem_g[lane_col][tid] += smem_g[lane_col][tid + 16u]; smem_u[lane_col][tid] += smem_u[lane_col][tid + 16u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 8u) {{ smem_g[lane_col][tid] += smem_g[lane_col][tid + 8u]; smem_u[lane_col][tid] += smem_u[lane_col][tid + 8u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 4u) {{ smem_g[lane_col][tid] += smem_g[lane_col][tid + 4u]; smem_u[lane_col][tid] += smem_u[lane_col][tid + 4u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid < 2u) {{ smem_g[lane_col][tid] += smem_g[lane_col][tid + 2u]; smem_u[lane_col][tid] += smem_u[lane_col][tid + 2u]; }}\n\
-                 \x20   workgroupBarrier();\n\
-                 \x20   if (tid == 0u && (col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
-                 \x20       let g = smem_g[lane_col][0] + smem_g[lane_col][1];\n\
-                 \x20       let u = smem_u[lane_col][0] + smem_u[lane_col][1];\n\
-                 \x20       let silu_g = select(g / (1.0 + exp(-g)), 0.0, g < -80.0);\n\
-                 \x20       out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(silu_g * u);\n\
-                 \x20   }}\n\
-                 \x20   workgroupBarrier();\n"
+                smem_store,
+                "    smem_g[{slot}][tid] = acc_g_{c}_{r};\n    smem_u[{slot}][tid] = acc_u_{c}_{r};\n"
+            );
+            let _ = writeln!(
+                smem_step16,
+                "        smem_g[{slot}][tid] += smem_g[{slot}][tid + 16u]; smem_u[{slot}][tid] += smem_u[{slot}][tid + 16u];"
+            );
+            let _ = writeln!(
+                smem_step8,
+                "        smem_g[{slot}][tid] += smem_g[{slot}][tid + 8u]; smem_u[{slot}][tid] += smem_u[{slot}][tid + 8u];"
+            );
+            let _ = writeln!(
+                smem_step4,
+                "        smem_g[{slot}][tid] += smem_g[{slot}][tid + 4u]; smem_u[{slot}][tid] += smem_u[{slot}][tid + 4u];"
+            );
+            let _ = writeln!(
+                smem_step2,
+                "        smem_g[{slot}][tid] += smem_g[{slot}][tid + 2u]; smem_u[{slot}][tid] += smem_u[{slot}][tid + 2u];"
+            );
+            let _ = write!(
+                smem_write,
+                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
+                 \x20           let g = smem_g[{slot}][0] + smem_g[{slot}][1];\n\
+                 \x20           let u = smem_u[{slot}][0] + smem_u[{slot}][1];\n\
+                 \x20           let silu_g = select(g / (1.0 + exp(-g)), 0.0, g < -80.0);\n\
+                 \x20           out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(silu_g * u);\n\
+                 \x20       }}\n"
             );
         }
     }
+    let smem_reduce = format!(
+        "{smem_store}\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 16u) {{\n\
+         {smem_step16}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 8u) {{\n\
+         {smem_step8}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 4u) {{\n\
+         {smem_step4}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 2u) {{\n\
+         {smem_step2}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid == 0u) {{\n\
+         {smem_write}\
+         \x20   }}\n"
+    );
 
+    let smem_rows = wg_y_threads * slots_per_sg;
     let smem_str = format!(
-        "var<workgroup> smem_g: array<array<f32, 32>, {wg_y_threads}>;\n\
-         var<workgroup> smem_u: array<array<f32, 32>, {wg_y_threads}>;\n\n"
+        "var<workgroup> smem_g: array<array<f32, 32>, {smem_rows}>;\n\
+         var<workgroup> smem_u: array<array<f32, 32>, {smem_rows}>;\n\n"
     );
     let (smem_decl, sg_builtins, reduce_block) = if use_subgroups && fixed_32_sg {
         (
