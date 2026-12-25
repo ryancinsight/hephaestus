@@ -19,21 +19,29 @@ use hephaestus_wgpu::{
 use leto::Layout;
 
 fn acquire_metal_or_default() -> Option<WgpuDevice> {
-    let limits = wgpu::Limits {
+    let hi_limits = wgpu::Limits {
         max_storage_buffer_binding_size: 1024 * 1024 * 1024,
         max_buffer_size: 1024 * 1024 * 1024,
         ..wgpu::Limits::default()
     };
     let features = wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP;
     if let Ok(dev) =
-        WgpuDevice::try_default_with_features_and_limits("q4-test", features, limits.clone())
+        WgpuDevice::try_default_with_features_and_limits("q4-test", features, hi_limits.clone())
     {
         return Some(dev);
     }
     if let Ok(dev) = WgpuDevice::try_default_with_features_and_limits(
         "q4-test",
         wgpu::Features::SHADER_F16,
-        limits,
+        hi_limits,
+    ) {
+        return Some(dev);
+    }
+    // Standard WebGPU limits (8 storage buffers/stage) for software Vulkan/Lavapipe CI.
+    if let Ok(dev) = WgpuDevice::try_default_with_features_and_limits(
+        "q4-test",
+        wgpu::Features::empty(),
+        wgpu::Limits::default(),
     ) {
         return Some(dev);
     }
