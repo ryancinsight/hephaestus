@@ -6,13 +6,16 @@ use std::any::TypeId;
 
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
-    BlockWidth, DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError, Result, RmsNormOps,
-    RotaryEmbeddingOps, SwiGluOps, Wgsl, validate_rms_norm_offset_shape, validate_rms_norm_shape,
-    validate_rope_shape, validate_swiglu_shape,
+    BlockWidth, DeviceBuffer, DeviceFeature, DialectScalar, HephaestusError,
+    QkNormRopeKvWriteConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps, Wgsl,
+    validate_qk_norm_rope_kv_write_config, validate_rms_norm_offset_shape,
+    validate_rms_norm_residual_shape, validate_rms_norm_shape, validate_rope_shape,
+    validate_swiglu_shape,
 };
 
 use crate::application::pipeline::{
-    cached_pipeline_with_layout, try_cached_pipeline_with_layout, workgroups, workgroups_2d,
+    MAX_WORKGROUPS_PER_DIM, cached_pipeline_with_layout, try_cached_pipeline_with_layout,
+    workgroups, workgroups_2d,
 };
 use crate::application::strided::to_u32;
 use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
@@ -54,12 +57,36 @@ struct SwiGluMeta {
 
 const _: () = assert!(core::mem::size_of::<SwiGluMeta>() == 16);
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QkNormRopeKvWriteMeta {
+    batch: u32,
+    seq_len: u32,
+    n_q: u32,
+    n_kv: u32,
+    d_head: u32,
+    pos_offset: u32,
+    kv_stride: u32,
+    kv_write_offset: u32,
+    eps: f32,
+    apply_qk_norm: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<QkNormRopeKvWriteMeta>() == 48);
+
 struct RmsNormScalarKernel;
 struct RmsNormVec4Kernel;
 struct RmsNormInPlaceScalarKernel;
 struct RmsNormInPlaceVec4Kernel;
+struct RmsNormResidualScalarKernel;
+struct RmsNormResidualVec4Kernel;
+struct RmsNormResidualInPlaceScalarKernel;
+struct RmsNormResidualInPlaceVec4Kernel;
 struct RopeKernel;
 struct RopeInPlaceKernel;
+struct QkNormRopeKvWriteKernel;
 struct SwiGluScalarKernel;
 struct SwiGluVec4Kernel;
 struct SwiGluInPlaceGateScalarKernel;
@@ -782,6 +809,606 @@ fn dispatch_swiglu<T: DialectScalar<Wgsl> + Pod>(
     })
 }
 
+fn rms_norm_residual_shader<T: DialectScalar<Wgsl>>(
+    use_vec4: bool,
+    use_subgroups: bool,
+    in_place_sum: bool,
+) -> String {
+    let elem_ty = if use_vec4 {
+        format!("vec4<{}>", T::TYPE_TOKEN)
+    } else {
+        T::TYPE_TOKEN.to_string()
+    };
+    let (bindings, x_name, sum_name) = if in_place_sum {
+        (
+            format!(
+                "@group(0) @binding(0) var<uniform> params: RmsNormMeta;\n\
+                 @group(0) @binding(1) var<storage, read_write> data: array<{elem_ty}>;\n\
+                 @group(0) @binding(2) var<storage, read> residual: array<{elem_ty}>;\n\
+                 @group(0) @binding(3) var<storage, read> weight: array<{elem_ty}>;\n\
+                 @group(0) @binding(4) var<storage, read_write> out_norm: array<{elem_ty}>;"
+            ),
+            "data",
+            "data",
+        )
+    } else {
+        (
+            format!(
+                "@group(0) @binding(0) var<uniform> params: RmsNormMeta;\n\
+                 @group(0) @binding(1) var<storage, read> x: array<{elem_ty}>;\n\
+                 @group(0) @binding(2) var<storage, read> residual: array<{elem_ty}>;\n\
+                 @group(0) @binding(3) var<storage, read> weight: array<{elem_ty}>;\n\
+                 @group(0) @binding(4) var<storage, read_write> out_sum: array<{elem_ty}>;\n\
+                 @group(0) @binding(5) var<storage, read_write> out_norm: array<{elem_ty}>;"
+            ),
+            "x",
+            "out_sum",
+        )
+    };
+    let (sum_sq_body, write_body) = if use_vec4 {
+        (
+            format!(
+                r"    let h_vec = params.hidden >> 2u;
+    let base = row * h_vec;
+    for (var i: u32 = tid; i < h_vec; i = i + 256u) {{
+        let s = vec4<f32>({x_name}[base + i]) + vec4<f32>(residual[base + i]);
+        let s_t = vec4<{ty}>(s);
+        {sum_name}[base + i] = s_t;
+        let s_q = vec4<f32>(s_t);
+        sum_sq = sum_sq + dot(s_q, s_q);
+    }}",
+                ty = T::TYPE_TOKEN
+            ),
+            format!(
+                r"    for (var i: u32 = tid; i < h_vec; i = i + 256u) {{
+        let s_q = vec4<f32>({sum_name}[base + i]);
+        let w = vec4<f32>(weight[i]);
+        out_norm[base + i] = vec4<{ty}>(s_q * scale * w);
+    }}",
+                ty = T::TYPE_TOKEN
+            ),
+        )
+    } else {
+        (
+            format!(
+                r"    let h = params.hidden;
+    let base = row * h;
+    for (var i: u32 = tid; i < h; i = i + 256u) {{
+        let s = f32({x_name}[base + i]) + f32(residual[base + i]);
+        let s_t = {ty}(s);
+        {sum_name}[base + i] = s_t;
+        let s_q = f32(s_t);
+        sum_sq = sum_sq + s_q * s_q;
+    }}",
+                ty = T::TYPE_TOKEN
+            ),
+            format!(
+                r"    for (var i: u32 = tid; i < h; i = i + 256u) {{
+        let s_q = f32({sum_name}[base + i]);
+        let w = f32(weight[i]);
+        out_norm[base + i] = {ty}(s_q * scale * w);
+    }}",
+                ty = T::TYPE_TOKEN
+            ),
+        )
+    };
+    let (sg_builtins, reduce_body) = if use_subgroups {
+        (
+            "\n    @builtin(subgroup_size) sg_size: u32,\n    @builtin(subgroup_invocation_id) sg_id: u32,",
+            r"    let sg_sum = subgroupAdd(sum_sq);
+    var total_sq: f32 = 0.0;
+    if (sg_size > 0u && sg_size <= 256u && (256u % sg_size) == 0u) {
+        let num_sgs = 256u / sg_size;
+        if (sg_id == 0u) {
+            smem[tid / sg_size] = sg_sum;
+        }
+        workgroupBarrier();
+        for (var s: u32 = 0u; s < num_sgs; s = s + 1u) {
+            total_sq = total_sq + smem[s];
+        }
+    } else {
+        smem[tid] = sum_sq;
+        workgroupBarrier();
+        for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+            if (tid < stride) {
+                smem[tid] = smem[tid] + smem[tid + stride];
+            }
+            workgroupBarrier();
+        }
+        total_sq = smem[0];
+    }
+    let scale = inverseSqrt(total_sq / f32(params.hidden) + params.eps);"
+                .to_string(),
+        )
+    } else {
+        (
+            "",
+            r"    smem[tid] = sum_sq;
+    workgroupBarrier();
+    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+        if (tid < stride) {
+            smem[tid] = smem[tid] + smem[tid + stride];
+        }
+        workgroupBarrier();
+    }
+    let scale = inverseSqrt(smem[0] / f32(params.hidden) + params.eps);"
+                .to_string(),
+        )
+    };
+    format!(
+        r#"{prelude}
+struct RmsNormMeta {{
+    rows: u32,
+    hidden: u32,
+    eps: f32,
+    x_offset: u32,
+}}
+
+{bindings}
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
+) {{
+    let row = wid.y * nwg.x + wid.x;
+    if (row >= params.rows) {{
+        return;
+    }}
+    let tid = lid.x;
+    var sum_sq: f32 = 0.0;
+{sum_sq_body}
+{reduce_body}
+{write_body}
+}}
+"#,
+        prelude = T::PRELUDE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rms_norm_residual<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    x: &WgpuBuffer<T>,
+    residual: &WgpuBuffer<T>,
+    weight: &WgpuBuffer<T>,
+    out_sum: &WgpuBuffer<T>,
+    out_norm: &WgpuBuffer<T>,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    if TypeId::of::<T>() == TypeId::of::<F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: "F16 rms_norm_residual requires DeviceFeature::ShaderF16".to_string(),
+        });
+    }
+    validate_rms_norm_residual_shape(
+        x.len(),
+        residual.len(),
+        weight.len(),
+        out_sum.len(),
+        out_norm.len(),
+        rows,
+        hidden,
+        eps,
+    )?;
+    if out_norm.aliases(x)
+        || out_norm.aliases(residual)
+        || out_norm.aliases(weight)
+        || out_norm.aliases(out_sum)
+        || out_sum.aliases(weight)
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rms_norm_residual out_norm/weight must not alias other buffers".to_string(),
+        });
+    }
+    let alias_x = out_sum.aliases(x);
+    let alias_res = out_sum.aliases(residual);
+    if alias_x && alias_res {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "rms_norm_residual out_sum cannot alias both x and residual simultaneously"
+                .to_string(),
+        });
+    }
+    if rows == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let in_place_sum = alias_x || alias_res;
+    let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
+    let use_vec4 = hidden.is_multiple_of(4)
+        && x.raw().size().is_multiple_of(vec4_bytes)
+        && residual.raw().size().is_multiple_of(vec4_bytes)
+        && weight.raw().size().is_multiple_of(vec4_bytes)
+        && out_sum.raw().size().is_multiple_of(vec4_bytes)
+        && out_norm.raw().size().is_multiple_of(vec4_bytes);
+    let type_marker = match (in_place_sum, use_vec4) {
+        (false, false) => TypeId::of::<RmsNormResidualScalarKernel>(),
+        (false, true) => TypeId::of::<RmsNormResidualVec4Kernel>(),
+        (true, false) => TypeId::of::<RmsNormResidualInPlaceScalarKernel>(),
+        (true, true) => TypeId::of::<RmsNormResidualInPlaceVec4Kernel>(),
+    };
+    let layout_kind = if in_place_sum {
+        DynamicLayoutKind::RmsNormResidualInPlace
+    } else {
+        DynamicLayoutKind::RmsNormResidual
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
+    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
+        let sg_key = (type_marker, TypeId::of::<T>(), 1);
+        if let Ok(p) = try_cached_pipeline_with_layout(
+            device,
+            sg_key,
+            "hephaestus-rms-norm-residual-sg",
+            bgl,
+            || rms_norm_residual_shader::<T>(use_vec4, true, in_place_sum),
+        ) {
+            p
+        } else {
+            let fb_key = (type_marker, TypeId::of::<T>(), 0);
+            cached_pipeline_with_layout(device, fb_key, "hephaestus-rms-norm-residual", bgl, || {
+                rms_norm_residual_shader::<T>(use_vec4, false, in_place_sum)
+            })
+        }
+    } else {
+        let fb_key = (type_marker, TypeId::of::<T>(), 0);
+        cached_pipeline_with_layout(device, fb_key, "hephaestus-rms-norm-residual", bgl, || {
+            rms_norm_residual_shader::<T>(use_vec4, false, in_place_sum)
+        })
+    };
+
+    let meta = RmsNormMeta {
+        rows: to_u32(rows, "rms_norm_residual rows")?,
+        hidden: to_u32(hidden, "rms_norm_residual hidden")?,
+        eps,
+        x_offset: 0,
+    };
+    let (groups_x, groups_y) = workgroups_2d(to_u32(rows, "rms_norm_residual grid")?)?;
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = if in_place_sum {
+        let other_ro = if alias_x { residual } else { x };
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-rms-norm-residual-ip",
+            &[
+                (u_buf, u_size),
+                (&out_sum.buffer, None),
+                (&other_ro.buffer, None),
+                (&weight.buffer, None),
+                (&out_norm.buffer, None),
+            ],
+            cacheable,
+        )
+    } else {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-rms-norm-residual",
+            &[
+                (u_buf, u_size),
+                (&x.buffer, None),
+                (&residual.buffer, None),
+                (&weight.buffer, None),
+                (&out_sum.buffer, None),
+                (&out_norm.buffer, None),
+            ],
+            cacheable,
+        )
+    };
+    device.submit_pass_or_batch_retained(
+        "hephaestus-rms-norm-residual",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
+        },
+    )
+}
+
+fn qk_norm_rope_kv_write_shader<T: DialectScalar<Wgsl>>(use_subgroups: bool) -> String {
+    let (sg_builtins, reduce_body) = if use_subgroups {
+        (
+            "\n    @builtin(subgroup_size) sg_size: u32,",
+            r"        let sg_sum = subgroupAdd(sum_sq);
+        var total_sq: f32 = 0.0;
+        if (sg_size == 32u) {
+            total_sq = sg_sum;
+        } else {
+            red[tid] = sum_sq;
+            workgroupBarrier();
+            if (tid < 16u) { red[tid] = red[tid] + red[tid + 16u]; }
+            workgroupBarrier();
+            if (tid < 8u) { red[tid] = red[tid] + red[tid + 8u]; }
+            workgroupBarrier();
+            if (tid < 4u) { red[tid] = red[tid] + red[tid + 4u]; }
+            workgroupBarrier();
+            if (tid < 2u) { red[tid] = red[tid] + red[tid + 2u]; }
+            workgroupBarrier();
+            total_sq = red[0] + red[1];
+        }
+        let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
+        )
+    } else {
+        (
+            "",
+            r"        red[tid] = sum_sq;
+        workgroupBarrier();
+        if (tid < 16u) { red[tid] = red[tid] + red[tid + 16u]; }
+        workgroupBarrier();
+        if (tid < 8u) { red[tid] = red[tid] + red[tid + 8u]; }
+        workgroupBarrier();
+        if (tid < 4u) { red[tid] = red[tid] + red[tid + 4u]; }
+        workgroupBarrier();
+        if (tid < 2u) { red[tid] = red[tid] + red[tid + 2u]; }
+        workgroupBarrier();
+        let total_sq = red[0] + red[1];
+        let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
+        )
+    };
+
+    format!(
+        r#"{prelude}
+struct QkNormRopeKvWriteMeta {{
+    batch: u32,
+    seq_len: u32,
+    n_q: u32,
+    n_kv: u32,
+    d_head: u32,
+    pos_offset: u32,
+    kv_stride: u32,
+    kv_write_offset: u32,
+    eps: f32,
+    apply_qk_norm: u32,
+    _pad0: u32,
+    _pad1: u32,
+}}
+
+@group(0) @binding(0) var<uniform> params: QkNormRopeKvWriteMeta;
+@group(0) @binding(1) var<storage, read> qkv: array<{ty}>;
+@group(0) @binding(2) var<storage, read> q_norm_w: array<{ty}>;
+@group(0) @binding(3) var<storage, read> k_norm_w: array<{ty}>;
+@group(0) @binding(4) var<storage, read> cos_tbl: array<{ty}>;
+@group(0) @binding(5) var<storage, read> sin_tbl: array<{ty}>;
+@group(0) @binding(6) var<storage, read_write> q_out: array<{ty}>;
+@group(0) @binding(7) var<storage, read_write> k_cache: array<{ty}>;
+@group(0) @binding(8) var<storage, read_write> v_cache: array<{ty}>;
+
+var<workgroup> head_buf: array<f32, 256>;
+var<workgroup> red: array<f32, 32>;
+
+@compute @workgroup_size(32)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
+) {{
+    let head_idx = wid.x;
+    let s = wid.y;
+    let b = wid.z;
+    let tid = lid.x;
+
+    let n_q = params.n_q;
+    let n_kv = params.n_kv;
+    let total_heads = n_q + 2u * n_kv;
+    if (head_idx >= total_heads || s >= params.seq_len || b >= params.batch) {{
+        return;
+    }}
+    let d_head = params.d_head;
+    let half_dim = d_head >> 1u;
+    let src_base = ((b * params.seq_len + s) * total_heads + head_idx) * d_head;
+
+    if (head_idx >= n_q + n_kv) {{
+        // V head: direct copy into v_cache[b, kv_h, kv_write_offset + s, :]
+        let kv_h = head_idx - (n_q + n_kv);
+        let dst_base = ((b * n_kv + kv_h) * params.kv_stride + (params.kv_write_offset + s)) * d_head;
+        for (var d: u32 = tid; d < d_head; d = d + 32u) {{
+            v_cache[dst_base + d] = qkv[src_base + d];
+        }}
+        return;
+    }}
+
+    let is_q = head_idx < n_q;
+    var sum_sq: f32 = 0.0;
+    for (var d: u32 = tid; d < d_head; d = d + 32u) {{
+        let v = f32(qkv[src_base + d]);
+        head_buf[d] = v;
+        sum_sq = sum_sq + v * v;
+    }}
+    if (params.apply_qk_norm != 0u) {{
+{reduce_body}
+        for (var d: u32 = tid; d < d_head; d = d + 32u) {{
+            let w = select(f32(k_norm_w[d]), f32(q_norm_w[d]), is_q);
+            head_buf[d] = head_buf[d] * scale * w;
+        }}
+    }}
+    workgroupBarrier();
+
+    let rope_row = (params.pos_offset + s) * half_dim;
+    if (is_q) {{
+        let dst_base = ((b * n_q + head_idx) * params.seq_len + s) * d_head;
+        for (var d: u32 = tid; d < half_dim; d = d + 32u) {{
+            let x0 = head_buf[d];
+            let x1 = head_buf[d + half_dim];
+            let c = f32(cos_tbl[rope_row + d]);
+            let sn = f32(sin_tbl[rope_row + d]);
+            q_out[dst_base + d] = {ty}(x0 * c - x1 * sn);
+            q_out[dst_base + d + half_dim] = {ty}(x1 * c + x0 * sn);
+        }}
+    }} else {{
+        let kv_h = head_idx - n_q;
+        let dst_base = ((b * n_kv + kv_h) * params.kv_stride + (params.kv_write_offset + s)) * d_head;
+        for (var d: u32 = tid; d < half_dim; d = d + 32u) {{
+            let x0 = head_buf[d];
+            let x1 = head_buf[d + half_dim];
+            let c = f32(cos_tbl[rope_row + d]);
+            let sn = f32(sin_tbl[rope_row + d]);
+            k_cache[dst_base + d] = {ty}(x0 * c - x1 * sn);
+            k_cache[dst_base + d + half_dim] = {ty}(x1 * c + x0 * sn);
+        }}
+    }}
+}}
+"#,
+        prelude = T::PRELUDE,
+        ty = T::TYPE_TOKEN,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    qkv: &WgpuBuffer<T>,
+    q_norm_weight: &WgpuBuffer<T>,
+    k_norm_weight: &WgpuBuffer<T>,
+    cos: &WgpuBuffer<T>,
+    sin: &WgpuBuffer<T>,
+    q_out: &WgpuBuffer<T>,
+    k_cache: &WgpuBuffer<T>,
+    v_cache: &WgpuBuffer<T>,
+    cfg: QkNormRopeKvWriteConfig,
+) -> Result<()> {
+    if TypeId::of::<T>() == TypeId::of::<F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: "F16 qk_norm_rope_kv_write requires DeviceFeature::ShaderF16".to_string(),
+        });
+    }
+    validate_qk_norm_rope_kv_write_config(
+        qkv.len(),
+        q_norm_weight.len(),
+        k_norm_weight.len(),
+        cos.len(),
+        sin.len(),
+        q_out.len(),
+        k_cache.len(),
+        v_cache.len(),
+        cfg,
+    )?;
+    let outputs = [q_out, k_cache, v_cache];
+    let inputs = [qkv, q_norm_weight, k_norm_weight, cos, sin];
+    let output_aliases_input = outputs
+        .iter()
+        .any(|o| inputs.iter().any(|inp| o.aliases(inp)));
+    if q_out.aliases(k_cache)
+        || q_out.aliases(v_cache)
+        || k_cache.aliases(v_cache)
+        || output_aliases_input
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write outputs must not alias inputs or each other"
+                .to_string(),
+        });
+    }
+    if cfg.batch == 0 || cfg.seq_len == 0 || cfg.d_head == 0 || (cfg.n_q == 0 && cfg.n_kv == 0) {
+        return Ok(());
+    }
+    let total_heads = cfg.n_q + 2 * cfg.n_kv;
+    let wg_x = to_u32(total_heads, "qk_norm_rope_kv_write workgroups_x")?;
+    let wg_y = to_u32(cfg.seq_len, "qk_norm_rope_kv_write workgroups_y")?;
+    let wg_z = to_u32(cfg.batch, "qk_norm_rope_kv_write workgroups_z")?;
+    if wg_x > MAX_WORKGROUPS_PER_DIM
+        || wg_y > MAX_WORKGROUPS_PER_DIM
+        || wg_z > MAX_WORKGROUPS_PER_DIM
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "qk_norm_rope_kv_write grid ({wg_x}, {wg_y}, {wg_z}) exceeds per-dimension limit ({MAX_WORKGROUPS_PER_DIM})"
+            ),
+        });
+    }
+
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::QkNormRopeKvWrite);
+    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
+        let sg_key = (
+            TypeId::of::<QkNormRopeKvWriteKernel>(),
+            TypeId::of::<T>(),
+            1,
+        );
+        if let Ok(p) = try_cached_pipeline_with_layout(
+            device,
+            sg_key,
+            "hephaestus-qk-norm-rope-kv-write-sg",
+            bgl,
+            || qk_norm_rope_kv_write_shader::<T>(true),
+        ) {
+            p
+        } else {
+            let fb_key = (
+                TypeId::of::<QkNormRopeKvWriteKernel>(),
+                TypeId::of::<T>(),
+                0,
+            );
+            cached_pipeline_with_layout(
+                device,
+                fb_key,
+                "hephaestus-qk-norm-rope-kv-write",
+                bgl,
+                || qk_norm_rope_kv_write_shader::<T>(false),
+            )
+        }
+    } else {
+        let fb_key = (
+            TypeId::of::<QkNormRopeKvWriteKernel>(),
+            TypeId::of::<T>(),
+            0,
+        );
+        cached_pipeline_with_layout(
+            device,
+            fb_key,
+            "hephaestus-qk-norm-rope-kv-write",
+            bgl,
+            || qk_norm_rope_kv_write_shader::<T>(false),
+        )
+    };
+
+    let meta = QkNormRopeKvWriteMeta {
+        batch: to_u32(cfg.batch, "qk_norm_rope_kv_write batch")?,
+        seq_len: to_u32(cfg.seq_len, "qk_norm_rope_kv_write seq_len")?,
+        n_q: to_u32(cfg.n_q, "qk_norm_rope_kv_write n_q")?,
+        n_kv: to_u32(cfg.n_kv, "qk_norm_rope_kv_write n_kv")?,
+        d_head: to_u32(cfg.d_head, "qk_norm_rope_kv_write d_head")?,
+        pos_offset: to_u32(cfg.pos_offset, "qk_norm_rope_kv_write pos_offset")?,
+        kv_stride: to_u32(cfg.kv_stride, "qk_norm_rope_kv_write kv_stride")?,
+        kv_write_offset: to_u32(cfg.kv_write_offset, "qk_norm_rope_kv_write kv_write_offset")?,
+        eps: cfg.eps,
+        apply_qk_norm: u32::from(cfg.apply_qk_norm),
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bind_group = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::QkNormRopeKvWrite,
+        "hephaestus-qk-norm-rope-kv-write",
+        &[
+            (u_buf, u_size),
+            (&qkv.buffer, None),
+            (&q_norm_weight.buffer, None),
+            (&k_norm_weight.buffer, None),
+            (&cos.buffer, None),
+            (&sin.buffer, None),
+            (&q_out.buffer, None),
+            (&k_cache.buffer, None),
+            (&v_cache.buffer, None),
+        ],
+        cacheable,
+    );
+    device.submit_pass_or_batch_retained(
+        "hephaestus-qk-norm-rope-kv-write",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        },
+    )
+}
+
 /// WGPU device marker implementing [`hephaestus_core::RmsNormOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuRmsNormOps;
@@ -824,6 +1451,23 @@ macro_rules! impl_wgpu_llm_ops {
                 ) -> Result<()> {
                     dispatch_rms_norm_offset(device, x, x_offset, weight, out, rows, hidden, eps)
                 }
+
+                fn rms_norm_residual_into(
+                    &self,
+                    device: &WgpuDevice,
+                    x: &WgpuBuffer<$ty>,
+                    residual: &WgpuBuffer<$ty>,
+                    weight: &WgpuBuffer<$ty>,
+                    out_sum: &WgpuBuffer<$ty>,
+                    out_norm: &WgpuBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    dispatch_rms_norm_residual(
+                        device, x, residual, weight, out_sum, out_norm, rows, hidden, eps,
+                    )
+                }
             }
 
             impl RotaryEmbeddingOps<WgpuDevice, $ty> for WgpuRotaryEmbeddingOps {
@@ -841,6 +1485,33 @@ macro_rules! impl_wgpu_llm_ops {
                     pos_offset: usize,
                 ) -> Result<()> {
                     dispatch_rope(device, x, cos, sin, out, batch, heads, seq_len, head_dim, pos_offset)
+                }
+
+                fn qk_norm_rope_kv_write_into(
+                    &self,
+                    device: &WgpuDevice,
+                    qkv: &WgpuBuffer<$ty>,
+                    q_norm_weight: &WgpuBuffer<$ty>,
+                    k_norm_weight: &WgpuBuffer<$ty>,
+                    cos: &WgpuBuffer<$ty>,
+                    sin: &WgpuBuffer<$ty>,
+                    q_out: &WgpuBuffer<$ty>,
+                    k_cache: &WgpuBuffer<$ty>,
+                    v_cache: &WgpuBuffer<$ty>,
+                    cfg: QkNormRopeKvWriteConfig,
+                ) -> Result<()> {
+                    dispatch_qk_norm_rope_kv_write(
+                        device,
+                        qkv,
+                        q_norm_weight,
+                        k_norm_weight,
+                        cos,
+                        sin,
+                        q_out,
+                        k_cache,
+                        v_cache,
+                        cfg,
+                    )
                 }
             }
 

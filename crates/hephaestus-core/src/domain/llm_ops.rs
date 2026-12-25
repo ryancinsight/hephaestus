@@ -5,7 +5,7 @@
 //! internal accumulation and math so precision matches host references without
 //! `f16` overflow.
 
-use eunomia::Pod;
+use eunomia::{F16, Pod};
 
 use crate::domain::device::ComputeDevice;
 use crate::domain::error::{HephaestusError, Result};
@@ -67,6 +67,39 @@ pub trait RmsNormOps<D: ComputeDevice, T: Pod> {
         Err(HephaestusError::Unsupported {
             message: format!(
                 "{} does not implement rms_norm_offset_into for non-zero x_offset={x_offset}",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Fused residual addition and RMS normalization:
+    /// `out_sum[r, d] = x[r, d] + residual[r, d]` and
+    /// `out_norm[r, d] = out_sum[r, d] * rsqrt(mean(out_sum[r, :]^2) + eps) * weight[d]`.
+    ///
+    /// Supports `out_sum` aliasing `x` or `residual` when `out_norm` is distinct.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when buffer lengths
+    /// disagree with `(rows, hidden)`, when `eps` is negative or non-finite, or
+    /// when `out_norm` aliases an unsupported input; returns
+    /// [`HephaestusError::Unsupported`] if the backend does not override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_residual_into(
+        &self,
+        _device: &D,
+        _x: &D::Buffer<T>,
+        _residual: &D::Buffer<T>,
+        _weight: &D::Buffer<T>,
+        _out_sum: &D::Buffer<T>,
+        _out_norm: &D::Buffer<T>,
+        _rows: usize,
+        _hidden: usize,
+        _eps: f32,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement rms_norm_residual_into",
                 core::any::type_name::<Self>()
             ),
         })
@@ -333,6 +366,69 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
             ),
         })
     }
+
+    /// Multi-query causal Flash-Decode for speculative verification (`1 <= seq_q <= 8`).
+    ///
+    /// Computes causal GQA attention for `q` (`[B, n_q, seq_q, d_head]`) against
+    /// shared KV caches `k, v` (`[B, n_kv, kv_stride, d_head]`) reading `k` and
+    /// `v` **once** across all `seq_q` query rows. Query `qi in 0..seq_q` attends
+    /// causally to positions `0..(cfg.kv_len - seq_q + 1 + qi)` (honoring
+    /// `cfg.window_size` and `cfg.sink_tokens` when `cfg.window_size > 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `seq_q > 8`,
+    /// `cfg.kv_len < seq_q`, buffer lengths disagree, or output aliases inputs;
+    /// returns [`HephaestusError::Unsupported`] when a backend does not override
+    /// this method.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_multi_query_into(
+        &self,
+        device: &D,
+        q: &D::Buffer<T>,
+        k: &D::Buffer<T>,
+        v: &D::Buffer<T>,
+        out: &D::Buffer<T>,
+        cfg: FlashDecodeConfig,
+        seq_q: usize,
+    ) -> Result<()> {
+        let _ = (device, q, k, v, out, cfg, seq_q);
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_multi_query_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+}
+
+/// Configuration for fused QK-Norm + NeoX RoPE + KV-cache tail write from a
+/// contiguous QKV projection output `[batch, seq_len, (n_q + 2 * n_kv) * d_head]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QkNormRopeKvWriteConfig {
+    /// Batch size `B`.
+    pub batch: usize,
+    /// Sequence length `S` (1 for single-token decode, `> 1` for speculative decode / prefill).
+    pub seq_len: usize,
+    /// Number of query heads `n_q`.
+    pub n_q: usize,
+    /// Number of key/value heads `n_kv`.
+    pub n_kv: usize,
+    /// Head dimension `d_head` (must be even and `<= 256`).
+    pub d_head: usize,
+    /// Starting RoPE sequence position offset (`pos = pos_offset + s`).
+    pub pos_offset: usize,
+    /// Allocated stride along the sequence axis in `k_cache` and `v_cache`
+    /// (`[B, n_kv, kv_stride, d_head]`).
+    pub kv_stride: usize,
+    /// Starting sequence slot inside `k_cache` and `v_cache` where `[0..seq_len)`
+    /// are written (`kv_write_offset + seq_len <= kv_stride`).
+    pub kv_write_offset: usize,
+    /// RMSNorm epsilon for QK-Norm (must be finite and `>= 0.0`).
+    pub eps: f32,
+    /// Whether to apply per-head RMSNorm (`q_norm_weight` / `k_norm_weight`) to
+    /// Q and K before RoPE (as in Qwen3). When `false`, Q and K skip RMSNorm.
+    pub apply_qk_norm: bool,
 }
 
 /// Device-neutral NeoX half-rotated rotary positional embedding seam.
@@ -364,6 +460,127 @@ pub trait RotaryEmbeddingOps<D: ComputeDevice, T: Pod> {
         head_dim: usize,
         pos_offset: usize,
     ) -> Result<()>;
+
+    /// Fused QK-Norm + NeoX RoPE + KV-cache scatter from a contiguous QKV
+    /// projection `[B, S, (n_q + 2 * n_kv) * d_head]`.
+    ///
+    /// Writes rotated queries into `q_out` (`[B, n_q, S, d_head]`), rotated keys
+    /// into `k_cache[:, :, kv_write_offset..kv_write_offset + S, :]`, and values
+    /// into `v_cache[:, :, kv_write_offset..kv_write_offset + S, :]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes,
+    /// overflow, or output aliasing; [`HephaestusError::Unsupported`] when a
+    /// backend does not override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn qk_norm_rope_kv_write_into(
+        &self,
+        _device: &D,
+        _qkv: &D::Buffer<T>,
+        _q_norm_weight: &D::Buffer<T>,
+        _k_norm_weight: &D::Buffer<T>,
+        _cos: &D::Buffer<T>,
+        _sin: &D::Buffer<T>,
+        _q_out: &D::Buffer<T>,
+        _k_cache: &D::Buffer<T>,
+        _v_cache: &D::Buffer<T>,
+        _cfg: QkNormRopeKvWriteConfig,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement qk_norm_rope_kv_write_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+}
+
+/// Number of weights sharing a single `(scale, bias)` half-precision pair in
+/// [`Q4Group64Packed`] affine 4-bit quantization (`4.50` bits/weight).
+pub const Q4_GROUP_SIZE: usize = 64;
+
+/// Number of unsigned 4-bit nibbles packed little-endian per `u32` word.
+pub const Q4_WEIGHTS_PER_U32: usize = 8;
+
+/// Host-side affine 4-bit group-64 quantized weight matrix `[n, k]` (`k % 64 == 0`).
+///
+/// Each group of 64 consecutive weights along `k` is encoded as:
+/// - 8 `u32` words in `q_weights` (8 unsigned 4-bit nibbles `q in 0..=15` per `u32`,
+///   nibble `j` in bits `(4 * j)..(4 * j + 4)`), and
+/// - 1 `u32` word in `scales_biases` packing `(scale: F16, bias: F16)` in
+///   `(low 16 bits, high 16 bits)` matching WGSL `unpack2x16float`.
+///
+/// Dequantization reconstructs `w = f32(q) * scale + bias`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Q4Group64Packed {
+    /// Number of output rows `N`.
+    pub n: usize,
+    /// Number of input columns `K` (multiple of [`Q4_GROUP_SIZE`]).
+    pub k: usize,
+    /// Packed 4-bit weights of length `n * (k / 8)`.
+    pub q_weights: Vec<u32>,
+    /// Packed `(scale_f16, bias_f16)` pairs of length `n * (k / 64)`.
+    pub scales_biases: Vec<u32>,
+}
+
+/// Device-neutral affine 4-bit group-64 quantized matrix multiplication seam.
+///
+/// Computes `out[m, n] = sum_{k=0}^{K-1} a[m, k] * dequant(W[n, k])` with `f32`
+/// accumulation for `f32` and `eunomia::F16` activations.
+pub trait QuantizedMatmulOps<D: ComputeDevice, T: Pod> {
+    /// Compute `out = a @ dequant(q_weights, scales_biases)^T` where `a` has
+    /// shape `[m, k]`, `W` has logical shape `[n, k]` (`k % 64 == 0`), and `out`
+    /// has shape `[m, n]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `k` is not a
+    /// multiple of 64, buffer lengths mismatch, or `out` aliases `a`; or a
+    /// backend error on dispatch failure.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_matmul_into(
+        &self,
+        device: &D,
+        a: &D::Buffer<T>,
+        q_weights: &D::Buffer<u32>,
+        scales_biases: &D::Buffer<u32>,
+        out: &D::Buffer<T>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()>;
+
+    /// Compute fused quantized SwiGLU MLP projection:
+    /// `out[m, n] = silu((a @ W_gate^T)[m, n]) * (a @ W_up^T)[m, n]`
+    /// in a single dispatch without materializing intermediate `[m, n]` buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on shape mismatch or
+    /// aliasing; [`HephaestusError::Unsupported`] when a backend does not
+    /// override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_gate_up_swiglu_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _gate_q: &D::Buffer<u32>,
+        _gate_sb: &D::Buffer<u32>,
+        _up_q: &D::Buffer<u32>,
+        _up_sb: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q4_gate_up_swiglu_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Device-neutral fused SwiGLU activation seam.
@@ -613,6 +830,112 @@ pub fn validate_flash_decode_config(
             message: format!(
                 "flash_decode kv_len ({}) exceeds kv_stride ({})",
                 cfg.kv_len, cfg.kv_stride
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Maximum number of query rows supported by
+/// [`FlashAttentionDecodeOps::flash_decode_multi_query_into`].
+pub const FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q: usize = 8;
+
+/// Validate [`FlashAttentionDecodeOps::flash_decode_multi_query_into`] buffer
+/// lengths, `seq_q <= 8`, and causal prefix bounds (`seq_q <= cfg.kv_len <= cfg.kv_stride`).
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
+/// `d_head > 256`, `seq_q > 8`, `cfg.kv_len < seq_q`, `cfg.kv_len > cfg.kv_stride`,
+/// non-finite scale, or buffer length mismatch.
+pub fn validate_flash_decode_multi_query_config(
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+    seq_q: usize,
+) -> Result<()> {
+    if !cfg.scale.is_finite() {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query scale must be finite, got {}",
+                cfg.scale
+            ),
+        });
+    }
+    if seq_q > FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query seq_q ({seq_q}) exceeds maximum {FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q}"
+            ),
+        });
+    }
+    if cfg.batch == 0 || cfg.d_head == 0 || seq_q == 0 {
+        return Ok(());
+    }
+    if cfg.n_q == 0 && cfg.n_kv == 0 {
+        return Ok(());
+    }
+    if cfg.n_kv == 0 || cfg.n_q == 0 || !cfg.n_q.is_multiple_of(cfg.n_kv) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query requires positive n_q ({}) divisible by positive n_kv ({})",
+                cfg.n_q, cfg.n_kv
+            ),
+        });
+    }
+    if cfg.d_head > 256 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query d_head ({}) exceeds maximum 256",
+                cfg.d_head
+            ),
+        });
+    }
+    if cfg.kv_len < seq_q {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query kv_len ({}) must be >= seq_q ({seq_q})",
+                cfg.kv_len
+            ),
+        });
+    }
+    if cfg.kv_len > cfg.kv_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query kv_len ({}) exceeds kv_stride ({})",
+                cfg.kv_len, cfg.kv_stride
+            ),
+        });
+    }
+    let expected_qo = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|v| v.checked_mul(seq_q))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_multi_query q/out element count overflows usize".to_string(),
+        })?;
+    let expected_kv = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(cfg.kv_stride))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_multi_query k/v element count overflows usize".to_string(),
+        })?;
+    if q_len != expected_qo || out_len != expected_qo {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query q/out mismatch: expected {expected_qo}, got q={q_len}, out={out_len}"
+            ),
+        });
+    }
+    if k_len != expected_kv || v_len != expected_kv {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query k/v mismatch: expected {expected_kv}, got k={k_len}, v={v_len}"
             ),
         });
     }
@@ -1013,6 +1336,421 @@ pub fn validate_swiglu_shape(
         });
     }
     Ok(())
+}
+
+/// Validate [`RmsNormOps::rms_norm_residual_into`] buffer lengths and `eps`.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on shape overflow,
+/// length mismatch, or invalid `eps`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_rms_norm_residual_shape(
+    x_len: usize,
+    residual_len: usize,
+    weight_len: usize,
+    out_sum_len: usize,
+    out_norm_len: usize,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<()> {
+    if !eps.is_finite() || eps < 0.0 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("rms_norm_residual eps must be finite and non-negative, got {eps}"),
+        });
+    }
+    let expected =
+        rows.checked_mul(hidden)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "rms_norm_residual rows * hidden overflows usize".to_string(),
+            })?;
+    if x_len != expected
+        || residual_len != expected
+        || out_sum_len != expected
+        || out_norm_len != expected
+        || weight_len != hidden
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "rms_norm_residual shape mismatch: rows={rows}, hidden={hidden}, \
+                 x={x_len}, residual={residual_len}, weight={weight_len}, \
+                 out_sum={out_sum_len}, out_norm={out_norm_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate [`RotaryEmbeddingOps::qk_norm_rope_kv_write_into`] buffer lengths
+/// and configuration.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on odd/oversized `d_head`,
+/// invalid `eps`, out-of-bounds `kv_write_offset + seq_len > kv_stride`,
+/// overflow, or buffer length mismatch.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_qk_norm_rope_kv_write_config(
+    qkv_len: usize,
+    q_norm_w_len: usize,
+    k_norm_w_len: usize,
+    cos_len: usize,
+    sin_len: usize,
+    q_out_len: usize,
+    k_cache_len: usize,
+    v_cache_len: usize,
+    cfg: QkNormRopeKvWriteConfig,
+) -> Result<()> {
+    if !cfg.eps.is_finite() || cfg.eps < 0.0 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write eps must be finite and non-negative, got {}",
+                cfg.eps
+            ),
+        });
+    }
+    if !cfg.d_head.is_multiple_of(2) || cfg.d_head > 256 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write requires even d_head <= 256, got {}",
+                cfg.d_head
+            ),
+        });
+    }
+    let write_end = cfg
+        .kv_write_offset
+        .checked_add(cfg.seq_len)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write kv_write_offset + seq_len overflows usize".to_string(),
+        })?;
+    if write_end > cfg.kv_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write write range [{}..{write_end}) exceeds kv_stride {}",
+                cfg.kv_write_offset, cfg.kv_stride
+            ),
+        });
+    }
+    let total_heads = cfg
+        .n_q
+        .checked_add(cfg.n_kv.checked_mul(2).ok_or_else(|| {
+            HephaestusError::InvalidConfiguration {
+                message: "qk_norm_rope_kv_write 2 * n_kv overflows usize".to_string(),
+            }
+        })?)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write total heads overflows usize".to_string(),
+        })?;
+    let expected_qkv = cfg
+        .batch
+        .checked_mul(cfg.seq_len)
+        .and_then(|v| v.checked_mul(total_heads))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write qkv length overflows usize".to_string(),
+        })?;
+    let expected_q_out = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|v| v.checked_mul(cfg.seq_len))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write q_out length overflows usize".to_string(),
+        })?;
+    let expected_kv_cache = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(cfg.kv_stride))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write kv_cache length overflows usize".to_string(),
+        })?;
+    if qkv_len != expected_qkv {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write qkv length mismatch: expected {expected_qkv}, got {qkv_len}"
+            ),
+        });
+    }
+    if q_out_len != expected_q_out {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write q_out length mismatch: expected {expected_q_out}, got {q_out_len}"
+            ),
+        });
+    }
+    if k_cache_len != expected_kv_cache || v_cache_len != expected_kv_cache {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write kv_cache length mismatch: expected {expected_kv_cache}, \
+                 got k={k_cache_len}, v={v_cache_len}"
+            ),
+        });
+    }
+    if cfg.apply_qk_norm && (q_norm_w_len != cfg.d_head || k_norm_w_len != cfg.d_head) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write norm weight length mismatch: expected {}, \
+                 got q_norm={q_norm_w_len}, k_norm={k_norm_w_len}",
+                cfg.d_head
+            ),
+        });
+    }
+    let half = cfg.d_head / 2;
+    let min_table = cfg
+        .pos_offset
+        .checked_add(cfg.seq_len)
+        .and_then(|end| end.checked_mul(half))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write cos/sin extent overflows usize".to_string(),
+        })?;
+    if cos_len != sin_len || cos_len < min_table {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "qk_norm_rope_kv_write cos/sin mismatch: require equal lengths >= {min_table}, \
+                 got cos={cos_len}, sin={sin_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate [`QuantizedMatmulOps::q4_matmul_into`] shapes and buffer lengths.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`, any
+/// product overflows `usize`, or any buffer length mismatches `(m, n, k)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_q4_matmul_shapes(
+    a_len: usize,
+    q_len: usize,
+    sb_len: usize,
+    out_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if !k.is_multiple_of(Q4_GROUP_SIZE) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("q4_matmul requires k to be a multiple of {Q4_GROUP_SIZE}, got k={k}"),
+        });
+    }
+    let expected_a = m
+        .checked_mul(k)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "q4_matmul m * k overflows usize".to_string(),
+        })?;
+    let expected_q = n.checked_mul(k / Q4_WEIGHTS_PER_U32).ok_or_else(|| {
+        HephaestusError::InvalidConfiguration {
+            message: "q4_matmul n * (k / 8) overflows usize".to_string(),
+        }
+    })?;
+    let expected_sb =
+        n.checked_mul(k / Q4_GROUP_SIZE)
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "q4_matmul n * (k / 64) overflows usize".to_string(),
+            })?;
+    let expected_out = m
+        .checked_mul(n)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "q4_matmul m * n overflows usize".to_string(),
+        })?;
+    if a_len != expected_a
+        || q_len != expected_q
+        || sb_len != expected_sb
+        || out_len != expected_out
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "q4_matmul buffer mismatch for m={m}, n={n}, k={k}: \
+                 a={a_len} (exp {expected_a}), q={q_len} (exp {expected_q}), \
+                 sb={sb_len} (exp {expected_sb}), out={out_len} (exp {expected_out})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate [`QuantizedMatmulOps::q4_gate_up_swiglu_into`] shapes and buffer lengths.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`, any
+/// product overflows `usize`, or any buffer length mismatches `(m, n, k)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_q4_gate_up_swiglu_shapes(
+    a_len: usize,
+    gate_q_len: usize,
+    gate_sb_len: usize,
+    up_q_len: usize,
+    up_sb_len: usize,
+    out_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    validate_q4_matmul_shapes(a_len, gate_q_len, gate_sb_len, out_len, m, n, k)?;
+    validate_q4_matmul_shapes(a_len, up_q_len, up_sb_len, out_len, m, n, k)
+}
+
+/// Quantize a row-major `[n, k]` `f32` weight matrix into affine 4-bit group-64
+/// packed representation (`k % 64 == 0`).
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`,
+/// `weights.len() != n * k`, or any weight is non-finite.
+pub fn quantize_q4_group64_f32(weights: &[f32], n: usize, k: usize) -> Result<Q4Group64Packed> {
+    if !k.is_multiple_of(Q4_GROUP_SIZE) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quantize_q4_group64 requires k to be a multiple of {Q4_GROUP_SIZE}, got k={k}"
+            ),
+        });
+    }
+    let total = n
+        .checked_mul(k)
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "quantize_q4_group64 n * k overflows usize".to_string(),
+        })?;
+    if weights.len() != total {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "quantize_q4_group64 length mismatch: expected {total}, got {}",
+                weights.len()
+            ),
+        });
+    }
+    let groups_per_row = k / Q4_GROUP_SIZE;
+    let words_per_row = k / Q4_WEIGHTS_PER_U32;
+    let mut q_weights = vec![0_u32; n * words_per_row];
+    let mut scales_biases = vec![0_u32; n * groups_per_row];
+
+    for row in 0..n {
+        let row_slice = &weights[row * k..(row + 1) * k];
+        for g in 0..groups_per_row {
+            let group = &row_slice[g * Q4_GROUP_SIZE..(g + 1) * Q4_GROUP_SIZE];
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &w in group {
+                if !w.is_finite() {
+                    return Err(HephaestusError::InvalidConfiguration {
+                        message: format!(
+                            "quantize_q4_group64 encountered non-finite weight {w} at row={row}, group={g}"
+                        ),
+                    });
+                }
+                if w < min_v {
+                    min_v = w;
+                }
+                if w > max_v {
+                    max_v = w;
+                }
+            }
+            let bias_h = F16::from_f32(min_v);
+            let bias = bias_h.to_f32();
+            if !bias.is_finite() {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "quantize_q4_group64 weight minimum {min_v} overflows F16 bias at row={row}, group={g}"
+                    ),
+                });
+            }
+            let span = (max_v - bias).max(0.0);
+            let scale_h = F16::from_f32(span / 15.0);
+            let scale = scale_h.to_f32();
+            if !scale.is_finite() {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "quantize_q4_group64 group span {span} overflows F16 scale at row={row}, group={g}"
+                    ),
+                });
+            }
+            scales_biases[row * groups_per_row + g] =
+                u32::from(scale_h.to_bits()) | (u32::from(bias_h.to_bits()) << 16);
+
+            let inv_scale = if scale > 0.0 && scale.is_finite() {
+                1.0 / scale
+            } else {
+                0.0
+            };
+            let q_base = row * words_per_row + g * (Q4_GROUP_SIZE / Q4_WEIGHTS_PER_U32);
+            for w_idx in 0..(Q4_GROUP_SIZE / Q4_WEIGHTS_PER_U32) {
+                let mut packed = 0_u32;
+                for nib in 0..Q4_WEIGHTS_PER_U32 {
+                    let val = group[w_idx * Q4_WEIGHTS_PER_U32 + nib];
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let q = if inv_scale > 0.0 {
+                        ((val - bias) * inv_scale).round().clamp(0.0, 15.0) as u32
+                    } else {
+                        0_u32
+                    };
+                    packed |= (q & 0xF) << (nib * 4);
+                }
+                q_weights[q_base + w_idx] = packed;
+            }
+        }
+    }
+
+    Ok(Q4Group64Packed {
+        n,
+        k,
+        q_weights,
+        scales_biases,
+    })
+}
+
+/// Quantize a row-major `[n, k]` `F16` weight matrix into affine 4-bit group-64
+/// packed representation (`k % 64 == 0`).
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] when `k % 64 != 0`,
+/// `weights.len() != n * k`, or any weight is non-finite.
+pub fn quantize_q4_group64_f16(weights: &[F16], n: usize, k: usize) -> Result<Q4Group64Packed> {
+    let widened: Vec<f32> = weights.iter().map(|&v| v.to_f32()).collect();
+    quantize_q4_group64_f32(&widened, n, k)
+}
+
+/// Dequantize affine 4-bit group-64 buffers back into a row-major `[n, k]` `f32`
+/// weight matrix.
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid shape or length.
+pub fn dequantize_q4_group64_f32(
+    q_weights: &[u32],
+    scales_biases: &[u32],
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    validate_q4_matmul_shapes(0, q_weights.len(), scales_biases.len(), 0, 0, n, k)?;
+    let groups_per_row = k / Q4_GROUP_SIZE;
+    let words_per_row = k / Q4_WEIGHTS_PER_U32;
+    let mut out = vec![0.0_f32; n * k];
+    for row in 0..n {
+        for g in 0..groups_per_row {
+            let sb = scales_biases[row * groups_per_row + g];
+            #[allow(clippy::cast_possible_truncation)]
+            let scale = F16::from_bits((sb & 0xFFFF) as u16).to_f32();
+            #[allow(clippy::cast_possible_truncation)]
+            let bias = F16::from_bits((sb >> 16) as u16).to_f32();
+            let q_base = row * words_per_row + g * (Q4_GROUP_SIZE / Q4_WEIGHTS_PER_U32);
+            let out_base = row * k + g * Q4_GROUP_SIZE;
+            for w_idx in 0..(Q4_GROUP_SIZE / Q4_WEIGHTS_PER_U32) {
+                let packed = q_weights[q_base + w_idx];
+                for nib in 0..Q4_WEIGHTS_PER_U32 {
+                    let q = (packed >> (nib * 4)) & 0xF;
+                    #[allow(clippy::cast_precision_loss)]
+                    let val = (q as f32).mul_add(scale, bias);
+                    out[out_base + w_idx * Q4_WEIGHTS_PER_U32 + nib] = val;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

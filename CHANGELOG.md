@@ -16,6 +16,19 @@
 - [patch] wgpu, metal: `ErfOp` keeps its relative accuracy near zero. The rendering cancelled there: 1.7% off at 1e-5 and exactly 0 at 1e-7. Below 0.5 it is now an odd polynomial within 1.7e-7; from 0.5 up its values are unchanged. The WGSL spelling reports `SUPPORTS_F64 = false`, since both arms are f32-graded (#604).
 - [patch] wgpu, metal, cuda, rocm: `J0Op` and `J1Op` use the right Hankel coefficients for arguments of 8 and above. Nine were wrong, eight of them by a factor of 10 or 100, for errors up to 7e-6 and a jump at 8. In binary64 the arm is now within 4e-11 (#603).
 
+## [0.47.0] - 2026-12-25
+
+`hephaestus-core` 0.47.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.45.0, `hephaestus-host` 0.44.0.
+
+### Added
+
+- [minor] Add `QuantizedMatmulOps` (`q4_matmul_into`, `q4_gate_up_swiglu_into`), `Q4Group64` affine 4-bit group-64 quantization/dequantization (`quantize_q4_group64_f32`, `dequantize_q4_group64_f32`, `Q4_GROUP_SIZE = 64`), and shape validators across `hephaestus-core`, `hephaestus-host`, `hephaestus-wgpu`, and `hephaestus-metal`.
+- [minor] Add fused LLM decode primitives `RmsNormOps::rms_norm_residual_into`, `RotaryEmbeddingOps::qk_norm_rope_kv_write_into` (`QkNormRopeKvWriteConfig`), and `FlashAttentionDecodeOps::flash_decode_multi_query_into` (causal multi-query decode for `1 <= seq_q <= 8` with optional sliding-window + sink) across `hephaestus-core`, `hephaestus-host`, `hephaestus-wgpu`, and `hephaestus-metal`.
+
+### Performance
+
+- [patch] Add zero-smem fixed-32-subgroup multi-column branchless `Q4Group64` GEMV/SwiGLU kernels (`n_per_sg = 2`, `m_tile in {1, 4}`), 8-simdgroup `vec4` `flash_decode` and per-query causal `flash_decode_multi_query` kernels, and selective per-buffer `BindGroupCache` eviction on `StorageSlabPool` slab recycling (`409.8 tok/s` at `M=1`, `1,229.6 tok/s` at `M=4`, `1,801.7 tok/s` at `M=8` on synthetic 28L Qwen3-0.6B Q4 decode on Apple M4 Max).
+
 ## [0.46.0] - 2026-12-24
 
 `hephaestus-core` 0.46.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.44.0, `hephaestus-host` 0.43.0.

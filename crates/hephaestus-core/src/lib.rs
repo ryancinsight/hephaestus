@@ -107,12 +107,17 @@ pub use domain::kernel::{
 };
 pub use domain::launch::{BlockWidth, ceiling_quotient_source};
 pub use domain::llm_ops::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, LinearAttentionOps, QuestSelectConfig, RmsNormOps,
-    RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
-    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
-    validate_flash_decode_two_tier_config, validate_quest_select_config,
-    validate_rms_norm_offset_shape, validate_rms_norm_shape, validate_rope_shape,
-    validate_swiglu_shape, validate_unit_lower_tri_shape,
+    FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q, FlashAttentionDecodeOps, FlashDecodeConfig,
+    LinearAttentionOps, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q4Group64Packed,
+    QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, RmsNormOps, RotaryEmbeddingOps,
+    SwiGluOps, dequantize_q4_group64_f32, invert_unit_lower_tri_f64_slice, quantize_q4_group64_f16,
+    quantize_q4_group64_f32, validate_flash_decode_config,
+    validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    validate_q4_gate_up_swiglu_shapes, validate_q4_matmul_shapes,
+    validate_qk_norm_rope_kv_write_config, validate_quest_select_config,
+    validate_rms_norm_offset_shape, validate_rms_norm_residual_shape, validate_rms_norm_shape,
+    validate_rope_shape, validate_swiglu_shape, validate_unit_lower_tri_shape,
 };
 pub use domain::loss::{
     CrossEntropyBackwardOperands, CrossEntropyForwardOperands, CrossEntropyOps, CrossEntropyPlan,

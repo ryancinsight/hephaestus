@@ -65,6 +65,23 @@ impl WgpuDevice {
         self.device.features().contains(Self::wgpu_feature(feature))
     }
 
+    /// Return true when subgroups are enabled and the adapter guarantees
+    /// fixed 32-lane hardware subgroups (`subgroup_min_size == 32 &&
+    /// subgroup_max_size == 32`, or Apple Silicon Metal where hardware SIMD
+    /// width is fixed at 32 even though wgpu reports the Metal API range 4..=64).
+    #[must_use]
+    #[inline]
+    pub(crate) fn has_fixed_32_subgroups(&self) -> bool {
+        self.supports_device_feature(DeviceFeature::Subgroups)
+            && self.adapter_info.as_ref().is_some_and(|info| {
+                (info.subgroup_min_size == 32 && info.subgroup_max_size == 32)
+                    || (info.backend == wgpu::Backend::Metal
+                        && info.name.starts_with("Apple")
+                        && info.subgroup_min_size <= 32
+                        && info.subgroup_max_size >= 32)
+            })
+    }
+
     /// Exact byte size of `len` elements of `T`.
     pub(crate) fn byte_size<T>(len: usize) -> Result<u64> {
         len.checked_mul(core::mem::size_of::<T>())

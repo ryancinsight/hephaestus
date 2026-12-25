@@ -1,7 +1,7 @@
 [package]
 name = "hephaestus-wgpu"
 autotests = false
-version = "0.44.0"
+version = "0.45.0"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -95,6 +95,10 @@ path = "tests/cross_entropy_precision.rs"
 [[test]]
 name = "canary"
 path = "tests/canary.rs"
+
+[[test]]
+name = "q4_and_fused_llm_contracts"
+path = "tests/q4_and_fused_llm_contracts.rs"
 
 [lints]
 workspace = true

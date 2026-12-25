@@ -83,6 +83,7 @@ pub use application::parameterized_elementwise::{
     LeakyReluGradOp, LeakyReluOp, SoftshrinkGradOp, SoftshrinkOp, ThresholdGradOp, ThresholdOp,
     WgpuParameterizedUnaryOps, parameterized_unary_strided_into,
 };
+pub use application::q4_seam::WgpuQuantizedMatmulOps;
 #[cfg(any(feature = "decomposition", feature = "sparse"))]
 pub use application::random::{normal_with_seed, uniform_with_seed};
 #[cfg(any(feature = "decomposition", feature = "sparse"))]

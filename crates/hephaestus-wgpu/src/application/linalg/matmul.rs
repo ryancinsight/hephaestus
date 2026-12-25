@@ -26,8 +26,10 @@ use hephaestus_core::{
 };
 use leto::Layout;
 use std::any::TypeId;
+use std::fmt::Write as _;
 
 const GEMV_MAX_ROWS: usize = 4;
+const GEMV_TRANSPOSED_MAX_ROWS: usize = 8;
 const GEMV_MIN_K: usize = 64;
 
 fn matmul_shader_source<T: MatmulZero>() -> String {
@@ -226,38 +228,30 @@ fn main(
     )
 }
 
-/// Transposed-`B` (`stride_b_row == 1, stride_a_col == 1`) GEMV shader.
+/// Transposed-`B` (`stride_b_row == 1, stride_a_col == 1`) multi-row GEMV shader.
 ///
 /// Workgroup `(32, 4, 1)` maps 32 lanes along `K` (coalesced loads across
 /// each column of `B` when `B` is stored row-major `[N, K]` transposed) and
-/// 4 output columns per workgroup. `wid.y` selects the output row (`0..M`).
+/// 4 output columns per workgroup. `m_tile` (`1`, `4`, or `8`) loads each
+/// weight vector of `B` **once** and accumulates up to `m_tile` input rows of
+/// `A` in registers — eliminating the `M`× memory bandwidth amplification for
+/// speculative verification and small-batch decode.
 /// `vec_width` selects:
 /// - `8` (`F16` only): 16B/thread/iter via `array<vec4<u32>>` + `unpack2x16float`,
 /// - `4`: `array<vec4<T>>`,
 /// - `1`: scalar fallback.
-fn gemv_transposed_shader_source<T: MatmulZero>(vec_width: u32, use_subgroups: bool) -> String {
+fn gemv_transposed_shader_source<T: MatmulZero>(
+    vec_width: u32,
+    m_tile: u32,
+    use_subgroups: bool,
+) -> String {
     // Note: naga 30.0 rejects the `enable subgroups;` directive (gfx-rs/wgpu#5555)
     // but lowers `subgroupAdd` and `@builtin(subgroup_size)` natively whenever
     // `wgpu::Features::SUBGROUP` is enabled on the device.
-    let (a_decl, b_decl, k_loop) = if vec_width == 8 {
+    let (a_decl, b_decl) = if vec_width == 8 {
         (
             "@group(0) @binding(0) var<storage, read> a: array<vec4<u32>>;".to_string(),
             "@group(0) @binding(1) var<storage, read> b: array<vec4<u32>>;".to_string(),
-            r"    let k_vec = k >> 3u;
-    if (col < n) {
-        let a_base16 = u32((i32(a_layout.offset) + i32(row) * a_layout.strides.x) >> 3);
-        let b_base16 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 3);
-        for (var k8: u32 = tid; k8 < k_vec; k8 = k8 + 32u) {
-            let a4 = a[a_base16 + k8];
-            let b4 = b[b_base16 + k8];
-            acc = acc
-                + dot(unpack2x16float(a4.x), unpack2x16float(b4.x))
-                + dot(unpack2x16float(a4.y), unpack2x16float(b4.y))
-                + dot(unpack2x16float(a4.z), unpack2x16float(b4.z))
-                + dot(unpack2x16float(a4.w), unpack2x16float(b4.w));
-        }
-    }"
-            .to_string(),
         )
     } else if vec_width == 4 {
         (
@@ -269,17 +263,6 @@ fn gemv_transposed_shader_source<T: MatmulZero>(vec_width: u32, use_subgroups: b
                 "@group(0) @binding(1) var<storage, read> b: array<vec4<{}>>;",
                 T::TYPE_TOKEN
             ),
-            r"    let k_vec = k >> 2u;
-    if (col < n) {
-        let a_base4 = u32((i32(a_layout.offset) + i32(row) * a_layout.strides.x) >> 2);
-        let b_base4 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 2);
-        for (var k4: u32 = tid; k4 < k_vec; k4 = k4 + 32u) {
-            let av = vec4<f32>(a[a_base4 + k4]);
-            let bv = vec4<f32>(b[b_base4 + k4]);
-            acc = acc + dot(av, bv);
-        }
-    }"
-            .to_string(),
         )
     } else {
         (
@@ -291,68 +274,212 @@ fn gemv_transposed_shader_source<T: MatmulZero>(vec_width: u32, use_subgroups: b
                 "@group(0) @binding(1) var<storage, read> b: array<{}>;",
                 T::TYPE_TOKEN
             ),
-            r"    if (col < n) {
-        let a_base = i32(a_layout.offset) + i32(row) * a_layout.strides.x;
-        let b_base = i32(b_layout.offset) + i32(col) * b_layout.strides.y;
-        for (var kk: u32 = tid; kk < k; kk = kk + 32u) {
-            acc = acc + f32(a[u32(a_base + i32(kk))]) * f32(b[u32(b_base + i32(kk))]);
-        }
-    }"
-            .to_string(),
         )
     };
+
+    let mut acc_decls = String::new();
+    for r in 0..m_tile {
+        let _ = writeln!(acc_decls, "    var acc{r}: f32 = 0.0;");
+    }
+
+    let k_loop = if m_tile == 1 {
+        if vec_width == 8 {
+            r"    let k_vec = k >> 3u;
+    if (col < n) {
+        let a_base16 = u32(i32(a_layout.offset) >> 3);
+        let b_base16 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 3);
+        for (var k8: u32 = tid; k8 < k_vec; k8 = k8 + 32u) {
+            let a4 = a[a_base16 + k8];
+            let b4 = b[b_base16 + k8];
+            acc0 = acc0
+                + dot(unpack2x16float(a4.x), unpack2x16float(b4.x))
+                + dot(unpack2x16float(a4.y), unpack2x16float(b4.y))
+                + dot(unpack2x16float(a4.z), unpack2x16float(b4.z))
+                + dot(unpack2x16float(a4.w), unpack2x16float(b4.w));
+        }
+    }"
+            .to_string()
+        } else if vec_width == 4 {
+            r"    let k_vec = k >> 2u;
+    if (col < n) {
+        let a_base4 = u32(i32(a_layout.offset) >> 2);
+        let b_base4 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 2);
+        for (var k4: u32 = tid; k4 < k_vec; k4 = k4 + 32u) {
+            let av = vec4<f32>(a[a_base4 + k4]);
+            let bv = vec4<f32>(b[b_base4 + k4]);
+            acc0 = acc0 + dot(av, bv);
+        }
+    }"
+            .to_string()
+        } else {
+            r"    if (col < n) {
+        let a_base = i32(a_layout.offset);
+        let b_base = i32(b_layout.offset) + i32(col) * b_layout.strides.y;
+        for (var kk: u32 = tid; kk < k; kk = kk + 32u) {
+            acc0 = acc0 + f32(a[u32(a_base + i32(kk))]) * f32(b[u32(b_base + i32(kk))]);
+        }
+    }"
+            .to_string()
+        }
+    } else if vec_width == 8 {
+        let mut inner = String::new();
+        for r in 0..m_tile {
+            let _ = write!(
+                inner,
+                "            if ({r}u < m) {{\n\
+                 \x20               let a4 = a[u32((i32(a_layout.offset) + {r} * a_layout.strides.x) >> 3) + k8];\n\
+                 \x20               acc{r} = acc{r} + dot(unpack2x16float(a4.x), b0) + dot(unpack2x16float(a4.y), b1) + dot(unpack2x16float(a4.z), b2) + dot(unpack2x16float(a4.w), b3);\n\
+                 \x20           }}\n"
+            );
+        }
+        format!(
+            "    let k_vec = k >> 3u;\n\
+             \x20   if (col < n) {{\n\
+             \x20       let b_base16 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 3);\n\
+             \x20       for (var k8: u32 = tid; k8 < k_vec; k8 = k8 + 32u) {{\n\
+             \x20           let b4 = b[b_base16 + k8];\n\
+             \x20           let b0 = unpack2x16float(b4.x);\n\
+             \x20           let b1 = unpack2x16float(b4.y);\n\
+             \x20           let b2 = unpack2x16float(b4.z);\n\
+             \x20           let b3 = unpack2x16float(b4.w);\n\
+             {inner}\
+             \x20       }}\n\
+             \x20   }}"
+        )
+    } else if vec_width == 4 {
+        let mut inner = String::new();
+        for r in 0..m_tile {
+            let _ = write!(
+                inner,
+                "            if ({r}u < m) {{\n\
+                 \x20               let av = vec4<f32>(a[u32((i32(a_layout.offset) + {r} * a_layout.strides.x) >> 2) + k4]);\n\
+                 \x20               acc{r} = acc{r} + dot(av, bv);\n\
+                 \x20           }}\n"
+            );
+        }
+        format!(
+            "    let k_vec = k >> 2u;\n\
+             \x20   if (col < n) {{\n\
+             \x20       let b_base4 = u32((i32(b_layout.offset) + i32(col) * b_layout.strides.y) >> 2);\n\
+             \x20       for (var k4: u32 = tid; k4 < k_vec; k4 = k4 + 32u) {{\n\
+             \x20           let bv = vec4<f32>(b[b_base4 + k4]);\n\
+             {inner}\
+             \x20       }}\n\
+             \x20   }}"
+        )
+    } else {
+        let mut inner = String::new();
+        for r in 0..m_tile {
+            let _ = write!(
+                inner,
+                "            if ({r}u < m) {{\n\
+                 \x20               let av = f32(a[u32(i32(a_layout.offset) + {r} * a_layout.strides.x + i32(kk))]);\n\
+                 \x20               acc{r} = acc{r} + av * bv;\n\
+                 \x20           }}\n"
+            );
+        }
+        format!(
+            "    if (col < n) {{\n\
+             \x20       let b_base = i32(b_layout.offset) + i32(col) * b_layout.strides.y;\n\
+             \x20       for (var kk: u32 = tid; kk < k; kk = kk + 32u) {{\n\
+             \x20           let bv = f32(b[u32(b_base + i32(kk))]);\n\
+             {inner}\
+             \x20       }}\n\
+             \x20   }}"
+        )
+    };
+
+    let ty = T::TYPE_TOKEN;
+    let mut sg_reduce = String::new();
+    for r in 0..m_tile {
+        let _ = writeln!(sg_reduce, "    let sg_sum{r} = subgroupAdd(acc{r});");
+    }
+    let mut sg_store = String::new();
+    for r in 0..m_tile {
+        let _ = write!(
+            sg_store,
+            "            if ({r}u < m) {{\n\
+             \x20               let offset_c = i32(c_layout.offset) + {r} * c_layout.strides.x + i32(col) * c_layout.strides.y;\n\
+             \x20               c[u32(offset_c)] = {ty}(sg_sum{r});\n\
+             \x20           }}\n"
+        );
+    }
+    let mut smem_store = String::new();
+    let mut smem_step16 = String::new();
+    let mut smem_step8 = String::new();
+    let mut smem_step4 = String::new();
+    let mut smem_step2 = String::new();
+    let mut smem_write = String::new();
+    for r in 0..m_tile {
+        let slot = format!("lane_col * {m_tile}u + {r}u");
+        let _ = writeln!(smem_store, "    smem[{slot}][tid] = acc{r};");
+        let _ = writeln!(
+            smem_step16,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 16u];"
+        );
+        let _ = writeln!(
+            smem_step8,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 8u];"
+        );
+        let _ = writeln!(
+            smem_step4,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 4u];"
+        );
+        let _ = writeln!(
+            smem_step2,
+            "        smem[{slot}][tid] = smem[{slot}][tid] + smem[{slot}][tid + 2u];"
+        );
+        let _ = write!(
+            smem_write,
+            "        if ({r}u < m) {{\n\
+             \x20           let offset_c = i32(c_layout.offset) + {r} * c_layout.strides.x + i32(col) * c_layout.strides.y;\n\
+             \x20           c[u32(offset_c)] = {ty}(smem[{slot}][0] + smem[{slot}][1]);\n\
+             \x20       }}\n"
+        );
+    }
+    let smem_reduce = format!(
+        "{smem_store}\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 16u) {{\n\
+         {smem_step16}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 8u) {{\n\
+         {smem_step8}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 4u) {{\n\
+         {smem_step4}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid < 2u) {{\n\
+         {smem_step2}\
+         \x20   }}\n\
+         \x20   workgroupBarrier();\n\
+         \x20   if (tid == 0u && col < n) {{\n\
+         {smem_write}\
+         \x20   }}\n"
+    );
+    let smem_rows = 4 * m_tile;
+    let smem_decl_str = format!("var<workgroup> smem: array<array<f32, 32>, {smem_rows}>;");
+
     let (smem_decl, sg_builtins, reduce_block) = if use_subgroups {
         (
-            "var<workgroup> smem: array<array<f32, 32>, 4>;",
+            smem_decl_str,
             "\n    @builtin(subgroup_size) sg_size: u32,",
             format!(
-                r"    let sg_sum = subgroupAdd(acc);
-    if (sg_size == 32u) {{
-        if (tid == 0u && col < n) {{
-            let offset_c = i32(c_layout.offset) + i32(row) * c_layout.strides.x + i32(col) * c_layout.strides.y;
-            c[u32(offset_c)] = {ty}(sg_sum);
-        }}
-        return;
-    }}
-    smem[lane_col][tid] = acc;
-    workgroupBarrier();
-    if (tid < 16u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 16u]; }}
-    workgroupBarrier();
-    if (tid < 8u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 8u]; }}
-    workgroupBarrier();
-    if (tid < 4u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 4u]; }}
-    workgroupBarrier();
-    if (tid < 2u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 2u]; }}
-    workgroupBarrier();
-    if (tid == 0u && col < n) {{
-        let offset_c = i32(c_layout.offset) + i32(row) * c_layout.strides.x + i32(col) * c_layout.strides.y;
-        c[u32(offset_c)] = {ty}(smem[lane_col][0] + smem[lane_col][1]);
-    }}",
-                ty = T::TYPE_TOKEN
+                "{sg_reduce}\
+                 \x20   if (sg_size == 32u) {{\n\
+                 \x20       if (tid == 0u && col < n) {{\n\
+                 {sg_store}\
+                 \x20       }}\n\
+                 \x20       return;\n\
+                 \x20   }}\n\
+                 {smem_reduce}"
             ),
         )
     } else {
-        (
-            "var<workgroup> smem: array<array<f32, 32>, 4>;",
-            "",
-            format!(
-                r"    smem[lane_col][tid] = acc;
-    workgroupBarrier();
-    if (tid < 16u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 16u]; }}
-    workgroupBarrier();
-    if (tid < 8u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 8u]; }}
-    workgroupBarrier();
-    if (tid < 4u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 4u]; }}
-    workgroupBarrier();
-    if (tid < 2u) {{ smem[lane_col][tid] = smem[lane_col][tid] + smem[lane_col][tid + 2u]; }}
-    workgroupBarrier();
-    if (tid == 0u && col < n) {{
-        let offset_c = i32(c_layout.offset) + i32(row) * c_layout.strides.x + i32(col) * c_layout.strides.y;
-        c[u32(offset_c)] = {ty}(smem[lane_col][0] + smem[lane_col][1]);
-    }}",
-                ty = T::TYPE_TOKEN
-            ),
-        )
+        (smem_decl_str, "", smem_reduce)
     };
     format!(
         r#"{prelude}
@@ -389,12 +516,11 @@ fn main(
     let tid = lid.x;
     let lane_col = lid.y;
     let col = wid.x * 4u + lane_col;
-    let row = wid.y;
+    let m = a_layout.shape.x;
     let k = a_layout.shape.y;
     let n = b_layout.shape.y;
 
-    var acc: f32 = 0.0;
-{k_loop}
+{acc_decls}{k_loop}
 {reduce_block}
 }}
 "#,
@@ -556,6 +682,7 @@ fn can_use_transposed_vec4<T>(
 fn gemv_transposed_pipeline<T: MatmulZero>(
     device: &WgpuDevice,
     vec_width: u32,
+    m_tile: u32,
 ) -> wgpu::ComputePipeline {
     let type_marker = match vec_width {
         8 => TypeId::of::<GemvTransposedVec8Kernel<T>>(),
@@ -564,18 +691,18 @@ fn gemv_transposed_pipeline<T: MatmulZero>(
     };
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Matmul);
     if device.supports_device_feature(DeviceFeature::Subgroups) {
-        let sg_key = (type_marker, TypeId::of::<T>(), 1);
+        let sg_key = (type_marker, TypeId::of::<T>(), (m_tile << 1) | 1);
         if let Ok(pipeline) =
             try_cached_pipeline_with_layout(device, sg_key, "hephaestus-gemv-t-sg", bgl, || {
-                gemv_transposed_shader_source::<T>(vec_width, true)
+                gemv_transposed_shader_source::<T>(vec_width, m_tile, true)
             })
         {
             return pipeline;
         }
     }
-    let fallback_key = (type_marker, TypeId::of::<T>(), 0);
+    let fallback_key = (type_marker, TypeId::of::<T>(), m_tile << 1);
     cached_pipeline_with_layout(device, fallback_key, "hephaestus-gemv-t", bgl, || {
-        gemv_transposed_shader_source::<T>(vec_width, false)
+        gemv_transposed_shader_source::<T>(vec_width, m_tile, false)
     })
 }
 
@@ -627,62 +754,57 @@ where
         && out.layout.strides().iter().all(|&s| s >= 0);
 
     let (pipeline, workgroups_x, workgroups_y, label) = if T::IS_F32_OR_F16
+        && rows <= GEMV_TRANSPOSED_MAX_ROWS
+        && lhs_shared >= GEMV_MIN_K
+        && rhs.layout.strides()[0] == 1
+        && lhs.layout.strides()[1] == 1
+        && cols.div_ceil(4) <= MAX_WORKGROUPS_PER_DIM as usize
+    {
+        let vec_width = if can_use_transposed_f16_vec8(&lhs, &rhs, rows, lhs_shared) {
+            8
+        } else if can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared) {
+            4
+        } else {
+            1
+        };
+        let m_tile = if rows == 1 {
+            1
+        } else if rows <= 4 {
+            4
+        } else {
+            8
+        };
+        let pipeline = gemv_transposed_pipeline::<T>(device, vec_width, m_tile);
+        (
+            pipeline,
+            to_u32(cols.div_ceil(4), "gemv workgroup_x")?,
+            1,
+            match vec_width {
+                8 => "hephaestus-gemv-t-vec8",
+                4 => "hephaestus-gemv-t-vec4",
+                _ => "hephaestus-gemv-t-scalar",
+            },
+        )
+    } else if T::IS_F32_OR_F16
         && rows <= GEMV_MAX_ROWS
         && lhs_shared >= GEMV_MIN_K
+        && rhs.layout.strides()[1] == 1
+        && cols.div_ceil(256) <= MAX_WORKGROUPS_PER_DIM as usize
     {
-        if rhs.layout.strides()[0] == 1
-            && lhs.layout.strides()[1] == 1
-            && cols.div_ceil(4) <= MAX_WORKGROUPS_PER_DIM as usize
-        {
-            let vec_width = if can_use_transposed_f16_vec8(&lhs, &rhs, rows, lhs_shared) {
-                8
-            } else if can_use_transposed_vec4(&lhs, &rhs, rows, lhs_shared) {
-                4
-            } else {
-                1
-            };
-            let pipeline = gemv_transposed_pipeline::<T>(device, vec_width);
-            (
-                pipeline,
-                to_u32(cols.div_ceil(4), "gemv workgroup_x")?,
-                to_u32(rows, "gemv workgroup_y")?,
-                match vec_width {
-                    8 => "hephaestus-gemv-t-vec8",
-                    4 => "hephaestus-gemv-t-vec4",
-                    _ => "hephaestus-gemv-t-scalar",
-                },
-            )
-        } else if rhs.layout.strides()[1] == 1
-            && cols.div_ceil(256) <= MAX_WORKGROUPS_PER_DIM as usize
-        {
-            let key = (
-                TypeId::of::<GemvRowMajorKernel<T>>(),
-                TypeId::of::<T>(),
-                256,
-            );
-            let pipeline =
-                cached_pipeline_with_layout(device, key, "hephaestus-gemv-rm", bgl, || {
-                    gemv_row_major_shader_source::<T>()
-                });
-            (
-                pipeline,
-                to_u32(cols.div_ceil(256), "gemv workgroup_x")?,
-                1,
-                "hephaestus-gemv-rm",
-            )
-        } else {
-            let key = (TypeId::of::<MatmulKernel<T>>(), TypeId::of::<T>(), 16);
-            let pipeline =
-                cached_pipeline_with_layout(device, key, "hephaestus-matmul", bgl, || {
-                    matmul_shader_source::<T>()
-                });
-            (
-                pipeline,
-                to_u32(cols.div_ceil(16), "matmul workgroup_x")?,
-                to_u32(rows.div_ceil(16), "matmul workgroup_y")?,
-                "hephaestus-matmul",
-            )
-        }
+        let key = (
+            TypeId::of::<GemvRowMajorKernel<T>>(),
+            TypeId::of::<T>(),
+            256,
+        );
+        let pipeline = cached_pipeline_with_layout(device, key, "hephaestus-gemv-rm", bgl, || {
+            gemv_row_major_shader_source::<T>()
+        });
+        (
+            pipeline,
+            to_u32(cols.div_ceil(256), "gemv workgroup_x")?,
+            1,
+            "hephaestus-gemv-rm",
+        )
     } else if T::IS_F32_OR_F16 && rows > GEMV_MAX_ROWS && non_negative_strides {
         if rows <= 32 && cols <= 32 {
             let key = (
@@ -1140,19 +1262,25 @@ mod tests {
         assert!(batched.contains("global_id.z"), "{batched}");
         assert!(batched.contains("var sum: f32 = f32(0.0);"), "{batched}");
 
-        let gemv_t_vec8 = gemv_transposed_shader_source::<eunomia::F16>(8, true);
+        let gemv_t_vec8 = gemv_transposed_shader_source::<eunomia::F16>(8, 1, true);
         assert!(gemv_t_vec8.starts_with("enable f16;"), "{gemv_t_vec8}");
         assert!(!gemv_t_vec8.contains("enable subgroups;"), "{gemv_t_vec8}");
         assert!(gemv_t_vec8.contains("unpack2x16float"), "{gemv_t_vec8}");
         assert!(gemv_t_vec8.contains("array<vec4<u32>>"), "{gemv_t_vec8}");
 
-        let gemv_t_vec4 = gemv_transposed_shader_source::<eunomia::F16>(4, true);
+        let gemv_t_vec8_m4 = gemv_transposed_shader_source::<eunomia::F16>(8, 4, true);
+        assert!(
+            gemv_t_vec8_m4.contains("var acc3: f32 = 0.0;"),
+            "{gemv_t_vec8_m4}"
+        );
+
+        let gemv_t_vec4 = gemv_transposed_shader_source::<eunomia::F16>(4, 1, true);
         assert!(gemv_t_vec4.starts_with("enable f16;"), "{gemv_t_vec4}");
         assert!(!gemv_t_vec4.contains("enable subgroups;"), "{gemv_t_vec4}");
         assert!(gemv_t_vec4.contains("subgroupAdd"), "{gemv_t_vec4}");
         assert!(gemv_t_vec4.contains("vec4<f16>"), "{gemv_t_vec4}");
 
-        let gemv_t_fb = gemv_transposed_shader_source::<f32>(1, false);
+        let gemv_t_fb = gemv_transposed_shader_source::<f32>(1, 1, false);
         assert!(!gemv_t_fb.contains("enable subgroups;"), "{gemv_t_fb}");
         assert!(gemv_t_fb.contains("workgroupBarrier()"), "{gemv_t_fb}");
 
@@ -1188,7 +1316,7 @@ mod tests {
             ),
             "hephaestus-gemv-t-sg-f32",
             bgl,
-            || gemv_transposed_shader_source::<f32>(4, true),
+            || gemv_transposed_shader_source::<f32>(4, 1, true),
         );
         sg_f32.expect("enable subgroups f32 gemv shader compiles");
         if has_f16 {
@@ -1201,7 +1329,7 @@ mod tests {
                 ),
                 "hephaestus-gemv-t-sg-f16",
                 bgl,
-                || gemv_transposed_shader_source::<eunomia::F16>(4, true),
+                || gemv_transposed_shader_source::<eunomia::F16>(4, 1, true),
             );
             sg_f16.expect("enable subgroups f16 gemv shader compiles");
             let sg_f16_v8 = try_cached_pipeline_with_layout(
@@ -1213,9 +1341,21 @@ mod tests {
                 ),
                 "hephaestus-gemv-t-sg-f16-v8",
                 bgl,
-                || gemv_transposed_shader_source::<eunomia::F16>(8, true),
+                || gemv_transposed_shader_source::<eunomia::F16>(8, 1, true),
             );
             sg_f16_v8.expect("enable subgroups f16 vec8 gemv shader compiles");
+            let sg_f16_v8_m4 = try_cached_pipeline_with_layout(
+                &device,
+                (
+                    TypeId::of::<GemvTransposedVec8Kernel<eunomia::F16>>(),
+                    TypeId::of::<eunomia::F16>(),
+                    4 * 2 + 1,
+                ),
+                "hephaestus-gemv-t-sg-f16-v8-m4",
+                bgl,
+                || gemv_transposed_shader_source::<eunomia::F16>(8, 4, true),
+            );
+            sg_f16_v8_m4.expect("enable subgroups f16 vec8 m4 gemv shader compiles");
         }
     }
 }

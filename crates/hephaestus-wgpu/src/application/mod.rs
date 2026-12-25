@@ -72,6 +72,8 @@ pub mod pad_seam;
 /// Runtime-parameter unary elementwise dispatch.
 pub mod parameterized_elementwise;
 pub(crate) mod prepared;
+/// Device-neutral affine 4-bit group-64 quantized matmul seam implementation.
+pub mod q4_seam;
 /// Device-neutral fused GPU Quest block-selection seam helpers.
 pub(crate) mod quest_select_seam;
 /// Seeded host-delegated PRNG initializers.
