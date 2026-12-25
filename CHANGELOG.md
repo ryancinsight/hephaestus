@@ -16,6 +16,20 @@
 - [patch] wgpu, metal: `ErfOp` keeps its relative accuracy near zero. The rendering cancelled there: 1.7% off at 1e-5 and exactly 0 at 1e-7. Below 0.5 it is now an odd polynomial within 1.7e-7; from 0.5 up its values are unchanged. The WGSL spelling reports `SUPPORTS_F64 = false`, since both arms are f32-graded (#604).
 - [patch] wgpu, metal, cuda, rocm: `J0Op` and `J1Op` use the right Hankel coefficients for arguments of 8 and above. Nine were wrong, eight of them by a factor of 10 or 100, for errors up to 7e-6 and a jump at 8. In binary64 the arm is now within 4e-11 (#603).
 
+## [0.46.0] - 2026-12-24
+
+`hephaestus-core` 0.46.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.44.0, `hephaestus-host` 0.43.0.
+
+### Added
+
+- [minor] Add `EmbeddingOps::scatter_add_into_unchecked` to `hephaestus-core`, eliminating the `error_flag` storage buffer and synchronous host readback (`download`/`wait_for_queue`) on the WGPU/Metal backward path while preserving in-kernel `idx < num_embeddings && !is_padding` guards and validation across `host`, `wgpu`, `metal`, `cuda`, and `rocm`.
+- [minor] Add `ElementwiseOps::copy_strided_into` (disjoint strided slice-write preserving elements outside `dst.layout`) and `ElementwiseOps::binary_update_inplace_into` (atomic-free non-aliasing in-place strided RMW update `dst[idx] = op(dst[idx], rhs[idx])` with strict alias and zero-stride rejection) across `hephaestus-core`, `hephaestus-host`, `hephaestus-wgpu`, `hephaestus-metal`, `hephaestus-cuda`, and `hephaestus-rocm`.
+
+### Performance
+
+- [patch] Add register-blocked 2D-tiled `f32`/`F16` matrix multiplication and batched matrix multiplication kernels (`64x64` output tile with `4x4` `f32` accumulators and `8,512 B` bank-padded shared memory, plus `32x32` small-tile variant for `M <= 32 && N <= 32`) on `hephaestus-wgpu`, preserving `M <= 4 && K >= 64` GEMV fast paths and dispatching per-operand guarded `vec4<f32>` / `vec2<u32>` (`unpack2x16float`) vectorized global loads separately from scalar fallbacks, along with `DeviceFeature::ShaderF16` and `MAX_WORKGROUPS_PER_DIM` dispatch checks.
+- [patch] Migrate `stateful_update` (`DynamicLayoutKind::{StatefulUpdate1, StatefulUpdate2}` mapped to `CanonicalLayoutKind::{Dyn2RwRoRw, Dyn2RwRoRw2}`) and `strided/{binary,unary,scalar}` to `BatchUniformArena` (`stage_uniform` / `stage_uniform_pair`), `cached_dynamic_bind_group`, `cached_pipeline_with_layout`, and `submit_pass_or_batch_retained`.
+
 ## [0.45.0] - 2026-12-24
 
 `hephaestus-core` 0.45.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.43.0, `hephaestus-host` 0.42.0.
