@@ -128,8 +128,8 @@ pub use index_put::HostIndexPutOps;
 pub use index_select::HostIndexSelectOps;
 pub use interpolation::HostInterpolationOps;
 pub use llm_ops::{
-    HostFlashAttentionDecodeOps, HostLinearAttentionOps, HostRmsNormOps, HostRotaryEmbeddingOps,
-    HostSwiGluOps,
+    HostFlashAttentionDecodeOps, HostLinearAttentionOps, HostQuantizedMatmulOps, HostRmsNormOps,
+    HostRotaryEmbeddingOps, HostSwiGluOps,
 };
 pub use masked_fill::HostMaskedFillOps;
 pub use nonzero::HostNonzeroOps;

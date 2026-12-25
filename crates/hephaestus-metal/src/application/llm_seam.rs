@@ -2,12 +2,12 @@
 
 use eunomia::F16;
 use hephaestus_core::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, LinearAttentionOps, QuestSelectConfig, Result,
-    RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
+    FlashAttentionDecodeOps, FlashDecodeConfig, LinearAttentionOps, QkNormRopeKvWriteConfig,
+    QuantizedMatmulOps, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
 };
 use hephaestus_wgpu::{
-    WgpuFlashAttentionDecodeOps, WgpuLinearAttentionOps, WgpuRmsNormOps, WgpuRotaryEmbeddingOps,
-    WgpuSwiGluOps,
+    WgpuFlashAttentionDecodeOps, WgpuLinearAttentionOps, WgpuQuantizedMatmulOps, WgpuRmsNormOps,
+    WgpuRotaryEmbeddingOps, WgpuSwiGluOps,
 };
 
 use crate::infrastructure::buffer::MetalBuffer;
@@ -43,6 +43,13 @@ pub struct MetalFlashAttentionDecodeOps {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MetalLinearAttentionOps {
     inner: WgpuLinearAttentionOps,
+}
+
+/// Provider-owned implementation of
+/// [`hephaestus_core::QuantizedMatmulOps`] for Metal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalQuantizedMatmulOps {
+    inner: WgpuQuantizedMatmulOps,
 }
 
 macro_rules! impl_metal_llm_ops {
@@ -92,6 +99,31 @@ macro_rules! impl_metal_llm_ops {
                         eps,
                     )
                 }
+
+                fn rms_norm_residual_into(
+                    &self,
+                    device: &MetalDevice,
+                    x: &MetalBuffer<$ty>,
+                    residual: &MetalBuffer<$ty>,
+                    weight: &MetalBuffer<$ty>,
+                    out_sum: &MetalBuffer<$ty>,
+                    out_norm: &MetalBuffer<$ty>,
+                    rows: usize,
+                    hidden: usize,
+                    eps: f32,
+                ) -> Result<()> {
+                    self.inner.rms_norm_residual_into(
+                        device.wgpu_device(),
+                        &x.inner,
+                        &residual.inner,
+                        &weight.inner,
+                        &out_sum.inner,
+                        &out_norm.inner,
+                        rows,
+                        hidden,
+                        eps,
+                    )
+                }
             }
 
             impl RotaryEmbeddingOps<MetalDevice, $ty> for MetalRotaryEmbeddingOps {
@@ -119,6 +151,85 @@ macro_rules! impl_metal_llm_ops {
                         seq_len,
                         head_dim,
                         pos_offset,
+                    )
+                }
+
+                fn qk_norm_rope_kv_write_into(
+                    &self,
+                    device: &MetalDevice,
+                    qkv: &MetalBuffer<$ty>,
+                    q_norm_weight: &MetalBuffer<$ty>,
+                    k_norm_weight: &MetalBuffer<$ty>,
+                    cos: &MetalBuffer<$ty>,
+                    sin: &MetalBuffer<$ty>,
+                    q_out: &MetalBuffer<$ty>,
+                    k_cache: &MetalBuffer<$ty>,
+                    v_cache: &MetalBuffer<$ty>,
+                    cfg: QkNormRopeKvWriteConfig,
+                ) -> Result<()> {
+                    self.inner.qk_norm_rope_kv_write_into(
+                        device.wgpu_device(),
+                        &qkv.inner,
+                        &q_norm_weight.inner,
+                        &k_norm_weight.inner,
+                        &cos.inner,
+                        &sin.inner,
+                        &q_out.inner,
+                        &k_cache.inner,
+                        &v_cache.inner,
+                        cfg,
+                    )
+                }
+            }
+
+            impl QuantizedMatmulOps<MetalDevice, $ty> for MetalQuantizedMatmulOps {
+                fn q4_matmul_into(
+                    &self,
+                    device: &MetalDevice,
+                    a: &MetalBuffer<$ty>,
+                    q_weights: &MetalBuffer<u32>,
+                    scales_biases: &MetalBuffer<u32>,
+                    out: &MetalBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    self.inner.q4_matmul_into(
+                        device.wgpu_device(),
+                        &a.inner,
+                        &q_weights.inner,
+                        &scales_biases.inner,
+                        &out.inner,
+                        m,
+                        n,
+                        k,
+                    )
+                }
+
+                fn q4_gate_up_swiglu_into(
+                    &self,
+                    device: &MetalDevice,
+                    a: &MetalBuffer<$ty>,
+                    gate_q: &MetalBuffer<u32>,
+                    gate_sb: &MetalBuffer<u32>,
+                    up_q: &MetalBuffer<u32>,
+                    up_sb: &MetalBuffer<u32>,
+                    out: &MetalBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    self.inner.q4_gate_up_swiglu_into(
+                        device.wgpu_device(),
+                        &a.inner,
+                        &gate_q.inner,
+                        &gate_sb.inner,
+                        &up_q.inner,
+                        &up_sb.inner,
+                        &out.inner,
+                        m,
+                        n,
+                        k,
                     )
                 }
             }

@@ -96,5 +96,9 @@ path = "tests/cross_entropy_precision.rs"
 name = "canary"
 path = "tests/canary.rs"
 
+[[test]]
+name = "q4_and_fused_llm_contracts"
+path = "tests/q4_and_fused_llm_contracts.rs"
+
 [lints]
 workspace = true

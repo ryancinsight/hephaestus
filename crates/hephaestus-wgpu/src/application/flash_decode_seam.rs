@@ -11,6 +11,7 @@
 //! Metal's 16,352-byte workgroup limit.
 
 use std::any::TypeId;
+use std::fmt::Write as _;
 
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
@@ -80,6 +81,10 @@ struct FlashDecodeSingleKernel;
 struct FlashDecodeSplitKernel;
 struct FlashDecodePagedSingleKernel;
 struct FlashDecodePagedSplitKernel;
+struct FlashDecodeVec4SingleKernel;
+struct FlashDecodeVec4SplitKernel;
+struct FlashDecodeVec4PagedSingleKernel;
+struct FlashDecodeVec4PagedSplitKernel;
 struct FlashDecodeTwoTierSingleKernel;
 struct FlashDecodeTwoTierSplitKernel;
 struct FlashDecodePagedTwoTierSingleKernel;
@@ -192,35 +197,75 @@ fn partition_two_tier_visible(
     }
 }
 
-fn flash_decode_reduce_snippets(use_subgroups: bool) -> (&'static str, &'static str) {
-    if use_subgroups {
-        (
-            "\n    @builtin(subgroup_size) sg_size: u32,",
-            r"        let sg_sum = subgroupAdd(partial_qk);
-        var full_dot: f32 = sg_sum;
-        if (sg_size != 32u) {
-            smem[tid] = partial_qk;
-            workgroupBarrier();
-            if (tid < 16u) { smem[tid] = smem[tid] + smem[tid + 16u]; }
-            workgroupBarrier();
-            if (tid < 8u) { smem[tid] = smem[tid] + smem[tid + 8u]; }
-            workgroupBarrier();
-            if (tid < 4u) { smem[tid] = smem[tid] + smem[tid + 4u]; }
-            workgroupBarrier();
-            if (tid < 2u) { smem[tid] = smem[tid] + smem[tid + 2u]; }
-            workgroupBarrier();
-            if (tid == 0u) { smem[0] = smem[0] + smem[1]; }
-            workgroupBarrier();
-            full_dot = smem[0];
-            // Wait for every lane to read `smem[0]` before the next token
-            // iteration overwrites `smem[tid]` (WAR hazard on <32-wide SIMD).
-            workgroupBarrier();
-        }",
-        )
-    } else {
-        (
-            "",
-            r"        smem[tid] = partial_qk;
+fn unrolled_q_o_decls(d_cap: usize) -> String {
+    let mut s = String::new();
+    for j in 0..d_cap {
+        let off = j * 32;
+        let _ = write!(
+            s,
+            "    var q{j}: f32 = select(0.0, f32(q[qo_base + tid + {off}u]), tid + {off}u < params.d_head);\n\
+             \x20   var o{j}: f32 = 0.0;\n"
+        );
+    }
+    s
+}
+
+fn unrolled_qk_dot(d_cap: usize, k_name: &str, indent: &str) -> String {
+    let mut s = String::new();
+    for j in 0..d_cap {
+        let off = j * 32;
+        let _ = writeln!(
+            s,
+            "{indent}if (tid + {off}u < params.d_head) {{ partial_qk = fma(q{j}, f32({k_name}[kv_row + tid + {off}u]), partial_qk); }}"
+        );
+    }
+    s
+}
+
+fn unrolled_v_acc(d_cap: usize, v_name: &str, indent: &str) -> String {
+    let mut s = String::new();
+    for j in 0..d_cap {
+        let off = j * 32;
+        let _ = writeln!(
+            s,
+            "{indent}if (tid + {off}u < params.d_head) {{ o{j} = fma(beta, f32({v_name}[kv_row + tid + {off}u]), o{j} * alpha); }}"
+        );
+    }
+    s
+}
+
+fn unrolled_write_partials(d_cap: usize) -> String {
+    let mut s = String::from(
+        "    let split_slot = ((b * params.n_q + q_head) * params.num_splits) + (params.split_offset + split_id);\n\
+         \x20   let p_base = split_slot * (params.d_head + 2u);\n\
+         \x20   if (tid == 0u) {\n\
+         \x20       partials[p_base] = m_i;\n\
+         \x20       partials[p_base + 1u] = l_i;\n\
+         \x20   }\n",
+    );
+    for j in 0..d_cap {
+        let off = j * 32;
+        let _ = writeln!(
+            s,
+            "    if (tid + {off}u < params.d_head) {{ partials[p_base + 2u + tid + {off}u] = o{j}; }}"
+        );
+    }
+    s
+}
+
+fn unrolled_write_out(d_cap: usize, ty: &str) -> String {
+    let mut s = String::from("    let inv_l = select(1.0 / l_i, 0.0, l_i == 0.0);\n");
+    for j in 0..d_cap {
+        let off = j * 32;
+        let _ = writeln!(
+            s,
+            "    if (tid + {off}u < params.d_head) {{ out[qo_base + tid + {off}u] = {ty}(o{j} * inv_l); }}"
+        );
+    }
+    s
+}
+
+const FLASH_DECODE_SMEM_REDUCE: &str = r"        smem[tid] = partial_qk;
         workgroupBarrier();
         if (tid < 16u) { smem[tid] = smem[tid] + smem[tid + 16u]; }
         workgroupBarrier();
@@ -233,12 +278,7 @@ fn flash_decode_reduce_snippets(use_subgroups: bool) -> (&'static str, &'static 
         if (tid == 0u) { smem[0] = smem[0] + smem[1]; }
         workgroupBarrier();
         let full_dot: f32 = smem[0];
-        // Wait for every lane to read `smem[0]` before the next token
-        // iteration overwrites `smem[tid]` (WAR hazard on <32-wide SIMD).
-        workgroupBarrier();",
-        )
-    }
-}
+        workgroupBarrier();";
 
 fn flash_decode_two_tier_stage1_shader<T: DialectScalar<Wgsl>>(
     d_cap: usize,
@@ -258,33 +298,12 @@ fn flash_decode_two_tier_stage1_shader<T: DialectScalar<Wgsl>>(
             format!(
                 "@group(0) @binding(6) var<storage, read_write> partials: array<f32>;{bt_binding}"
             ),
-            format!(
-                r"    let split_slot = ((b * params.n_q + q_head) * params.num_splits) + (params.split_offset + split_id);
-    let p_base = split_slot * (params.d_head + 2u);
-    if (tid == 0u) {{
-        partials[p_base] = m_i;
-        partials[p_base + 1u] = l_i;
-    }}
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            partials[p_base + 2u + d] = o_acc[j];
-        }}
-    }}"
-            ),
+            unrolled_write_partials(d_cap),
         )
     } else {
         (
             format!("@group(0) @binding(6) var<storage, read_write> out: array<{ty}>;{bt_binding}"),
-            format!(
-                r"    let inv_l = select(1.0 / l_i, 0.0, l_i == 0.0);
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            out[qo_base + d] = {ty}(o_acc[j] * inv_l);
-        }}
-    }}"
-            ),
+            unrolled_write_out(d_cap, ty),
         )
     };
     let bt_base_decl = if is_paged {
@@ -301,7 +320,48 @@ fn flash_decode_two_tier_stage1_shader<T: DialectScalar<Wgsl>>(
     } else {
         "kv_row = kv1_base + pos * params.d_head;"
     };
-    let (sg_builtins, reduce_expr) = flash_decode_reduce_snippets(use_subgroups);
+    let q_o_decls = unrolled_q_o_decls(d_cap);
+    let qk1_body = unrolled_qk_dot(d_cap, "k1", "            ");
+    let qk2_body = unrolled_qk_dot(d_cap, "k2", "            ");
+    let v1_acc = unrolled_v_acc(d_cap, "v1", "            ");
+    let v2_acc = unrolled_v_acc(d_cap, "v2", "            ");
+
+    let make_loop = |reduce: &str| {
+        format!(
+            r"    for (var vi: u32 = split_start; vi < split_end; vi = vi + 1u) {{
+        let pos = select(params.win_start + (vi - params.sink_end), vi, vi < params.sink_end);
+        let in_tier1 = pos < params.kv1_len;
+        var kv_row: u32 = 0u;
+        var partial_qk: f32 = 0.0;
+        if (in_tier1) {{
+            {tier1_row_expr}
+{qk1_body}        }} else {{
+            kv_row = kv2_base + (pos - params.kv1_len) * params.d_head;
+{qk2_body}        }}
+{reduce}
+        let score = full_dot * params.scale;
+        let is_first = l_i == 0.0;
+        let m_new = select(max(m_i, score), score, is_first);
+        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+        let beta = select(exp(score - m_new), 1.0, score == m_new);
+        m_i = m_new;
+        l_i = l_i * alpha + beta;
+        if (in_tier1) {{
+{v1_acc}        }} else {{
+{v2_acc}        }}
+    }}"
+        )
+    };
+    let (sg_builtins, main_loop) = if use_subgroups {
+        let sg_loop = make_loop("        let full_dot: f32 = subgroupAdd(partial_qk);");
+        let fb_loop = make_loop(FLASH_DECODE_SMEM_REDUCE);
+        (
+            "\n    @builtin(subgroup_size) sg_size: u32,",
+            format!("    if (sg_size == 32u) {{\n{sg_loop}\n    }} else {{\n{fb_loop}\n    }}"),
+        )
+    } else {
+        ("", make_loop(FLASH_DECODE_SMEM_REDUCE))
+    };
 
     format!(
         r#"{prelude}{WGSL_FLASH_DECODE_META}
@@ -331,71 +391,14 @@ fn main(
     let kv1_base = (b * params.n_kv + kv_head) * params.kv_stride * params.d_head;
     let kv2_base = (b * params.n_kv + kv_head) * params.kv2_stride * params.d_head;{bt_base_decl}
 
-    var q_reg: array<f32, {d_cap}>;
-    var o_acc: array<f32, {d_cap}>;
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            q_reg[j] = f32(q[qo_base + d]);
-        }} else {{
-            q_reg[j] = 0.0;
-        }}
-        o_acc[j] = 0.0;
-    }}
-
+{q_o_decls}
     let split_start = split_id * params.split_len;
     let split_end = min(split_start + params.split_len, params.total_visible);
 
     var m_i: f32 = -3.402823466e38;
     var l_i: f32 = 0.0;
 
-    for (var vi: u32 = split_start; vi < split_end; vi = vi + 1u) {{
-        let pos = select(params.win_start + (vi - params.sink_end), vi, vi < params.sink_end);
-        let in_tier1 = pos < params.kv1_len;
-        var kv_row: u32 = 0u;
-        var partial_qk: f32 = 0.0;
-        if (in_tier1) {{
-            {tier1_row_expr}
-            for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-                let d = tid + j * 32u;
-                if (d < params.d_head) {{
-                    partial_qk = partial_qk + q_reg[j] * f32(k1[kv_row + d]);
-                }}
-            }}
-        }} else {{
-            kv_row = kv2_base + (pos - params.kv1_len) * params.d_head;
-            for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-                let d = tid + j * 32u;
-                if (d < params.d_head) {{
-                    partial_qk = partial_qk + q_reg[j] * f32(k2[kv_row + d]);
-                }}
-            }}
-        }}
-{reduce_expr}
-        let score = full_dot * params.scale;
-        let is_first = l_i == 0.0;
-        let m_new = select(max(m_i, score), score, is_first);
-        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
-        let beta = select(exp(score - m_new), 1.0, score == m_new);
-        m_i = m_new;
-        l_i = l_i * alpha + beta;
-
-        if (in_tier1) {{
-            for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-                let d = tid + j * 32u;
-                if (d < params.d_head) {{
-                    o_acc[j] = o_acc[j] * alpha + beta * f32(v1[kv_row + d]);
-                }}
-            }}
-        }} else {{
-            for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-                let d = tid + j * 32u;
-                if (d < params.d_head) {{
-                    o_acc[j] = o_acc[j] * alpha + beta * f32(v2[kv_row + d]);
-                }}
-            }}
-        }}
-    }}
+{main_loop}
 
 {write_out}
 }}
@@ -421,20 +424,7 @@ fn flash_decode_stage1_shader<T: DialectScalar<Wgsl>>(
             format!(
                 "@group(0) @binding(4) var<storage, read_write> partials: array<f32>;{bt_binding}"
             ),
-            format!(
-                r"    let split_slot = ((b * params.n_q + q_head) * params.num_splits) + (params.split_offset + split_id);
-    let p_base = split_slot * (params.d_head + 2u);
-    if (tid == 0u) {{
-        partials[p_base] = m_i;
-        partials[p_base + 1u] = l_i;
-    }}
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            partials[p_base + 2u + d] = o_acc[j];
-        }}
-    }}"
-            ),
+            unrolled_write_partials(d_cap),
         )
     } else {
         let bt_binding = if is_paged {
@@ -444,15 +434,7 @@ fn flash_decode_stage1_shader<T: DialectScalar<Wgsl>>(
         };
         (
             format!("@group(0) @binding(4) var<storage, read_write> out: array<{ty}>;{bt_binding}"),
-            format!(
-                r"    let inv_l = select(1.0 / l_i, 0.0, l_i == 0.0);
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            out[qo_base + d] = {ty}(o_acc[j] * inv_l);
-        }}
-    }}"
-            ),
+            unrolled_write_out(d_cap, ty),
         )
     };
 
@@ -469,8 +451,37 @@ fn flash_decode_stage1_shader<T: DialectScalar<Wgsl>>(
     } else {
         ""
     };
-
-    let (sg_builtins, reduce_expr) = flash_decode_reduce_snippets(use_subgroups);
+    let q_o_decls = unrolled_q_o_decls(d_cap);
+    let qk_dot = unrolled_qk_dot(d_cap, "k", "        ");
+    let v_acc = unrolled_v_acc(d_cap, "v", "        ");
+    let make_loop = |reduce: &str| {
+        format!(
+            r"    for (var vi: u32 = split_start; vi < split_end; vi = vi + 1u) {{
+        let pos = select(params.win_start + (vi - params.sink_end), vi, vi < params.sink_end);
+        {phys_pos_expr}
+        let kv_row = kv_base + phys_pos * params.d_head;
+        var partial_qk: f32 = 0.0;
+{qk_dot}{reduce}
+        let score = full_dot * params.scale;
+        let is_first = l_i == 0.0;
+        let m_new = select(max(m_i, score), score, is_first);
+        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+        let beta = select(exp(score - m_new), 1.0, score == m_new);
+        m_i = m_new;
+        l_i = l_i * alpha + beta;
+{v_acc}    }}"
+        )
+    };
+    let (sg_builtins, main_loop) = if use_subgroups {
+        let sg_loop = make_loop("        let full_dot: f32 = subgroupAdd(partial_qk);");
+        let fb_loop = make_loop(FLASH_DECODE_SMEM_REDUCE);
+        (
+            "\n    @builtin(subgroup_size) sg_size: u32,",
+            format!("    if (sg_size == 32u) {{\n{sg_loop}\n    }} else {{\n{fb_loop}\n    }}"),
+        )
+    } else {
+        ("", make_loop(FLASH_DECODE_SMEM_REDUCE))
+    };
 
     format!(
         r#"{prelude}{WGSL_FLASH_DECODE_META}
@@ -497,52 +508,14 @@ fn main(
     let qo_base = (b * params.n_q + q_head) * params.d_head;
     let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * params.d_head;{bt_base_decl}
 
-    var q_reg: array<f32, {d_cap}>;
-    var o_acc: array<f32, {d_cap}>;
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            q_reg[j] = f32(q[qo_base + d]);
-        }} else {{
-            q_reg[j] = 0.0;
-        }}
-        o_acc[j] = 0.0;
-    }}
-
+{q_o_decls}
     let split_start = split_id * params.split_len;
     let split_end = min(split_start + params.split_len, params.total_visible);
 
     var m_i: f32 = -3.402823466e38;
     var l_i: f32 = 0.0;
 
-    for (var vi: u32 = split_start; vi < split_end; vi = vi + 1u) {{
-        let pos = select(params.win_start + (vi - params.sink_end), vi, vi < params.sink_end);
-        {phys_pos_expr}
-        let kv_row = kv_base + phys_pos * params.d_head;
-
-        var partial_qk: f32 = 0.0;
-        for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-            let d = tid + j * 32u;
-            if (d < params.d_head) {{
-                partial_qk = partial_qk + q_reg[j] * f32(k[kv_row + d]);
-            }}
-        }}
-{reduce_expr}
-        let score = full_dot * params.scale;
-        let is_first = l_i == 0.0;
-        let m_new = select(max(m_i, score), score, is_first);
-        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
-        let beta = select(exp(score - m_new), 1.0, score == m_new);
-        m_i = m_new;
-        l_i = l_i * alpha + beta;
-
-        for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-            let d = tid + j * 32u;
-            if (d < params.d_head) {{
-                o_acc[j] = o_acc[j] * alpha + beta * f32(v[kv_row + d]);
-            }}
-        }}
-    }}
+{main_loop}
 
 {write_out}
 }}
@@ -553,6 +526,21 @@ fn main(
 fn flash_decode_merge_shader<T: DialectScalar<Wgsl>>(d_cap: usize) -> String {
     let ty = T::TYPE_TOKEN;
     let prelude = T::PRELUDE;
+    let mut o_decls = String::new();
+    let mut o_accum = String::new();
+    let mut o_store = String::new();
+    for j in 0..d_cap {
+        let off = j * 32;
+        let _ = writeln!(o_decls, "    var o{j}: f32 = 0.0;");
+        let _ = writeln!(
+            o_accum,
+            "                if (tid + {off}u < params.d_head) {{ o{j} = fma(w, partials[p_base + 2u + tid + {off}u], o{j}); }}"
+        );
+        let _ = writeln!(
+            o_store,
+            "    if (tid + {off}u < params.d_head) {{ out[qo_base + tid + {off}u] = {ty}(o{j} * inv_l); }}"
+        );
+    }
     format!(
         r#"{prelude}{WGSL_FLASH_DECODE_META}
 @group(0) @binding(0) var<uniform> params: FlashDecodeMeta;
@@ -584,11 +572,7 @@ fn main(
         }}
     }}
 
-    var o_acc: array<f32, {d_cap}>;
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        o_acc[j] = 0.0;
-    }}
-    var l_total: f32 = 0.0;
+{o_decls}    var l_total: f32 = 0.0;
     if (has_any) {{
         for (var s: u32 = 0u; s < params.num_splits; s = s + 1u) {{
             let p_base = (head_split_base + s) * stride;
@@ -596,35 +580,216 @@ fn main(
             if (l_s > 0.0) {{
                 let w = exp(partials[p_base] - m_max);
                 l_total = l_total + w * l_s;
-                for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-                    let d = tid + j * 32u;
-                    if (d < params.d_head) {{
-                        o_acc[j] = o_acc[j] + w * partials[p_base + 2u + d];
-                    }}
-                }}
-            }}
+{o_accum}            }}
         }}
     }}
 
     let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);
     let qo_base = (b * params.n_q + q_head) * params.d_head;
-    for (var j: u32 = 0u; j < {d_cap}u; j = j + 1u) {{
-        let d = tid + j * 32u;
-        if (d < params.d_head) {{
-            out[qo_base + d] = {ty}(o_acc[j] * inv_l);
+{o_store}}}
+"#
+    )
+}
+
+/// High-throughput 4-simdgroup (`@workgroup_size(32, 4)`) `vec4<T>` Flash-Decode
+/// stage-1 kernel for `d_head % 4 == 0 && d_head <= 128` on fixed-32-lane subgroup
+/// hardware (e.g. Apple Silicon Metal / NVIDIA).
+///
+/// Each of the 4 simdgroups strides through `[split_start, split_end)` by 4 with
+/// zero workgroup barriers inside the token loop and coalesced 8B/16B `vec4<T>`
+/// loads; the 4 partial online-softmax states are merged once after the loop.
+fn flash_decode_stage1_vec4_4sg_shader<T: DialectScalar<Wgsl>>(
+    is_paged: bool,
+    is_split: bool,
+) -> String {
+    let ty = T::TYPE_TOKEN;
+    let prelude = T::PRELUDE;
+    let bt_binding = if is_paged {
+        "\n@group(0) @binding(5) var<storage, read> block_indices: array<u32>;"
+    } else {
+        ""
+    };
+    let (out_bindings, write_out) = if is_split {
+        (
+            format!(
+                "@group(0) @binding(4) var<storage, read_write> partials: array<f32>;{bt_binding}"
+            ),
+            r"        let split_slot = ((b * params.n_q + q_head) * params.num_splits) + (params.split_offset + split_id);
+        let p_base = split_slot * (params.d_head + 2u);
+        if (tid == 0u) {
+            partials[p_base] = m_max;
+            partials[p_base + 1u] = l_total;
+        }
+        if (lane_ok) {
+            let o_dst = p_base + 2u + tid * 4u;
+            partials[o_dst] = o_total.x;
+            partials[o_dst + 1u] = o_total.y;
+            partials[o_dst + 2u] = o_total.z;
+            partials[o_dst + 3u] = o_total.w;
+        }"
+            .to_string(),
+        )
+    } else {
+        (
+            format!(
+                "@group(0) @binding(4) var<storage, read_write> out: array<vec4<{ty}>>;{bt_binding}"
+            ),
+            format!(
+                r"        let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);
+        if (lane_ok) {{
+            out[qo_base + tid] = vec4<{ty}>(o_total * inv_l);
+        }}"
+            ),
+        )
+    };
+    let phys_pos_expr = if is_paged {
+        r"let block_slot = pos / params.block_size;
+        let off_in_block = pos % params.block_size;
+        let phys_block = block_indices[bt_base + block_slot];
+        let phys_pos = phys_block * params.block_size + off_in_block;"
+    } else {
+        "let phys_pos = pos;"
+    };
+    let bt_base_decl = if is_paged {
+        "\n    let bt_base = (b * params.n_kv + kv_head) * params.blocks_per_head;"
+    } else {
+        ""
+    };
+
+    format!(
+        r#"{prelude}{WGSL_FLASH_DECODE_META}
+@group(0) @binding(0) var<uniform> params: FlashDecodeMeta;
+@group(0) @binding(1) var<storage, read> q: array<vec4<{ty}>>;
+@group(0) @binding(2) var<storage, read> k: array<vec4<{ty}>>;
+@group(0) @binding(3) var<storage, read> v: array<vec4<{ty}>>;
+{out_bindings}
+
+var<workgroup> smem_m: array<f32, 4>;
+var<workgroup> smem_l: array<f32, 4>;
+var<workgroup> smem_o: array<array<vec4<f32>, 32>, 4>;
+
+@compute @workgroup_size(32, 4)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let split_id = wid.x;
+    let q_head = wid.y;
+    let b = wid.z;
+    let tid = lid.x;
+    let sg = lid.y;
+
+    let d4 = params.d_head >> 2u;
+    let lane_ok = tid < d4;
+    let safe_tid = min(tid, d4 - 1u);
+
+    let n_rep = params.n_q / params.n_kv;
+    let kv_head = q_head / n_rep;
+    let qo_base = (b * params.n_q + q_head) * d4;
+    let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * d4;{bt_base_decl}
+
+    let qv = select(vec4<f32>(0.0), vec4<f32>(q[qo_base + safe_tid]), lane_ok);
+    var ov = vec4<f32>(0.0);
+
+    let split_start = split_id * params.split_len;
+    let split_end = min(split_start + params.split_len, params.total_visible);
+
+    var m_i: f32 = -3.402823466e38;
+    var l_i: f32 = 0.0;
+
+    for (var vi: u32 = split_start + sg; vi < split_end; vi = vi + 4u) {{
+        let pos = select(params.win_start + (vi - params.sink_end), vi, vi < params.sink_end);
+        {phys_pos_expr}
+        let kv_row = kv_base + phys_pos * d4;
+        let kv = select(vec4<f32>(0.0), vec4<f32>(k[kv_row + safe_tid]), lane_ok);
+        let full_dot = subgroupAdd(dot(qv, kv));
+        let score = full_dot * params.scale;
+        let is_first = l_i == 0.0;
+        let m_new = select(max(m_i, score), score, is_first);
+        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+        let beta = select(exp(score - m_new), 1.0, score == m_new);
+        m_i = m_new;
+        l_i = l_i * alpha + beta;
+        let vv = select(vec4<f32>(0.0), vec4<f32>(v[kv_row + safe_tid]), lane_ok);
+        ov = ov * alpha + vv * beta;
+    }}
+
+    if (tid == 0u) {{
+        smem_m[sg] = m_i;
+        smem_l[sg] = l_i;
+    }}
+    smem_o[sg][tid] = ov;
+    workgroupBarrier();
+
+    if (sg == 0u) {{
+        var m_max: f32 = -3.402823466e38;
+        var has_any: bool = false;
+        for (var s: u32 = 0u; s < 4u; s = s + 1u) {{
+            if (smem_l[s] > 0.0) {{
+                let ms = smem_m[s];
+                if (!has_any || ms > m_max) {{
+                    m_max = ms;
+                    has_any = true;
+                }}
+            }}
         }}
+        var l_total: f32 = 0.0;
+        var o_total = vec4<f32>(0.0);
+        if (has_any) {{
+            for (var s: u32 = 0u; s < 4u; s = s + 1u) {{
+                let ls = smem_l[s];
+                if (ls > 0.0) {{
+                    let w = exp(smem_m[s] - m_max);
+                    l_total = l_total + w * ls;
+                    o_total = o_total + smem_o[s][tid] * w;
+                }}
+            }}
+        }}
+{write_out}
     }}
 }}
 "#
     )
 }
 
+fn supports_fixed_32_subgroups(device: &WgpuDevice) -> bool {
+    device.has_fixed_32_subgroups()
+}
+
 fn stage1_pipeline<T: DialectScalar<Wgsl>>(
     device: &WgpuDevice,
+    d_head: usize,
     d_cap: usize,
     is_paged: bool,
     is_split: bool,
 ) -> wgpu::ComputePipeline {
+    let layout_kind = if is_paged {
+        DynamicLayoutKind::FlashDecodePaged
+    } else {
+        DynamicLayoutKind::FlashDecodeSingle
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
+    if d_head > 0
+        && d_head <= 128
+        && d_head.is_multiple_of(4)
+        && supports_fixed_32_subgroups(device)
+    {
+        let vec4_marker = match (is_paged, is_split) {
+            (false, false) => TypeId::of::<FlashDecodeVec4SingleKernel>(),
+            (false, true) => TypeId::of::<FlashDecodeVec4SplitKernel>(),
+            (true, false) => TypeId::of::<FlashDecodeVec4PagedSingleKernel>(),
+            (true, true) => TypeId::of::<FlashDecodeVec4PagedSplitKernel>(),
+        };
+        if let Ok(pipeline) = try_cached_pipeline_with_layout(
+            device,
+            (vec4_marker, TypeId::of::<T>(), 1),
+            "hephaestus-flash-decode-vec4-4sg",
+            bgl,
+            || flash_decode_stage1_vec4_4sg_shader::<T>(is_paged, is_split),
+        ) {
+            return pipeline;
+        }
+    }
     let marker = match (is_paged, is_split) {
         (false, false) => TypeId::of::<FlashDecodeSingleKernel>(),
         (false, true) => TypeId::of::<FlashDecodeSplitKernel>(),
@@ -632,12 +797,6 @@ fn stage1_pipeline<T: DialectScalar<Wgsl>>(
         (true, true) => TypeId::of::<FlashDecodePagedSplitKernel>(),
     };
     let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
-    let layout_kind = if is_paged {
-        DynamicLayoutKind::FlashDecodePaged
-    } else {
-        DynamicLayoutKind::FlashDecodeSingle
-    };
-    let bgl = device.dynamic_bind_group_layout(layout_kind);
     if device.supports_device_feature(DeviceFeature::Subgroups)
         && let Ok(pipeline) = try_cached_pipeline_with_layout(
             device,
@@ -779,7 +938,7 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         _pad: 0,
     };
 
-    let p1 = stage1_pipeline::<T>(device, d_cap, is_paged, is_split);
+    let p1 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, is_paged, is_split);
     let batch_u32 = to_u32(cfg.batch, "flash_decode batch")?;
 
     if !is_split {
@@ -1276,8 +1435,8 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
 
     let partial_bytes_u64 =
         splitk_partials_bytes(device, cfg.batch, cfg.n_q, total_splits, cfg.d_head)?;
-    let p_t1 = stage1_pipeline::<T>(device, d_cap, is_paged, true);
-    let p_t2 = stage1_pipeline::<T>(device, d_cap, false, true);
+    let p_t1 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, is_paged, true);
+    let p_t2 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, false, true);
     let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
     let p_merge = cached_pipeline_with_layout(
         device,
@@ -1731,5 +1890,63 @@ mod tests {
         let p_large = partition_two_tier_visible(256, 130, None, 0, 64);
         assert_eq!(p_large.t1_splits, 1);
         assert_eq!(p_large.t2_splits, 1);
+    }
+
+    #[test]
+    fn subgroup_flash_decode_shader_compiles_when_supported() {
+        let Ok(device) =
+            WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
+                "hephaestus-flash-decode-sg-probe",
+                hephaestus_core::DevicePreference::HighPerformance,
+                &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
+                WgpuDevice::default_device_limits(),
+            )
+        else {
+            return;
+        };
+        if !device.supports_device_feature(DeviceFeature::Subgroups) {
+            return;
+        }
+        let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeSingle);
+        let res = try_cached_pipeline_with_layout(
+            &device,
+            (
+                TypeId::of::<FlashDecodeSingleKernel>(),
+                TypeId::of::<f32>(),
+                9,
+            ),
+            "hephaestus-flash-decode-sg-probe",
+            bgl,
+            || flash_decode_stage1_shader::<f32>(4, false, false, true),
+        );
+        res.expect("flash_decode f32 subgroup shader must compile cleanly");
+        if device.supports_device_feature(DeviceFeature::ShaderF16) {
+            let res_f16 = try_cached_pipeline_with_layout(
+                &device,
+                (
+                    TypeId::of::<FlashDecodeSingleKernel>(),
+                    TypeId::of::<F16>(),
+                    9,
+                ),
+                "hephaestus-flash-decode-sg-probe-f16",
+                bgl,
+                || flash_decode_stage1_shader::<F16>(4, false, false, true),
+            );
+            res_f16.expect("flash_decode f16 subgroup shader must compile cleanly");
+            if supports_fixed_32_subgroups(&device) {
+                let res_vec4 = try_cached_pipeline_with_layout(
+                    &device,
+                    (
+                        TypeId::of::<FlashDecodeVec4SingleKernel>(),
+                        TypeId::of::<F16>(),
+                        1,
+                    ),
+                    "hephaestus-flash-decode-vec4-4sg-probe-f16",
+                    bgl,
+                    || flash_decode_stage1_vec4_4sg_shader::<F16>(false, false),
+                );
+                res_vec4.expect("flash_decode f16 vec4 4sg shader must compile cleanly");
+            }
+        }
     }
 }

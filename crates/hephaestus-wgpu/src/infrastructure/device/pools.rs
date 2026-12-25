@@ -201,8 +201,10 @@ impl WgpuDevice {
         if !buffer.belongs_to(&self.pipeline_cache) || buffer.buffer.usage() != STORAGE_USAGES {
             return;
         }
-        if self.storage_pool.recycle(buffer.buffer) {
-            self.bind_group_cache.clear();
+        let evicted = self.storage_pool.recycle(buffer.buffer);
+        if !evicted.is_empty() {
+            self.bind_group_cache.evict_buffers(&evicted);
+            drop(evicted);
         }
     }
 

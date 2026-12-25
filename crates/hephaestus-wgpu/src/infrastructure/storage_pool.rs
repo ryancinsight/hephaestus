@@ -106,13 +106,13 @@ impl StorageSlabPool {
     /// buffer immediately if its size exceeds `max_bytes` or does not match an
     /// exact size class.
     ///
-    /// Returns `true` when one or more previously pooled idle slabs were evicted
-    /// to enforce `max_bytes` (so callers can drop secondary caches that might
-    /// still retain strong handles to evicted slabs).
-    pub(crate) fn recycle(&self, buffer: wgpu::Buffer) -> bool {
+    /// Returns any previously pooled idle slabs evicted to enforce `max_bytes`
+    /// so callers can selectively invalidate secondary caches that might still
+    /// retain strong handles to those slabs before dropping them.
+    pub(crate) fn recycle(&self, buffer: wgpu::Buffer) -> Vec<wgpu::Buffer> {
         let size = buffer.size();
         let Some((class_index, class_bytes)) = size_class_bytes(size) else {
-            return false;
+            return Vec::new();
         };
         if size != class_bytes {
             let mut inner = self
@@ -120,50 +120,44 @@ impl StorageSlabPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-            return false;
+            return Vec::new();
         }
 
-        let evicted = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if size > inner.max_bytes {
-                inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-                return false;
-            }
-            // Guard against double-recycle on cloneable `WgpuBuffer` handles so
-            // the same GPU allocation can never be handed out twice and alias.
-            if inner
-                .buckets
-                .get(class_index)
-                .is_some_and(|bucket| bucket.iter().any(|existing| existing == &buffer))
-            {
-                return false;
-            }
-            let mut evicted = Vec::new();
-            while inner.stats.pooled_bytes.saturating_add(size) > inner.max_bytes {
-                let Some(victim) = inner.buckets.iter_mut().rev().find_map(Vec::pop) else {
-                    break;
-                };
-                inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_sub(victim.size());
-                inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-                evicted.push(victim);
-            }
-            if inner.buckets.len() <= class_index {
-                inner.buckets.resize_with(class_index + 1, Vec::new);
-            }
-            inner.buckets[class_index].push(buffer);
-            inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_add(size);
-            if inner.stats.pooled_bytes > inner.stats.peak_bytes {
-                inner.stats.peak_bytes = inner.stats.pooled_bytes;
-            }
-            evicted
-        };
-        let evicted_any = !evicted.is_empty();
-        // Drop evicted GPU buffers outside the pool lock.
-        drop(evicted);
-        evicted_any
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if size > inner.max_bytes {
+            inner.stats.evictions = inner.stats.evictions.saturating_add(1);
+            return Vec::new();
+        }
+        // Guard against double-recycle on cloneable `WgpuBuffer` handles so
+        // the same GPU allocation can never be handed out twice and alias.
+        if inner
+            .buckets
+            .get(class_index)
+            .is_some_and(|bucket| bucket.iter().any(|existing| existing == &buffer))
+        {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        while inner.stats.pooled_bytes.saturating_add(size) > inner.max_bytes {
+            let Some(victim) = inner.buckets.iter_mut().rev().find_map(Vec::pop) else {
+                break;
+            };
+            inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_sub(victim.size());
+            inner.stats.evictions = inner.stats.evictions.saturating_add(1);
+            evicted.push(victim);
+        }
+        if inner.buckets.len() <= class_index {
+            inner.buckets.resize_with(class_index + 1, Vec::new);
+        }
+        inner.buckets[class_index].push(buffer);
+        inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_add(size);
+        if inner.stats.pooled_bytes > inner.stats.peak_bytes {
+            inner.stats.peak_bytes = inner.stats.pooled_bytes;
+        }
+        evicted
     }
 
     /// Snapshot current pool telemetry counters.

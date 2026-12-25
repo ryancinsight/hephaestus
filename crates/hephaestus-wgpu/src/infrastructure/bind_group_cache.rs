@@ -22,8 +22,8 @@ const NUM_SHARDS: usize = 8;
 const SHARD_SHIFT: u32 = NUM_SHARDS.trailing_zeros();
 const SETS_PER_SHARD: usize = 128;
 const NUM_WAYS: usize = 8;
-const MAX_SLOTS: usize = 8;
-const CANONICAL_LAYOUT_COUNT: usize = 13;
+const MAX_SLOTS: usize = 9;
+const CANONICAL_LAYOUT_COUNT: usize = 16;
 
 const _: () = assert!(NUM_SHARDS.is_power_of_two());
 const _: () = assert!(SETS_PER_SHARD.is_power_of_two());
@@ -96,6 +96,16 @@ pub(crate) enum DynamicLayoutKind {
     StatefulUpdate1 = 19,
     /// `[dyn_uniform, dyn_uniform, rw, ro, rw, rw]` for 2-state stateful updates (e.g. Adam/AdamW).
     StatefulUpdate2 = 20,
+    /// `[dyn_uniform, ro, ro, ro, rw]` for Q4 group-64 quantized matmul / GEMV.
+    Q4Matmul = 21,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, rw]` for fused Q4 Gate+Up+SwiGLU projection.
+    Q4GateUpSwiGlu = 22,
+    /// `[dyn_uniform, ro, ro, ro, rw, rw]` for out-of-place fused ResidualAdd + RMSNorm.
+    RmsNormResidual = 23,
+    /// `[dyn_uniform, rw, ro, ro, rw]` for in-place (`out_sum` aliases `x` or `residual`) ResidualAdd + RMSNorm.
+    RmsNormResidualInPlace = 24,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, rw, rw, rw]` for fused QK-Norm + RoPE + KV-cache write.
+    QkNormRopeKvWrite = 25,
 }
 
 /// Deduplicated canonical binding schemas shared by [`DynamicLayoutKind`] variants.
@@ -128,6 +138,12 @@ enum CanonicalLayoutKind {
     Dyn2RwRoRw = 11,
     /// `[dyn_uniform, dyn_uniform, rw, ro, rw, rw]` — 2-state stateful parameter update.
     Dyn2RwRoRw2 = 12,
+    /// `[dyn_uniform, ro, ro, ro, rw, rw]` — fused out-of-place ResidualAdd + RMSNorm.
+    DynRo3Rw2 = 13,
+    /// `[dyn_uniform, rw, ro, ro, rw]` — fused in-place ResidualAdd + RMSNorm.
+    DynRwRo2Rw = 14,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, rw, rw, rw]` — fused QK-Norm + RoPE + KV-cache write.
+    DynRo5Rw3 = 15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +173,9 @@ impl CanonicalLayoutKind {
             Self::DynRoDynRw => "hephaestus-bgl-dyn-ro-dyn-rw",
             Self::Dyn2RwRoRw => "hephaestus-bgl-dyn2-rw-ro-rw",
             Self::Dyn2RwRoRw2 => "hephaestus-bgl-dyn2-rw-ro-rw2",
+            Self::DynRo3Rw2 => "hephaestus-bgl-dyn-ro3-rw2",
+            Self::DynRwRo2Rw => "hephaestus-bgl-dyn-rw-ro2-rw",
+            Self::DynRo5Rw3 => "hephaestus-bgl-dyn-ro5-rw3",
         }
     }
 
@@ -176,6 +195,9 @@ impl CanonicalLayoutKind {
             Self::DynRoDynRw => &[DynUniform, Ro, DynUniform, Rw],
             Self::Dyn2RwRoRw => &[DynUniform, DynUniform, Rw, Ro, Rw],
             Self::Dyn2RwRoRw2 => &[DynUniform, DynUniform, Rw, Ro, Rw, Rw],
+            Self::DynRo3Rw2 => &[DynUniform, Ro, Ro, Ro, Rw, Rw],
+            Self::DynRwRo2Rw => &[DynUniform, Rw, Ro, Ro, Rw],
+            Self::DynRo5Rw3 => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Rw, Rw],
         }
     }
 }
@@ -186,7 +208,7 @@ impl DynamicLayoutKind {
             Self::Matmul => CanonicalLayoutKind::Matmul,
             Self::RmsNorm | Self::SwiGluNone | Self::ElemBinary => CanonicalLayoutKind::DynRoRoRw,
             Self::RmsNormInPlace | Self::SwiGluGate => CanonicalLayoutKind::DynRwRo,
-            Self::Rope | Self::FlashDecodeSingle | Self::QuestSelectFused => {
+            Self::Rope | Self::FlashDecodeSingle | Self::QuestSelectFused | Self::Q4Matmul => {
                 CanonicalLayoutKind::DynRoRoRoRw
             }
             Self::RopeInPlace => CanonicalLayoutKind::DynRwRoRo,
@@ -195,11 +217,14 @@ impl DynamicLayoutKind {
             }
             Self::SwiGluBoth => CanonicalLayoutKind::DynRw,
             Self::FlashDecodePaged => CanonicalLayoutKind::DynRoRoRoRwRo,
-            Self::FlashDecodeTwoTier => CanonicalLayoutKind::DynRo5Rw,
+            Self::FlashDecodeTwoTier | Self::Q4GateUpSwiGlu => CanonicalLayoutKind::DynRo5Rw,
             Self::FlashDecodePagedTwoTier => CanonicalLayoutKind::DynRo5RwRo,
             Self::ElemScalar => CanonicalLayoutKind::DynRoDynRw,
             Self::StatefulUpdate1 => CanonicalLayoutKind::Dyn2RwRoRw,
             Self::StatefulUpdate2 => CanonicalLayoutKind::Dyn2RwRoRw2,
+            Self::RmsNormResidual => CanonicalLayoutKind::DynRo3Rw2,
+            Self::RmsNormResidualInPlace => CanonicalLayoutKind::DynRwRo2Rw,
+            Self::QkNormRopeKvWrite => CanonicalLayoutKind::DynRo5Rw3,
         }
     }
 
@@ -453,6 +478,49 @@ impl BindGroupCache {
                 local
             };
             drop(drained);
+        }
+    }
+
+    /// Selectively remove only cached bind groups referencing any buffer in
+    /// `victims`, bumping shard generations so concurrent misses cannot
+    /// re-insert stale handles to evicted slabs while keeping all unaffected
+    /// entries hot.
+    pub(crate) fn evict_buffers(&self, victims: &[wgpu::Buffer]) {
+        if victims.is_empty() {
+            return;
+        }
+        for shard in &self.shards {
+            let removed = {
+                let mut inner = shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let BindGroupShard {
+                    sets,
+                    ref_bits,
+                    entries,
+                    generation,
+                    ..
+                } = &mut *inner;
+                let mut local = Vec::new();
+                for (set_idx, set) in sets.iter_mut().enumerate() {
+                    for (way, slot) in set.iter_mut().enumerate() {
+                        let matches_victim = slot.as_ref().is_some_and(|entry| {
+                            entry.slots[..usize::from(entry.len)]
+                                .iter()
+                                .flatten()
+                                .any(|(buf, _)| victims.iter().any(|v| v == buf))
+                        });
+                        if matches_victim && let Some(entry) = slot.take() {
+                            ref_bits[set_idx] &= !(1_u8 << way);
+                            *entries = entries.saturating_sub(1);
+                            local.push(entry);
+                        }
+                    }
+                }
+                *generation = generation.wrapping_add(1);
+                local
+            };
+            drop(removed);
         }
     }
 
@@ -717,6 +785,31 @@ mod tests {
                 DynamicLayoutKind::StatefulUpdate2,
                 CanonicalLayoutKind::Dyn2RwRoRw2,
                 &[DynUniform, DynUniform, Rw, Ro, Rw, Rw],
+            ),
+            (
+                DynamicLayoutKind::Q4Matmul,
+                CanonicalLayoutKind::DynRoRoRoRw,
+                &[DynUniform, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::Q4GateUpSwiGlu,
+                CanonicalLayoutKind::DynRo5Rw,
+                &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::RmsNormResidual,
+                CanonicalLayoutKind::DynRo3Rw2,
+                &[DynUniform, Ro, Ro, Ro, Rw, Rw],
+            ),
+            (
+                DynamicLayoutKind::RmsNormResidualInPlace,
+                CanonicalLayoutKind::DynRwRo2Rw,
+                &[DynUniform, Rw, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::QkNormRopeKvWrite,
+                CanonicalLayoutKind::DynRo5Rw3,
+                &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Rw, Rw],
             ),
         ];
         let mut seen = [false; CANONICAL_LAYOUT_COUNT];
