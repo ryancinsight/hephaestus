@@ -17,8 +17,8 @@ use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
     DeviceBuffer, DeviceFeature, DialectScalar, FlashAttentionDecodeOps, FlashDecodeConfig,
     HephaestusError, QuestSelectConfig, Result, Wgsl, validate_flash_decode_config,
-    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
-    validate_flash_decode_two_tier_config,
+    validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
 };
 
 use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
@@ -85,6 +85,8 @@ struct FlashDecodeVec4SingleKernel;
 struct FlashDecodeVec4SplitKernel;
 struct FlashDecodeVec4PagedSingleKernel;
 struct FlashDecodeVec4PagedSplitKernel;
+struct FlashDecodeMultiQueryVec4Kernel;
+struct FlashDecodeMultiQueryScalarKernel;
 struct FlashDecodeTwoTierSingleKernel;
 struct FlashDecodeTwoTierSplitKernel;
 struct FlashDecodePagedTwoTierSingleKernel;
@@ -578,7 +580,8 @@ fn main(
             let p_base = (head_split_base + s) * stride;
             let l_s = partials[p_base + 1u];
             if (l_s > 0.0) {{
-                let w = exp(partials[p_base] - m_max);
+                let m_s = partials[p_base];
+                let w = select(exp(m_s - m_max), 1.0, m_s == m_max);
                 l_total = l_total + w * l_s;
 {o_accum}            }}
         }}
@@ -739,7 +742,8 @@ fn main(
             for (var s: u32 = 0u; s < 4u; s = s + 1u) {{
                 let ls = smem_l[s];
                 if (ls > 0.0) {{
-                    let w = exp(smem_m[s] - m_max);
+                    let ms = smem_m[s];
+                    let w = select(exp(ms - m_max), 1.0, ms == m_max);
                     l_total = l_total + w * ls;
                     o_total = o_total + smem_o[s][tid] * w;
                 }}
@@ -762,6 +766,7 @@ fn stage1_pipeline<T: DialectScalar<Wgsl>>(
     d_cap: usize,
     is_paged: bool,
     is_split: bool,
+    vec4_aligned: bool,
 ) -> wgpu::ComputePipeline {
     let layout_kind = if is_paged {
         DynamicLayoutKind::FlashDecodePaged
@@ -769,7 +774,8 @@ fn stage1_pipeline<T: DialectScalar<Wgsl>>(
         DynamicLayoutKind::FlashDecodeSingle
     };
     let bgl = device.dynamic_bind_group_layout(layout_kind);
-    if d_head > 0
+    if vec4_aligned
+        && d_head > 0
         && d_head <= 128
         && d_head.is_multiple_of(4)
         && supports_fixed_32_subgroups(device)
@@ -938,7 +944,12 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
         _pad: 0,
     };
 
-    let p1 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, is_paged, is_split);
+    let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
+    let vec4_aligned = q.raw().size().is_multiple_of(vec4_bytes)
+        && k.raw().size().is_multiple_of(vec4_bytes)
+        && v.raw().size().is_multiple_of(vec4_bytes)
+        && (is_split || out.raw().size().is_multiple_of(vec4_bytes));
+    let p1 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, is_paged, is_split, vec4_aligned);
     let batch_u32 = to_u32(cfg.batch, "flash_decode batch")?;
 
     if !is_split {
@@ -1433,10 +1444,17 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
         ..meta1
     };
 
+    let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
+    let t1_vec4_aligned = q.raw().size().is_multiple_of(vec4_bytes)
+        && k1.raw().size().is_multiple_of(vec4_bytes)
+        && v1.raw().size().is_multiple_of(vec4_bytes);
+    let t2_vec4_aligned = q.raw().size().is_multiple_of(vec4_bytes)
+        && k2.raw().size().is_multiple_of(vec4_bytes)
+        && v2.raw().size().is_multiple_of(vec4_bytes);
     let partial_bytes_u64 =
         splitk_partials_bytes(device, cfg.batch, cfg.n_q, total_splits, cfg.d_head)?;
-    let p_t1 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, is_paged, true);
-    let p_t2 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, false, true);
+    let p_t1 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, is_paged, true, t1_vec4_aligned);
+    let p_t2 = stage1_pipeline::<T>(device, cfg.d_head, d_cap, false, true, t2_vec4_aligned);
     let merge_bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
     let p_merge = cached_pipeline_with_layout(
         device,
@@ -1526,6 +1544,362 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
             pass.set_pipeline(&p_merge);
             pass.set_bind_group(0, &bg_merge, &[u1_off]);
             pass.dispatch_workgroups(meta1.n_q, batch_u32, 1);
+        },
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashDecodeMultiQueryMeta {
+    n_q: u32,
+    n_kv: u32,
+    d_head: u32,
+    kv_stride: u32,
+    kv_len: u32,
+    seq_q: u32,
+    window_size: u32,
+    sink_tokens: u32,
+    scale: f32,
+    has_window: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FlashDecodeMultiQueryMeta>() == 48);
+
+const WGSL_FLASH_DECODE_MQ_META: &str = r"
+struct FlashDecodeMultiQueryMeta {
+    n_q: u32,
+    n_kv: u32,
+    d_head: u32,
+    kv_stride: u32,
+    kv_len: u32,
+    seq_q: u32,
+    window_size: u32,
+    sink_tokens: u32,
+    scale: f32,
+    has_window: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+";
+
+fn flash_decode_multi_query_vec4_4sg_shader<T: DialectScalar<Wgsl>>(seq_q: usize) -> String {
+    let ty = T::TYPE_TOKEN;
+    let prelude = T::PRELUDE;
+    let mut q_decls = String::new();
+    let mut loop_body = String::new();
+    let mut merge_body = String::new();
+
+    for qi in 0..seq_q {
+        let _ = write!(
+            q_decls,
+            "    let qv{qi} = select(vec4<f32>(0.0), vec4<f32>(q[q_base + {qi}u * d4 + safe_tid]), lane_ok);\n\
+             \x20   var ov{qi} = vec4<f32>(0.0);\n\
+             \x20   var m{qi}: f32 = -3.402823466e38;\n\
+             \x20   var l{qi}: f32 = 0.0;\n\
+             \x20   let end{qi} = params.kv_len - params.seq_q + 1u + {qi}u;\n\
+             \x20   let sink_end{qi} = select(min(params.sink_tokens, end{qi}), end{qi}, params.has_window == 0u);\n\
+             \x20   let win_start{qi} = select(max(end{qi} - min(end{qi}, params.window_size), sink_end{qi}), end{qi}, params.has_window == 0u);\n"
+        );
+        let _ = write!(
+            loop_body,
+            "        let dot{qi} = subgroupAdd(dot(qv{qi}, kv));\n\
+             \x20       if (pos < sink_end{qi} || (pos >= win_start{qi} && pos < end{qi})) {{\n\
+             \x20           let score = dot{qi} * params.scale;\n\
+             \x20           let is_first = l{qi} == 0.0;\n\
+             \x20           let m_new = select(max(m{qi}, score), score, is_first);\n\
+             \x20           let alpha = select(select(exp(m{qi} - m_new), 1.0, m{qi} == m_new), 0.0, is_first);\n\
+             \x20           let beta = select(exp(score - m_new), 1.0, score == m_new);\n\
+             \x20           m{qi} = m_new;\n\
+             \x20           l{qi} = l{qi} * alpha + beta;\n\
+             \x20           ov{qi} = ov{qi} * alpha + vv * beta;\n\
+             \x20       }}\n"
+        );
+        let trailing_barrier = if qi + 1 < seq_q {
+            "    workgroupBarrier();\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            merge_body,
+            "    if (tid == 0u) {{\n\
+             \x20       smem_m[sg] = m{qi};\n\
+             \x20       smem_l[sg] = l{qi};\n\
+             \x20   }}\n\
+             \x20   smem_o[sg][tid] = ov{qi};\n\
+             \x20   workgroupBarrier();\n\
+             \x20   if (sg == 0u) {{\n\
+             \x20       var m_max: f32 = -3.402823466e38;\n\
+             \x20       var has_any: bool = false;\n\
+             \x20       for (var s: u32 = 0u; s < 4u; s = s + 1u) {{\n\
+             \x20           if (smem_l[s] > 0.0) {{\n\
+             \x20               let ms = smem_m[s];\n\
+             \x20               if (!has_any || ms > m_max) {{\n\
+             \x20                   m_max = ms;\n\
+             \x20                   has_any = true;\n\
+             \x20               }}\n\
+             \x20           }}\n\
+             \x20       }}\n\
+             \x20       var l_total: f32 = 0.0;\n\
+             \x20       var o_total = vec4<f32>(0.0);\n\
+             \x20       if (has_any) {{\n\
+             \x20           for (var s: u32 = 0u; s < 4u; s = s + 1u) {{\n\
+             \x20               let ls = smem_l[s];\n\
+             \x20               if (ls > 0.0) {{\n\
+             \x20                   let ms = smem_m[s];\n\
+             \x20                   let w = select(exp(ms - m_max), 1.0, ms == m_max);\n\
+             \x20                   l_total = l_total + w * ls;\n\
+             \x20                   o_total = o_total + smem_o[s][tid] * w;\n\
+             \x20               }}\n\
+             \x20           }}\n\
+             \x20       }}\n\
+             \x20       let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);\n\
+             \x20       if (lane_ok) {{\n\
+             \x20           out[q_base + {qi}u * d4 + tid] = vec4<{ty}>(o_total * inv_l);\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             {trailing_barrier}"
+        );
+    }
+
+    format!(
+        r#"{prelude}{WGSL_FLASH_DECODE_MQ_META}
+@group(0) @binding(0) var<uniform> params: FlashDecodeMultiQueryMeta;
+@group(0) @binding(1) var<storage, read> q: array<vec4<{ty}>>;
+@group(0) @binding(2) var<storage, read> k: array<vec4<{ty}>>;
+@group(0) @binding(3) var<storage, read> v: array<vec4<{ty}>>;
+@group(0) @binding(4) var<storage, read_write> out: array<vec4<{ty}>>;
+
+var<workgroup> smem_m: array<f32, 4>;
+var<workgroup> smem_l: array<f32, 4>;
+var<workgroup> smem_o: array<array<vec4<f32>, 32>, 4>;
+
+@compute @workgroup_size(32, 4)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let q_head = wid.x;
+    let b = wid.y;
+    let tid = lid.x;
+    let sg = lid.y;
+
+    let d4 = params.d_head >> 2u;
+    let lane_ok = tid < d4;
+    let safe_tid = min(tid, d4 - 1u);
+
+    let n_rep = params.n_q / params.n_kv;
+    let kv_head = q_head / n_rep;
+    let q_base = (b * params.n_q + q_head) * params.seq_q * d4;
+    let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * d4;
+
+{q_decls}
+    for (var pos: u32 = sg; pos < params.kv_len; pos = pos + 4u) {{
+        let kv_row = kv_base + pos * d4;
+        let kv = select(vec4<f32>(0.0), vec4<f32>(k[kv_row + safe_tid]), lane_ok);
+        let vv = select(vec4<f32>(0.0), vec4<f32>(v[kv_row + safe_tid]), lane_ok);
+{loop_body}    }}
+
+{merge_body}}}
+"#
+    )
+}
+
+fn flash_decode_multi_query_scalar_shader<T: DialectScalar<Wgsl>>(d_cap: usize) -> String {
+    let ty = T::TYPE_TOKEN;
+    let prelude = T::PRELUDE;
+    let q_o_decls = unrolled_q_o_decls(d_cap);
+    let qk_dot = unrolled_qk_dot(d_cap, "k", "        ");
+    let v_acc = unrolled_v_acc(d_cap, "v", "        ");
+    let write_out = unrolled_write_out(d_cap, ty);
+    format!(
+        r#"{prelude}{WGSL_FLASH_DECODE_MQ_META}
+@group(0) @binding(0) var<uniform> params: FlashDecodeMultiQueryMeta;
+@group(0) @binding(1) var<storage, read> q: array<{ty}>;
+@group(0) @binding(2) var<storage, read> k: array<{ty}>;
+@group(0) @binding(3) var<storage, read> v: array<{ty}>;
+@group(0) @binding(4) var<storage, read_write> out: array<{ty}>;
+
+var<workgroup> smem: array<f32, 32>;
+
+@compute @workgroup_size(32)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let qi = wid.x;
+    let q_head = wid.y;
+    let b = wid.z;
+    let tid = lid.x;
+
+    let n_rep = params.n_q / params.n_kv;
+    let kv_head = q_head / n_rep;
+    let qo_base = ((b * params.n_q + q_head) * params.seq_q + qi) * params.d_head;
+    let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * params.d_head;
+
+    let end_pos = params.kv_len - params.seq_q + 1u + qi;
+    let sink_end = select(min(params.sink_tokens, end_pos), end_pos, params.has_window == 0u);
+    let win_start = select(max(end_pos - min(end_pos, params.window_size), sink_end), end_pos, params.has_window == 0u);
+
+{q_o_decls}
+    var m_i: f32 = -3.402823466e38;
+    var l_i: f32 = 0.0;
+
+    for (var pos: u32 = 0u; pos < end_pos; pos = pos + 1u) {{
+        if (!(pos < sink_end || pos >= win_start)) {{
+            continue;
+        }}
+        let kv_row = kv_base + pos * params.d_head;
+        var partial_qk: f32 = 0.0;
+{qk_dot}{FLASH_DECODE_SMEM_REDUCE}
+        let score = full_dot * params.scale;
+        let is_first = l_i == 0.0;
+        let m_new = select(max(m_i, score), score, is_first);
+        let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+        let beta = select(exp(score - m_new), 1.0, score == m_new);
+        m_i = m_new;
+        l_i = l_i * alpha + beta;
+{v_acc}    }}
+
+{write_out}
+}}
+"#
+    )
+}
+
+fn dispatch_flash_decode_multi_query<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    q: &WgpuBuffer<T>,
+    k: &WgpuBuffer<T>,
+    v: &WgpuBuffer<T>,
+    out: &WgpuBuffer<T>,
+    cfg: FlashDecodeConfig,
+    seq_q: usize,
+) -> Result<()> {
+    if TypeId::of::<T>() == TypeId::of::<F16>()
+        && !device.supports_device_feature(DeviceFeature::ShaderF16)
+    {
+        return Err(HephaestusError::Unsupported {
+            message: "F16 flash_decode_multi_query requires DeviceFeature::ShaderF16".to_string(),
+        });
+    }
+    validate_flash_decode_multi_query_config(q.len(), k.len(), v.len(), out.len(), cfg, seq_q)?;
+    if out.aliases(q) || out.aliases(k) || out.aliases(v) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "flash_decode_multi_query output must not alias q, k, or v".to_string(),
+        });
+    }
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 || seq_q == 0 {
+        return Ok(());
+    }
+    let meta = FlashDecodeMultiQueryMeta {
+        n_q: to_u32(cfg.n_q, "flash_decode_mq n_q")?,
+        n_kv: to_u32(cfg.n_kv, "flash_decode_mq n_kv")?,
+        d_head: to_u32(cfg.d_head, "flash_decode_mq d_head")?,
+        kv_stride: to_u32(cfg.kv_stride, "flash_decode_mq kv_stride")?,
+        kv_len: to_u32(cfg.kv_len, "flash_decode_mq kv_len")?,
+        seq_q: to_u32(seq_q, "flash_decode_mq seq_q")?,
+        window_size: to_u32(cfg.window_size.unwrap_or(0), "flash_decode_mq window_size")?,
+        sink_tokens: to_u32(cfg.num_sink_tokens, "flash_decode_mq sink_tokens")?,
+        scale: cfg.scale,
+        has_window: u32::from(cfg.window_size.is_some()),
+        _pad1: 0,
+        _pad2: 0,
+    };
+    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeSingle);
+    let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
+    let use_vec4 = cfg.d_head <= 128
+        && cfg.d_head.is_multiple_of(4)
+        && supports_fixed_32_subgroups(device)
+        && q.raw().size().is_multiple_of(vec4_bytes)
+        && k.raw().size().is_multiple_of(vec4_bytes)
+        && v.raw().size().is_multiple_of(vec4_bytes)
+        && out.raw().size().is_multiple_of(vec4_bytes);
+
+    let (pipeline, wg_x, wg_y, wg_z) = if use_vec4 {
+        let seq_q_u32 = to_u32(seq_q, "flash_decode_mq seq_q")?;
+        if let Ok(p) = try_cached_pipeline_with_layout(
+            device,
+            (
+                TypeId::of::<FlashDecodeMultiQueryVec4Kernel>(),
+                TypeId::of::<T>(),
+                seq_q_u32,
+            ),
+            "hephaestus-flash-decode-mq-vec4-4sg",
+            bgl,
+            || flash_decode_multi_query_vec4_4sg_shader::<T>(seq_q),
+        ) {
+            (
+                p,
+                to_u32(cfg.n_q, "flash_decode_mq wg_x")?,
+                to_u32(cfg.batch, "flash_decode_mq wg_y")?,
+                1_u32,
+            )
+        } else {
+            let d_cap = cfg.d_head.div_ceil(32);
+            let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
+            let p = cached_pipeline_with_layout(
+                device,
+                (
+                    TypeId::of::<FlashDecodeMultiQueryScalarKernel>(),
+                    TypeId::of::<T>(),
+                    d_cap_u32,
+                ),
+                "hephaestus-flash-decode-mq-scalar",
+                bgl,
+                || flash_decode_multi_query_scalar_shader::<T>(d_cap),
+            );
+            (
+                p,
+                to_u32(seq_q, "flash_decode_mq wg_x")?,
+                to_u32(cfg.n_q, "flash_decode_mq wg_y")?,
+                to_u32(cfg.batch, "flash_decode_mq wg_z")?,
+            )
+        }
+    } else {
+        let d_cap = cfg.d_head.div_ceil(32);
+        let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
+        let p = cached_pipeline_with_layout(
+            device,
+            (
+                TypeId::of::<FlashDecodeMultiQueryScalarKernel>(),
+                TypeId::of::<T>(),
+                d_cap_u32,
+            ),
+            "hephaestus-flash-decode-mq-scalar",
+            bgl,
+            || flash_decode_multi_query_scalar_shader::<T>(d_cap),
+        );
+        (
+            p,
+            to_u32(seq_q, "flash_decode_mq wg_x")?,
+            to_u32(cfg.n_q, "flash_decode_mq wg_y")?,
+            to_u32(cfg.batch, "flash_decode_mq wg_z")?,
+        )
+    };
+
+    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
+    let bg = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::FlashDecodeSingle,
+        "hephaestus-flash-decode-mq",
+        &[
+            (u_buf, u_size),
+            (&q.buffer, None),
+            (&k.buffer, None),
+            (&v.buffer, None),
+            (&out.buffer, None),
+        ],
+        cacheable,
+    );
+    device.submit_pass_or_batch_retained(
+        "hephaestus-flash-decode-mq",
+        meta_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
         },
     )
 }
@@ -1705,6 +2079,19 @@ macro_rules! impl_wgpu_flash_decode {
                         out_indices,
                         cfg,
                     )
+                }
+
+                fn flash_decode_multi_query_into(
+                    &self,
+                    device: &WgpuDevice,
+                    q: &WgpuBuffer<$ty>,
+                    k: &WgpuBuffer<$ty>,
+                    v: &WgpuBuffer<$ty>,
+                    out: &WgpuBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    dispatch_flash_decode_multi_query(device, q, k, v, out, cfg, seq_q)
                 }
             }
         )+

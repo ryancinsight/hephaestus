@@ -1289,15 +1289,19 @@ fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
         v_cache.len(),
         cfg,
     )?;
-    if q_out.aliases(qkv)
-        || q_out.aliases(k_cache)
+    let outputs = [q_out, k_cache, v_cache];
+    let inputs = [qkv, q_norm_weight, k_norm_weight, cos, sin];
+    let output_aliases_input = outputs
+        .iter()
+        .any(|o| inputs.iter().any(|inp| o.aliases(inp)));
+    if q_out.aliases(k_cache)
         || q_out.aliases(v_cache)
-        || k_cache.aliases(qkv)
         || k_cache.aliases(v_cache)
-        || v_cache.aliases(qkv)
+        || output_aliases_input
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "qk_norm_rope_kv_write outputs must not alias qkv or each other".to_string(),
+            message: "qk_norm_rope_kv_write outputs must not alias inputs or each other"
+                .to_string(),
         });
     }
     if cfg.batch == 0 || cfg.seq_len == 0 || cfg.d_head == 0 || (cfg.n_q == 0 && cfg.n_kv == 0) {

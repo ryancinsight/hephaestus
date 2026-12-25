@@ -112,7 +112,7 @@ impl StorageSlabPool {
     pub(crate) fn recycle(&self, buffer: wgpu::Buffer) -> Vec<wgpu::Buffer> {
         let size = buffer.size();
         let Some((class_index, class_bytes)) = size_class_bytes(size) else {
-            return Vec::new();
+            return vec![buffer];
         };
         if size != class_bytes {
             let mut inner = self
@@ -120,7 +120,7 @@ impl StorageSlabPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-            return Vec::new();
+            return vec![buffer];
         }
 
         let mut inner = self
@@ -129,7 +129,7 @@ impl StorageSlabPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if size > inner.max_bytes {
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-            return Vec::new();
+            return vec![buffer];
         }
         // Guard against double-recycle on cloneable `WgpuBuffer` handles so
         // the same GPU allocation can never be handed out twice and alias.

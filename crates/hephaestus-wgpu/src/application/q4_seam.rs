@@ -63,6 +63,7 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
     m_tile: u32,
     use_subgroups: bool,
+    fixed_32_sg: bool,
 ) -> String {
     let a_binding = if is_f16 {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
@@ -162,8 +163,20 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
         );
     }
 
-    let (sg_builtins, reduce_block) = if use_subgroups {
+    let (smem_decl, sg_builtins, reduce_block) = if use_subgroups && fixed_32_sg {
         (
+            "",
+            "",
+            format!(
+                "{sg_reduce}\
+                 \x20   if (tid == 0u && col < params.n) {{\n\
+                 {sg_store}\
+                 \x20   }}\n"
+            ),
+        )
+    } else if use_subgroups {
+        (
+            "var<workgroup> smem: array<array<f32, 32>, 4>;\n\n",
             "\n    @builtin(subgroup_size) sg_size: u32,",
             format!(
                 "{sg_reduce}\
@@ -177,7 +190,11 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
             ),
         )
     } else {
-        ("", smem_reduce)
+        (
+            "var<workgroup> smem: array<array<f32, 32>, 4>;\n\n",
+            "",
+            smem_reduce,
+        )
     };
 
     format!(
@@ -195,9 +212,7 @@ struct Q4MatmulMeta {{
 @group(0) @binding(3) var<storage, read> scales_biases: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<{ty}>;
 
-var<workgroup> smem: array<array<f32, 32>, 4>;
-
-@compute @workgroup_size(32, 4, 1)
+{smem_decl}@compute @workgroup_size(32, 4, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
@@ -230,6 +245,7 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
     m_tile: u32,
     use_subgroups: bool,
+    fixed_32_sg: bool,
 ) -> String {
     let a_binding = if is_f16 {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
@@ -348,8 +364,20 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
         );
     }
 
-    let (sg_builtins, reduce_block) = if use_subgroups {
+    let (smem_decl, sg_builtins, reduce_block) = if use_subgroups && fixed_32_sg {
         (
+            "",
+            "",
+            format!(
+                "{sg_reduce}\
+                 \x20   if (tid == 0u && col < params.n) {{\n\
+                 {sg_store}\
+                 \x20   }}\n"
+            ),
+        )
+    } else if use_subgroups {
+        (
+            "var<workgroup> smem_g: array<array<f32, 32>, 4>;\nvar<workgroup> smem_u: array<array<f32, 32>, 4>;\n\n",
             "\n    @builtin(subgroup_size) sg_size: u32,",
             format!(
                 "{sg_reduce}\
@@ -363,7 +391,11 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
             ),
         )
     } else {
-        ("", smem_reduce)
+        (
+            "var<workgroup> smem_g: array<array<f32, 32>, 4>;\nvar<workgroup> smem_u: array<array<f32, 32>, 4>;\n\n",
+            "",
+            smem_reduce,
+        )
     };
 
     format!(
@@ -383,10 +415,7 @@ struct Q4MatmulMeta {{
 @group(0) @binding(5) var<storage, read> up_sb: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out: array<{ty}>;
 
-var<workgroup> smem_g: array<array<f32, 32>, 4>;
-var<workgroup> smem_u: array<array<f32, 32>, 4>;
-
-@compute @workgroup_size(32, 4, 1)
+{smem_decl}@compute @workgroup_size(32, 4, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
@@ -480,15 +509,17 @@ fn dispatch_q4_matmul<T: DialectScalar<Wgsl> + Pod>(
 
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4Matmul);
+    let fixed_32_sg = device.has_fixed_32_subgroups();
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
+        let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
             TypeId::of::<Q4MatmulKernel>(),
             TypeId::of::<T>(),
-            (m_tile << 1) | 1,
+            (m_tile << 2) | sg_mode,
         );
         if let Ok(p) =
             try_cached_pipeline_with_layout(device, sg_key, "hephaestus-q4-matmul-sg", bgl, || {
-                q4_matmul_shader::<T>(is_f16, m_tile, true)
+                q4_matmul_shader::<T>(is_f16, m_tile, true, fixed_32_sg)
             })
         {
             p
@@ -496,20 +527,20 @@ fn dispatch_q4_matmul<T: DialectScalar<Wgsl> + Pod>(
             let fb_key = (
                 TypeId::of::<Q4MatmulKernel>(),
                 TypeId::of::<T>(),
-                m_tile << 1,
+                m_tile << 2,
             );
             cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-matmul", bgl, || {
-                q4_matmul_shader::<T>(is_f16, m_tile, false)
+                q4_matmul_shader::<T>(is_f16, m_tile, false, false)
             })
         }
     } else {
         let fb_key = (
             TypeId::of::<Q4MatmulKernel>(),
             TypeId::of::<T>(),
-            m_tile << 1,
+            m_tile << 2,
         );
         cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-matmul", bgl, || {
-            q4_matmul_shader::<T>(is_f16, m_tile, false)
+            q4_matmul_shader::<T>(is_f16, m_tile, false, false)
         })
     };
 
@@ -594,38 +625,40 @@ fn dispatch_q4_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
 
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4GateUpSwiGlu);
+    let fixed_32_sg = device.has_fixed_32_subgroups();
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
+        let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
             TypeId::of::<Q4GateUpSwiGluKernel>(),
             TypeId::of::<T>(),
-            (m_tile << 1) | 1,
+            (m_tile << 2) | sg_mode,
         );
         if let Ok(p) = try_cached_pipeline_with_layout(
             device,
             sg_key,
             "hephaestus-q4-gate-up-swiglu-sg",
             bgl,
-            || q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, true),
+            || q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, true, fixed_32_sg),
         ) {
             p
         } else {
             let fb_key = (
                 TypeId::of::<Q4GateUpSwiGluKernel>(),
                 TypeId::of::<T>(),
-                m_tile << 1,
+                m_tile << 2,
             );
             cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-gate-up-swiglu", bgl, || {
-                q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, false)
+                q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, false, false)
             })
         }
     } else {
         let fb_key = (
             TypeId::of::<Q4GateUpSwiGluKernel>(),
             TypeId::of::<T>(),
-            m_tile << 1,
+            m_tile << 2,
         );
         cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-gate-up-swiglu", bgl, || {
-            q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, false)
+            q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, false, false)
         })
     };
 

@@ -8,10 +8,10 @@ use hephaestus_core::{
     FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps, Q4_GROUP_SIZE,
     Q4_WEIGHTS_PER_U32, QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, Result,
     RmsNormOps, RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice,
-    validate_flash_decode_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
-    validate_q4_gate_up_swiglu_shapes, validate_q4_matmul_shapes,
-    validate_qk_norm_rope_kv_write_config, validate_quest_select_config,
+    validate_flash_decode_config, validate_flash_decode_multi_query_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config, validate_q4_gate_up_swiglu_shapes,
+    validate_q4_matmul_shapes, validate_qk_norm_rope_kv_write_config, validate_quest_select_config,
     validate_rms_norm_offset_shape, validate_rms_norm_residual_shape, validate_rms_norm_shape,
     validate_rope_shape, validate_swiglu_shape,
 };
@@ -555,6 +555,99 @@ fn flash_decode_two_tier_host<T: HostLlmFloat>(
             let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
             for d in 0..cfg.d_head {
                 results[qo_base + d] = acc[d] * inv;
+            }
+        }
+    }
+    let mut out_guard = out.write();
+    for (dst, &val) in out_guard.iter_mut().zip(results.iter()) {
+        #[allow(clippy::cast_possible_truncation)]
+        let v = val as f32;
+        *dst = T::from_f32_val(v);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flash_decode_multi_query_host<T: HostLlmFloat>(
+    q: &HostBuffer<T>,
+    k: &HostBuffer<T>,
+    v: &HostBuffer<T>,
+    out: &HostBuffer<T>,
+    cfg: FlashDecodeConfig,
+    seq_q: usize,
+) -> Result<()> {
+    let q_vals: Vec<f64> = q.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
+    let k_vals: Vec<f64> = k.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
+    let v_vals: Vec<f64> = v.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
+    let out_len = out.read().len();
+    validate_flash_decode_multi_query_config(
+        q_vals.len(),
+        k_vals.len(),
+        v_vals.len(),
+        out_len,
+        cfg,
+        seq_q,
+    )?;
+    if cfg.batch == 0 || cfg.n_q == 0 || cfg.n_kv == 0 || cfg.d_head == 0 || seq_q == 0 {
+        return Ok(());
+    }
+    let n_rep = cfg.n_q / cfg.n_kv;
+    let scale = f64::from(cfg.scale);
+    let mut results = vec![0.0_f64; out_len];
+    let mut scores = Vec::with_capacity(cfg.kv_len);
+    let mut acc = vec![0.0_f64; cfg.d_head];
+
+    for b in 0..cfg.batch {
+        for qh in 0..cfg.n_q {
+            let kvh = qh / n_rep;
+            let kv_base = (b * cfg.n_kv + kvh) * cfg.kv_stride * cfg.d_head;
+            for qi in 0..seq_q {
+                let qo_base = ((b * cfg.n_q + qh) * seq_q + qi) * cfg.d_head;
+                let end_pos = cfg.kv_len - seq_q + 1 + qi;
+                let (sink_end, win_start) = match cfg.window_size {
+                    None => (0, 0),
+                    Some(window_size) => {
+                        let s = cfg.num_sink_tokens.min(end_pos);
+                        let w = end_pos.saturating_sub(window_size).max(s);
+                        (s, w)
+                    }
+                };
+                let total_visible = sink_end + (end_pos - win_start);
+                if total_visible == 0 {
+                    continue;
+                }
+                scores.clear();
+                let mut max_s = f64::NEG_INFINITY;
+                for vi in 0..total_visible {
+                    let pos = if vi < sink_end {
+                        vi
+                    } else {
+                        win_start + (vi - sink_end)
+                    };
+                    let kv_row = kv_base + pos * cfg.d_head;
+                    let mut dot = 0.0_f64;
+                    for d in 0..cfg.d_head {
+                        dot += q_vals[qo_base + d] * k_vals[kv_row + d];
+                    }
+                    let s = dot * scale;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                    scores.push((kv_row, s));
+                }
+                acc.fill(0.0);
+                let mut sum_w = 0.0_f64;
+                for &(kv_row, s) in &scores {
+                    let w = if s == max_s { 1.0 } else { (s - max_s).exp() };
+                    sum_w += w;
+                    for d in 0..cfg.d_head {
+                        acc[d] += w * v_vals[kv_row + d];
+                    }
+                }
+                let inv = if sum_w > 0.0 { 1.0 / sum_w } else { 0.0 };
+                for d in 0..cfg.d_head {
+                    results[qo_base + d] = acc[d] * inv;
+                }
             }
         }
     }
@@ -1342,6 +1435,19 @@ macro_rules! impl_host_llm_ops {
                     cfg: QuestSelectConfig,
                 ) -> Result<()> {
                     quest_select_blocks_host(q, k_min, k_max, out_indices, cfg)
+                }
+
+                fn flash_decode_multi_query_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q)
                 }
             }
         )+

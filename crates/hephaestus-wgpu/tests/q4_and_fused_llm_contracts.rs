@@ -252,6 +252,10 @@ fn q4_matmul_and_gate_up_swiglu_f32_and_f16_match_host_across_m_tiles() {
     }
 
     assert!(quantize_q4_group64_f32(&[0.0; 32], 1, 32).is_err());
+    // Weights exceeding F16 max range must error cleanly rather than producing NaN.
+    let mut overflow_w = vec![0.0_f32; 64];
+    overflow_w[0] = -70_000.0;
+    assert!(quantize_q4_group64_f32(&overflow_w, 1, 64).is_err());
     let ga = gpu.upload(&[0.0_f32; 64]).expect("upload");
     let gq = gpu.upload(&[0_u32; 8]).expect("upload");
     let gsb = gpu.upload(&[0_u32; 1]).expect("upload");
@@ -685,10 +689,6 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
             .expect("test op");
         let q_rot_buf = gpu.alloc_uninitialized::<F16>(m * q_dim).expect("test op");
         let attn_buf = gpu.alloc_uninitialized::<F16>(m * q_dim).expect("test op");
-        let q_single_buf = gpu
-            .upload(&vec![F16::from_f32(0.05); q_dim])
-            .expect("test op");
-        let attn_single_buf = gpu.alloc_uninitialized::<F16>(q_dim).expect("test op");
         let proj_buf = gpu.alloc_uninitialized::<F16>(m * d).expect("test op");
         let mlp_buf = gpu.alloc_uninitialized::<F16>(m * inter).expect("test op");
         let logits_buf = gpu.alloc_uninitialized::<F16>(m * vocab).expect("test op");
@@ -762,26 +762,25 @@ fn bench_qwen3_0_6b_q4_fused_decode_m4_max() {
                             },
                         )?;
                     } else {
-                        for t in 0..m {
-                            WgpuFlashAttentionDecodeOps.flash_decode_into(
-                                dev,
-                                &q_single_buf,
-                                &layer.k_cache,
-                                &layer.v_cache,
-                                &attn_single_buf,
-                                FlashDecodeConfig {
-                                    batch: 1,
-                                    n_q,
-                                    n_kv,
-                                    d_head,
-                                    kv_stride,
-                                    kv_len: pos + 1 + t,
-                                    scale: 1.0 / (d_head as f32).sqrt(),
-                                    window_size: None,
-                                    num_sink_tokens: 0,
-                                },
-                            )?;
-                        }
+                        WgpuFlashAttentionDecodeOps.flash_decode_multi_query_into(
+                            dev,
+                            &q_rot_buf,
+                            &layer.k_cache,
+                            &layer.v_cache,
+                            &attn_buf,
+                            FlashDecodeConfig {
+                                batch: 1,
+                                n_q,
+                                n_kv,
+                                d_head,
+                                kv_stride,
+                                kv_len: pos + m,
+                                scale: 1.0 / (d_head as f32).sqrt(),
+                                window_size: None,
+                                num_sink_tokens: 0,
+                            },
+                            m,
+                        )?;
                     }
                     WgpuQuantizedMatmulOps.q4_matmul_into(
                         dev,
@@ -1265,4 +1264,338 @@ fn selective_bind_group_cache_eviction_preserves_unaffected_entries() {
         "evicting unrelated storage slabs must not wipe cached bind groups for live resident buffers"
     );
     assert!(stats_after.hits > stats_before.hits);
+}
+
+#[test]
+fn flash_decode_vec4_4sg_paged_two_tier_and_multi_query_match_reference_f32_and_f16() {
+    let Some(gpu) = acquire_metal_or_default() else {
+        return;
+    };
+    let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
+
+    // 1. Paged & two-tier paths exercise `flash_decode_stage1_vec4_4sg_shader`
+    //    across d_head in {64, 96, 128} and kv_len in {1, 2, 3, 4, 128, 129, 256}.
+    let batch = 1usize;
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let block_size = 16usize;
+    for &(d_head, kv_len) in &[
+        (64usize, 1usize),
+        (64, 2),
+        (64, 3),
+        (64, 4),
+        (96, 128),
+        (128, 129),
+        (128, 256),
+    ] {
+        let num_blocks = kv_len.div_ceil(block_size).max(1);
+        let kv_stride = num_blocks * block_size;
+        let q: Vec<f32> = (0..batch * n_q * d_head)
+            .map(|i| (((i * 23 + 5) % 43) as f32 - 21.0) * 0.04)
+            .collect();
+        let k: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+            .map(|i| (((i * 29 + 11) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+        let v: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+            .map(|i| (((i * 17 + 7) % 39) as f32 - 19.0) * 0.04)
+            .collect();
+        let scale = 1.0 / (d_head as f32).sqrt();
+
+        // Permute physical blocks in reverse order to genuinely test indirection.
+        let mut k_paged = vec![0.0_f32; k.len()];
+        let mut v_paged = vec![0.0_f32; v.len()];
+        let mut block_indices = vec![0_u32; batch * n_kv * num_blocks];
+        for h in 0..n_kv {
+            for blk in 0..num_blocks {
+                let phys = num_blocks - 1 - blk;
+                block_indices[h * num_blocks + blk] = phys as u32;
+                let src_off = (h * kv_stride + blk * block_size) * d_head;
+                let dst_off = (h * kv_stride + phys * block_size) * d_head;
+                let n_el = block_size * d_head;
+                k_paged[dst_off..dst_off + n_el].copy_from_slice(&k[src_off..src_off + n_el]);
+                v_paged[dst_off..dst_off + n_el].copy_from_slice(&v[src_off..src_off + n_el]);
+            }
+        }
+
+        let cfg = FlashDecodeConfig {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride,
+            kv_len,
+            scale,
+            window_size: None,
+            num_sink_tokens: 0,
+        };
+        let gq = gpu.upload(&q).expect("upload");
+        let gk = gpu.upload(&k).expect("upload");
+        let gv = gpu.upload(&v).expect("upload");
+        let gkp = gpu.upload(&k_paged).expect("upload");
+        let gvp = gpu.upload(&v_paged).expect("upload");
+        let gbt = gpu.upload(&block_indices).expect("upload");
+        let gout_ref = gpu.alloc_uninitialized::<f32>(q.len()).expect("alloc");
+        let gout_paged = gpu.alloc_uninitialized::<f32>(q.len()).expect("alloc");
+
+        gpu.with_batch(|dev| {
+            WgpuFlashAttentionDecodeOps.flash_decode_into(dev, &gq, &gk, &gv, &gout_ref, cfg)?;
+            WgpuFlashAttentionDecodeOps.flash_decode_paged_into(
+                dev,
+                &gq,
+                &gkp,
+                &gvp,
+                &gbt,
+                &gout_paged,
+                cfg,
+                num_blocks,
+                block_size,
+                kv_len,
+            )
+        })
+        .expect("paged flash_decode");
+        let ref_vals = dl(&gpu, &gout_ref);
+        assert_close_f32(
+            &dl(&gpu, &gout_paged),
+            &ref_vals,
+            1e-4,
+            &format!("paged_vec4_f32_d{d_head}_kv{kv_len}"),
+        );
+
+        // Two-tier split (tier1 + tier2) when kv_len >= 2
+        if kv_len >= 2 {
+            let t1_len = kv_len / 2;
+            let t2_len = kv_len - t1_len;
+            let mut k2 = vec![0.0_f32; batch * n_kv * t2_len * d_head];
+            let mut v2 = vec![0.0_f32; batch * n_kv * t2_len * d_head];
+            for h in 0..n_kv {
+                let src = (h * kv_stride + t1_len) * d_head;
+                let dst = h * t2_len * d_head;
+                let n_el = t2_len * d_head;
+                k2[dst..dst + n_el].copy_from_slice(&k[src..src + n_el]);
+                v2[dst..dst + n_el].copy_from_slice(&v[src..src + n_el]);
+            }
+            let gk2 = gpu.upload(&k2).expect("upload");
+            let gv2 = gpu.upload(&v2).expect("upload");
+            let gout_2t = gpu.alloc_uninitialized::<f32>(q.len()).expect("alloc");
+            let cfg_t1 = FlashDecodeConfig {
+                kv_len: t1_len,
+                ..cfg
+            };
+            gpu.with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps.flash_decode_two_tier_into(
+                    dev, &gq, &gk, &gv, &gk2, &gv2, &gout_2t, cfg_t1, t2_len, t2_len,
+                )
+            })
+            .expect("two_tier flash_decode");
+            assert_close_f32(
+                &dl(&gpu, &gout_2t),
+                &ref_vals,
+                1e-4,
+                &format!("two_tier_vec4_f32_d{d_head}_kv{kv_len}"),
+            );
+        }
+    }
+
+    // 2. Multi-query causal `flash_decode_multi_query_into` across seq_q = 1..=8,
+    //    both vec4_4sg (d_head=64,96,128) and scalar fallback (d_head=66),
+    //    with and without sliding window + sink, in f32 and F16.
+    for &(d_head, seq_q, kv_len, window_size, num_sink_tokens) in &[
+        (64usize, 1usize, 1usize, None, 0usize),
+        (64, 2, 2, None, 0),
+        (64, 4, 16, None, 0),
+        (96, 5, 129, None, 0),
+        (128, 4, 132, None, 0),
+        (128, 8, 136, None, 0),
+        (128, 8, 256, Some(32), 4),
+        (66, 4, 20, None, 0),
+    ] {
+        let kv_stride = kv_len + 8;
+        let q: Vec<f32> = (0..batch * n_q * seq_q * d_head)
+            .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let k: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+            .map(|i| (((i * 31 + 7) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let v: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+            .map(|i| (((i * 13 + 11) % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let scale = 1.0 / (d_head as f32).sqrt();
+
+        // Exact f64 causal multi-query oracle
+        let mut expected = vec![0.0_f32; q.len()];
+        let n_rep = n_q / n_kv;
+        for h in 0..n_q {
+            let kvh = h / n_rep;
+            for qi in 0..seq_q {
+                let end_pos = kv_len - seq_q + 1 + qi;
+                let (sink_end, win_start) = match window_size {
+                    None => (0, 0),
+                    Some(w) => {
+                        let s = num_sink_tokens.min(end_pos);
+                        (s, end_pos.saturating_sub(w).max(s))
+                    }
+                };
+                let mut vis = Vec::new();
+                for p in 0..sink_end {
+                    vis.push(p);
+                }
+                for p in win_start..end_pos {
+                    vis.push(p);
+                }
+                let qo_base = (h * seq_q + qi) * d_head;
+                let mut scores = Vec::with_capacity(vis.len());
+                let mut max_s = f64::NEG_INFINITY;
+                for &pos in &vis {
+                    let mut dot = 0.0_f64;
+                    for d in 0..d_head {
+                        dot += f64::from(q[qo_base + d])
+                            * f64::from(k[(kvh * kv_stride + pos) * d_head + d]);
+                    }
+                    let s = dot * f64::from(scale);
+                    max_s = max_s.max(s);
+                    scores.push(s);
+                }
+                let mut denom = 0.0_f64;
+                let ws: Vec<f64> = scores
+                    .iter()
+                    .map(|&s| {
+                        let w = (s - max_s).exp();
+                        denom += w;
+                        w
+                    })
+                    .collect();
+                for d in 0..d_head {
+                    let mut acc = 0.0_f64;
+                    for (&pos, &w) in vis.iter().zip(ws.iter()) {
+                        acc += (w / denom) * f64::from(v[(kvh * kv_stride + pos) * d_head + d]);
+                    }
+                    expected[qo_base + d] = acc as f32;
+                }
+            }
+        }
+
+        let cfg = FlashDecodeConfig {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride,
+            kv_len,
+            scale,
+            window_size,
+            num_sink_tokens,
+        };
+        let gq = gpu.upload(&q).expect("upload");
+        let gk = gpu.upload(&k).expect("upload");
+        let gv = gpu.upload(&v).expect("upload");
+        let gout = gpu.alloc_uninitialized::<f32>(q.len()).expect("alloc");
+        gpu.with_batch(|dev| {
+            WgpuFlashAttentionDecodeOps
+                .flash_decode_multi_query_into(dev, &gq, &gk, &gv, &gout, cfg, seq_q)
+        })
+        .expect("flash_decode_multi_query f32");
+        assert_close_f32(
+            &dl(&gpu, &gout),
+            &expected,
+            1e-4,
+            &format!("flash_decode_mq_f32_d{d_head}_m{seq_q}_kv{kv_len}"),
+        );
+
+        if has_f16 {
+            let q16: Vec<F16> = q.iter().map(|&x| F16::from_f32(x)).collect();
+            let k16: Vec<F16> = k.iter().map(|&x| F16::from_f32(x)).collect();
+            let v16: Vec<F16> = v.iter().map(|&x| F16::from_f32(x)).collect();
+            let gq16 = gpu.upload(&q16).expect("upload");
+            let gk16 = gpu.upload(&k16).expect("upload");
+            let gv16 = gpu.upload(&v16).expect("upload");
+            let gout16 = gpu.alloc_uninitialized::<F16>(q.len()).expect("alloc");
+            gpu.with_batch(|dev| {
+                WgpuFlashAttentionDecodeOps
+                    .flash_decode_multi_query_into(dev, &gq16, &gk16, &gv16, &gout16, cfg, seq_q)
+            })
+            .expect("flash_decode_multi_query f16");
+            assert_close_f32(
+                &dl_f16_as_f32(&gpu, &gout16),
+                &expected,
+                5e-3,
+                &format!("flash_decode_mq_f16_d{d_head}_m{seq_q}_kv{kv_len}"),
+            );
+        }
+    }
+
+    // Reject invalid seq_q > 8, kv_len < seq_q, and output aliasing.
+    let gq_s = gpu.upload(&[1.0_f32; 4 * 64]).expect("upload");
+    let gk_s = gpu.upload(&[1.0_f32; 4 * 64]).expect("upload");
+    let gv_s = gpu.upload(&[1.0_f32; 4 * 64]).expect("upload");
+    let gout_s = gpu.alloc_uninitialized::<f32>(4 * 64).expect("alloc");
+    let bad_cfg = FlashDecodeConfig {
+        batch: 1,
+        n_q: 1,
+        n_kv: 1,
+        d_head: 64,
+        kv_stride: 4,
+        kv_len: 2,
+        scale: 0.125,
+        window_size: None,
+        num_sink_tokens: 0,
+    };
+    assert!(
+        WgpuFlashAttentionDecodeOps
+            .flash_decode_multi_query_into(&gpu, &gq_s, &gk_s, &gv_s, &gout_s, bad_cfg, 4)
+            .is_err(),
+        "kv_len < seq_q must error"
+    );
+    assert!(
+        WgpuFlashAttentionDecodeOps
+            .flash_decode_multi_query_into(
+                &gpu,
+                &gq_s,
+                &gk_s,
+                &gv_s,
+                &gq_s,
+                FlashDecodeConfig {
+                    kv_len: 4,
+                    ..bad_cfg
+                },
+                4
+            )
+            .is_err(),
+        "output aliasing q must error"
+    );
+
+    // Verify qk_norm_rope_kv_write rejects output aliasing cos / q_norm_weight.
+    let gqkv_a = gpu.upload(&[0.0_f32; 3 * 64]).expect("upload");
+    let gwn_a = gpu.upload(&[1.0_f32; 64]).expect("upload");
+    let gcos_a = gpu.upload(&[1.0_f32; 64]).expect("upload");
+    let gsin_a = gpu.upload(&[0.0_f32; 64]).expect("upload");
+    let gkc_a = gpu.alloc_uninitialized::<f32>(64).expect("alloc");
+    let gvc_a = gpu.alloc_uninitialized::<f32>(64).expect("alloc");
+    let qk_cfg = QkNormRopeKvWriteConfig {
+        batch: 1,
+        seq_len: 1,
+        n_q: 1,
+        n_kv: 1,
+        d_head: 64,
+        pos_offset: 0,
+        kv_stride: 1,
+        kv_write_offset: 0,
+        eps: 1e-6,
+        apply_qk_norm: true,
+    };
+    assert!(
+        WgpuRotaryEmbeddingOps
+            .qk_norm_rope_kv_write_into(
+                &gpu, &gqkv_a, &gwn_a, &gwn_a, &gcos_a, &gsin_a, &gcos_a, &gkc_a, &gvc_a, qk_cfg,
+            )
+            .is_err(),
+        "q_out aliasing cos must error"
+    );
+    assert!(
+        WgpuRotaryEmbeddingOps
+            .qk_norm_rope_kv_write_into(
+                &gpu, &gqkv_a, &gwn_a, &gwn_a, &gcos_a, &gsin_a, &gwn_a, &gkc_a, &gvc_a, qk_cfg,
+            )
+            .is_err(),
+        "q_out aliasing q_norm_weight must error"
+    );
 }

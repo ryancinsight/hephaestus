@@ -366,6 +366,40 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
             ),
         })
     }
+
+    /// Multi-query causal Flash-Decode for speculative verification (`1 <= seq_q <= 8`).
+    ///
+    /// Computes causal GQA attention for `q` (`[B, n_q, seq_q, d_head]`) against
+    /// shared KV caches `k, v` (`[B, n_kv, kv_stride, d_head]`) reading `k` and
+    /// `v` **once** across all `seq_q` query rows. Query `qi in 0..seq_q` attends
+    /// causally to positions `0..(cfg.kv_len - seq_q + 1 + qi)` (honoring
+    /// `cfg.window_size` and `cfg.sink_tokens` when `cfg.window_size > 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `seq_q > 8`,
+    /// `cfg.kv_len < seq_q`, buffer lengths disagree, or output aliases inputs;
+    /// returns [`HephaestusError::Unsupported`] when a backend does not override
+    /// this method.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_multi_query_into(
+        &self,
+        device: &D,
+        q: &D::Buffer<T>,
+        k: &D::Buffer<T>,
+        v: &D::Buffer<T>,
+        out: &D::Buffer<T>,
+        cfg: FlashDecodeConfig,
+        seq_q: usize,
+    ) -> Result<()> {
+        let _ = (device, q, k, v, out, cfg, seq_q);
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_multi_query_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Configuration for fused QK-Norm + NeoX RoPE + KV-cache tail write from a
@@ -796,6 +830,112 @@ pub fn validate_flash_decode_config(
             message: format!(
                 "flash_decode kv_len ({}) exceeds kv_stride ({})",
                 cfg.kv_len, cfg.kv_stride
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Maximum number of query rows supported by
+/// [`FlashAttentionDecodeOps::flash_decode_multi_query_into`].
+pub const FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q: usize = 8;
+
+/// Validate [`FlashAttentionDecodeOps::flash_decode_multi_query_into`] buffer
+/// lengths, `seq_q <= 8`, and causal prefix bounds (`seq_q <= cfg.kv_len <= cfg.kv_stride`).
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid head counts,
+/// `d_head > 256`, `seq_q > 8`, `cfg.kv_len < seq_q`, `cfg.kv_len > cfg.kv_stride`,
+/// non-finite scale, or buffer length mismatch.
+pub fn validate_flash_decode_multi_query_config(
+    q_len: usize,
+    k_len: usize,
+    v_len: usize,
+    out_len: usize,
+    cfg: FlashDecodeConfig,
+    seq_q: usize,
+) -> Result<()> {
+    if !cfg.scale.is_finite() {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query scale must be finite, got {}",
+                cfg.scale
+            ),
+        });
+    }
+    if seq_q > FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query seq_q ({seq_q}) exceeds maximum {FLASH_DECODE_MULTI_QUERY_MAX_SEQ_Q}"
+            ),
+        });
+    }
+    if cfg.batch == 0 || cfg.d_head == 0 || seq_q == 0 {
+        return Ok(());
+    }
+    if cfg.n_q == 0 && cfg.n_kv == 0 {
+        return Ok(());
+    }
+    if cfg.n_kv == 0 || cfg.n_q == 0 || !cfg.n_q.is_multiple_of(cfg.n_kv) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query requires positive n_q ({}) divisible by positive n_kv ({})",
+                cfg.n_q, cfg.n_kv
+            ),
+        });
+    }
+    if cfg.d_head > 256 {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query d_head ({}) exceeds maximum 256",
+                cfg.d_head
+            ),
+        });
+    }
+    if cfg.kv_len < seq_q {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query kv_len ({}) must be >= seq_q ({seq_q})",
+                cfg.kv_len
+            ),
+        });
+    }
+    if cfg.kv_len > cfg.kv_stride {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query kv_len ({}) exceeds kv_stride ({})",
+                cfg.kv_len, cfg.kv_stride
+            ),
+        });
+    }
+    let expected_qo = cfg
+        .batch
+        .checked_mul(cfg.n_q)
+        .and_then(|v| v.checked_mul(seq_q))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_multi_query q/out element count overflows usize".to_string(),
+        })?;
+    let expected_kv = cfg
+        .batch
+        .checked_mul(cfg.n_kv)
+        .and_then(|v| v.checked_mul(cfg.kv_stride))
+        .and_then(|v| v.checked_mul(cfg.d_head))
+        .ok_or_else(|| HephaestusError::InvalidConfiguration {
+            message: "flash_decode_multi_query k/v element count overflows usize".to_string(),
+        })?;
+    if q_len != expected_qo || out_len != expected_qo {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query q/out mismatch: expected {expected_qo}, got q={q_len}, out={out_len}"
+            ),
+        });
+    }
+    if k_len != expected_kv || v_len != expected_kv {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!(
+                "flash_decode_multi_query k/v mismatch: expected {expected_kv}, got k={k_len}, v={v_len}"
             ),
         });
     }
@@ -1511,9 +1651,23 @@ pub fn quantize_q4_group64_f32(weights: &[f32], n: usize, k: usize) -> Result<Q4
             }
             let bias_h = F16::from_f32(min_v);
             let bias = bias_h.to_f32();
+            if !bias.is_finite() {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "quantize_q4_group64 weight minimum {min_v} overflows F16 bias at row={row}, group={g}"
+                    ),
+                });
+            }
             let span = (max_v - bias).max(0.0);
             let scale_h = F16::from_f32(span / 15.0);
             let scale = scale_h.to_f32();
+            if !scale.is_finite() {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "quantize_q4_group64 group span {span} overflows F16 scale at row={row}, group={g}"
+                    ),
+                });
+            }
             scales_biases[row * groups_per_row + g] =
                 u32::from(scale_h.to_bits()) | (u32::from(bias_h.to_bits()) << 16);
 
