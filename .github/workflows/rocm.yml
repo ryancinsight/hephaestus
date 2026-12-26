@@ -60,6 +60,22 @@ jobs:
           tool: cargo-semver-checks@0.51.0
           checksum: true
 
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
+        with:
+          tool: nextest@0.9.140
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Stage nextest and sccache for the container
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ACTIONS_RESULTS_URL:?sccache GHA backend URL missing}"
+          : "${ACTIONS_RUNTIME_TOKEN:?sccache GHA token missing}"
+          mkdir -p "$GITHUB_WORKSPACE/.ci-tools"
+          cp "$(command -v cargo-nextest)" "$GITHUB_WORKSPACE/.ci-tools/cargo-nextest"
+          cp "$(command -v sccache)" "$GITHUB_WORKSPACE/.ci-tools/sccache"
+
       - name: Build and test in the AMD ROCm development image
         env:
           API_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
@@ -84,6 +100,13 @@ jobs:
             "${api_mount[@]}" \
             --env API_BASE --env API_RUSTDOC_TOOLCHAIN \
             --env "RUST_TOOLCHAIN=${RUST_TOOLCHAIN}" \
+            --env CARGO_INCREMENTAL=0 \
+            --env CARGO_PROFILE_TEST_DEBUG=0 \
+            --env "RUSTFLAGS=-C link-arg=-fuse-ld=mold" \
+            --env SCCACHE_GHA_ENABLED=true \
+            --env RUSTC_WRAPPER=sccache \
+            --env "ACTIONS_RESULTS_URL=$ACTIONS_RESULTS_URL" \
+            --env "ACTIONS_RUNTIME_TOKEN=$ACTIONS_RUNTIME_TOKEN" \
             --volume "${GITHUB_WORKSPACE}:/workspace" \
             --workdir /workspace/hephaestus \
             "${ROCM_IMAGE}" \
@@ -91,13 +114,13 @@ jobs:
               set -euo pipefail
               export DEBIAN_FRONTEND=noninteractive
               apt-get update
-              apt-get install --yes --no-install-recommends ca-certificates curl git build-essential pkg-config python3 rocm-hip-runtime-dev
+              apt-get install --yes --no-install-recommends ca-certificates curl git build-essential pkg-config python3 rocm-hip-runtime-dev mold clang
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
               . "$HOME/.cargo/env"
               rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
               rustup component add rustfmt clippy --toolchain "$RUST_TOOLCHAIN"
-              rustup toolchain install stable --profile minimal
-              cargo +stable install cargo-nextest --locked
+              install -m 0755 /workspace/.ci-tools/cargo-nextest "$HOME/.cargo/bin/cargo-nextest"
+              install -m 0755 /workspace/.ci-tools/sccache /usr/local/bin/sccache
               cargo "+$RUST_TOOLCHAIN" fmt --check
               cargo "+$RUST_TOOLCHAIN" check --package hephaestus-rocm --no-default-features --all-targets --locked
               cargo "+$RUST_TOOLCHAIN" check --package hephaestus-rocm --no-default-features --features decomposition --all-targets --locked
@@ -107,13 +130,14 @@ jobs:
               cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-rocm --features rocm,decomposition --locked
               cargo "+$RUST_TOOLCHAIN" test --package hephaestus-rocm --features rocm,decomposition --doc --locked
               cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-rocm --features rocm,decomposition --no-deps --locked
+              sccache --show-stats
               if [ -n "$API_BASE" ]; then
                 rustup toolchain install 1.97.0 --profile minimal
                 rustup toolchain install "$API_RUSTDOC_TOOLCHAIN" --profile minimal
                 git config --global --add safe.directory /workspace/hephaestus
                 # Compare the same merge candidate that the SDK tests just built.
                 printf "Candidate: %s\n\n" "$(git rev-parse HEAD)" > /workspace/semver-rocm.md
-                RUSTUP_TOOLCHAIN=1.97.0 python3 /workspace/atlas/scripts/atlas_semver_pr.py \
+                RUSTC_WRAPPER="" RUSTUP_TOOLCHAIN=1.97.0 python3 /workspace/atlas/scripts/atlas_semver_pr.py \
                   --repo /workspace/hephaestus --base "$API_BASE" \
                   --package hephaestus-rocm,hephaestus-compute \
                   --rustdoc-toolchain "$API_RUSTDOC_TOOLCHAIN" --strict \
@@ -147,15 +171,15 @@ jobs:
           hipconfig --version
           rocminfo
 
-      - name: Install the pinned Rust toolchain and nextest
+      - name: Install the pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable action
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      - name: Install nextest
-        shell: bash
-        run: cargo install cargo-nextest --locked
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
+        with:
+          tool: nextest@0.9.140
 
       - name: Run required-device contracts
         working-directory: hephaestus
