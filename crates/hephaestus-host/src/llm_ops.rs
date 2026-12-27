@@ -5,10 +5,10 @@
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, HephaestusError, LinearAttentionOps, Q4_GROUP_SIZE,
-    Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, QkNormRopeKvWriteConfig,
-    QuantizedMatmulOps, QuestSelectConfig, Result, RmsNormOps, RotaryEmbeddingOps, SwiGluOps,
-    invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
+    FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig, HephaestusError,
+    LinearAttentionOps, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
+    QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, Result, RmsNormOps,
+    RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
     validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
     validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
     validate_q4_gate_up_swiglu_shapes, validate_q4_matmul_shapes,
@@ -20,7 +20,7 @@ use hephaestus_core::{
 
 use crate::{HostBuffer, HostDevice};
 
-trait HostLlmFloat: eunomia::Pod + Copy {
+pub(crate) trait HostLlmFloat: eunomia::Pod + Copy {
     fn to_f32_val(self) -> f32;
     fn from_f32_val(v: f32) -> Self;
 }
@@ -1023,7 +1023,7 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
     Ok(())
 }
 
-fn q4_dot_row(a_row: &[f32], q_row: &[u32], sb_row: &[u32], k: usize) -> f64 {
+pub(crate) fn q4_dot_row(a_row: &[f32], q_row: &[u32], sb_row: &[u32], k: usize) -> f64 {
     let groups = k / Q4_GROUP_SIZE;
     let words_per_group = Q4_GROUP_SIZE / Q4_WEIGHTS_PER_U32;
     let mut acc = 0.0_f64;
@@ -1144,7 +1144,7 @@ fn q4_gate_up_swiglu_host<T: HostLlmFloat>(
     Ok(())
 }
 
-fn q8_dot_row(a_row: &[f32], q_row: &[u32], sb_row: &[u32], k: usize) -> f64 {
+pub(crate) fn q8_dot_row(a_row: &[f32], q_row: &[u32], sb_row: &[u32], k: usize) -> f64 {
     let groups = k / Q8_GROUP_SIZE;
     let words_per_group = Q8_GROUP_SIZE / Q8_WEIGHTS_PER_U32;
     let mut acc = 0.0_f64;
@@ -1416,6 +1416,130 @@ macro_rules! impl_host_llm_ops {
                 ) -> Result<()> {
                     q8_gate_up_swiglu_host(a, gate_q, gate_sb, up_q, up_sb, out, m, n, k)
                 }
+
+                fn q4_moe_gate_up_swiglu_indexed_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    expert_indices: &HostBuffer<u32>,
+                    gate_q: &HostBuffer<u32>,
+                    gate_sb: &HostBuffer<u32>,
+                    up_q: &HostBuffer<u32>,
+                    up_sb: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::moe_gate_up_swiglu_indexed_host(
+                        false, a, expert_indices, gate_q, gate_sb, up_q, up_sb, out, m, num_experts, top_k, n, k,
+                    )
+                }
+
+                fn q4_moe_down_reduce_indexed_into(
+                    &self,
+                    _device: &HostDevice,
+                    mlp_in: &HostBuffer<$ty>,
+                    expert_indices: &HostBuffer<u32>,
+                    expert_weights: &HostBuffer<f32>,
+                    down_q: &HostBuffer<u32>,
+                    down_sb: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                    accumulate: bool,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::moe_down_reduce_indexed_host(
+                        false, mlp_in, expert_indices, expert_weights, down_q, down_sb, out, m, num_experts, top_k, n, k, accumulate,
+                    )
+                }
+
+                fn q8_moe_gate_up_swiglu_indexed_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    expert_indices: &HostBuffer<u32>,
+                    gate_q: &HostBuffer<u32>,
+                    gate_sb: &HostBuffer<u32>,
+                    up_q: &HostBuffer<u32>,
+                    up_sb: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::moe_gate_up_swiglu_indexed_host(
+                        true, a, expert_indices, gate_q, gate_sb, up_q, up_sb, out, m, num_experts, top_k, n, k,
+                    )
+                }
+
+                fn q8_moe_down_reduce_indexed_into(
+                    &self,
+                    _device: &HostDevice,
+                    mlp_in: &HostBuffer<$ty>,
+                    expert_indices: &HostBuffer<u32>,
+                    expert_weights: &HostBuffer<f32>,
+                    down_q: &HostBuffer<u32>,
+                    down_sb: &HostBuffer<u32>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                    accumulate: bool,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::moe_down_reduce_indexed_host(
+                        true, mlp_in, expert_indices, expert_weights, down_q, down_sb, out, m, num_experts, top_k, n, k, accumulate,
+                    )
+                }
+
+                fn q4_matmul_head_masked_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    q_weights: &HostBuffer<u32>,
+                    scales_biases: &HostBuffer<u32>,
+                    head_weights: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    n_heads: usize,
+                    d_head: usize,
+                    mask_output_heads: bool,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::matmul_head_masked_host(
+                        false, a, q_weights, scales_biases, head_weights, out, m, n, k, n_heads, d_head, mask_output_heads,
+                    )
+                }
+
+                fn q8_matmul_head_masked_into(
+                    &self,
+                    _device: &HostDevice,
+                    a: &HostBuffer<$ty>,
+                    q_weights: &HostBuffer<u32>,
+                    scales_biases: &HostBuffer<u32>,
+                    head_weights: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    n_heads: usize,
+                    d_head: usize,
+                    mask_output_heads: bool,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::matmul_head_masked_host(
+                        true, a, q_weights, scales_biases, head_weights, out, m, n, k, n_heads, d_head, mask_output_heads,
+                    )
+                }
             }
 
             impl SwiGluOps<HostDevice, $ty> for HostSwiGluOps {
@@ -1601,6 +1725,37 @@ macro_rules! impl_host_llm_ops {
                     seq_q: usize,
                 ) -> Result<()> {
                     flash_decode_multi_query_host(q, k, v, out, cfg, seq_q)
+                }
+
+                fn flash_decode_head_masked_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    head_weights: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: HeadMaskedFlashDecodeConfig,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::flash_decode_head_masked_host(
+                        q, k, v, head_weights, out, cfg, 1, false,
+                    )
+                }
+
+                fn flash_decode_multi_query_head_masked_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    head_weights: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: HeadMaskedFlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::flash_decode_head_masked_host(
+                        q, k, v, head_weights, out, cfg, seq_q, true,
+                    )
                 }
             }
         )+

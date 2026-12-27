@@ -1833,6 +1833,206 @@ macro_rules! impl_wgpu_q4_ops {
                         device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k,
                     )
                 }
+
+                fn q4_moe_gate_up_swiglu_indexed_into(
+                    &self,
+                    device: &WgpuDevice,
+                    a: &WgpuBuffer<$ty>,
+                    expert_indices: &WgpuBuffer<u32>,
+                    gate_q: &WgpuBuffer<u32>,
+                    gate_sb: &WgpuBuffer<u32>,
+                    up_q: &WgpuBuffer<u32>,
+                    up_sb: &WgpuBuffer<u32>,
+                    out: &WgpuBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    crate::application::moe_quant_seam::dispatch_moe_gate_up_swiglu_indexed(
+                        device,
+                        false,
+                        a,
+                        expert_indices,
+                        gate_q,
+                        gate_sb,
+                        up_q,
+                        up_sb,
+                        out,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                    )
+                }
+
+                fn q4_moe_down_reduce_indexed_into(
+                    &self,
+                    device: &WgpuDevice,
+                    mlp_in: &WgpuBuffer<$ty>,
+                    expert_indices: &WgpuBuffer<u32>,
+                    expert_weights: &WgpuBuffer<f32>,
+                    down_q: &WgpuBuffer<u32>,
+                    down_sb: &WgpuBuffer<u32>,
+                    out: &WgpuBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                    accumulate: bool,
+                ) -> Result<()> {
+                    crate::application::moe_quant_seam::dispatch_moe_down_reduce_indexed(
+                        device,
+                        false,
+                        mlp_in,
+                        expert_indices,
+                        expert_weights,
+                        down_q,
+                        down_sb,
+                        out,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                        accumulate,
+                    )
+                }
+
+                fn q8_moe_gate_up_swiglu_indexed_into(
+                    &self,
+                    device: &WgpuDevice,
+                    a: &WgpuBuffer<$ty>,
+                    expert_indices: &WgpuBuffer<u32>,
+                    gate_q: &WgpuBuffer<u32>,
+                    gate_sb: &WgpuBuffer<u32>,
+                    up_q: &WgpuBuffer<u32>,
+                    up_sb: &WgpuBuffer<u32>,
+                    out: &WgpuBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                ) -> Result<()> {
+                    crate::application::moe_quant_seam::dispatch_moe_gate_up_swiglu_indexed(
+                        device,
+                        true,
+                        a,
+                        expert_indices,
+                        gate_q,
+                        gate_sb,
+                        up_q,
+                        up_sb,
+                        out,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                    )
+                }
+
+                fn q8_moe_down_reduce_indexed_into(
+                    &self,
+                    device: &WgpuDevice,
+                    mlp_in: &WgpuBuffer<$ty>,
+                    expert_indices: &WgpuBuffer<u32>,
+                    expert_weights: &WgpuBuffer<f32>,
+                    down_q: &WgpuBuffer<u32>,
+                    down_sb: &WgpuBuffer<u32>,
+                    out: &WgpuBuffer<$ty>,
+                    m: usize,
+                    num_experts: usize,
+                    top_k: usize,
+                    n: usize,
+                    k: usize,
+                    accumulate: bool,
+                ) -> Result<()> {
+                    crate::application::moe_quant_seam::dispatch_moe_down_reduce_indexed(
+                        device,
+                        true,
+                        mlp_in,
+                        expert_indices,
+                        expert_weights,
+                        down_q,
+                        down_sb,
+                        out,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                        accumulate,
+                    )
+                }
+
+                fn q4_matmul_head_masked_into(
+                    &self,
+                    device: &WgpuDevice,
+                    a: &WgpuBuffer<$ty>,
+                    q_weights: &WgpuBuffer<u32>,
+                    scales_biases: &WgpuBuffer<u32>,
+                    head_weights: &WgpuBuffer<$ty>,
+                    out: &WgpuBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    n_heads: usize,
+                    d_head: usize,
+                    mask_output_heads: bool,
+                ) -> Result<()> {
+                    crate::application::moe_quant_seam::dispatch_matmul_head_masked(
+                        device,
+                        false,
+                        a,
+                        q_weights,
+                        scales_biases,
+                        head_weights,
+                        out,
+                        m,
+                        n,
+                        k,
+                        n_heads,
+                        d_head,
+                        mask_output_heads,
+                    )
+                }
+
+                fn q8_matmul_head_masked_into(
+                    &self,
+                    device: &WgpuDevice,
+                    a: &WgpuBuffer<$ty>,
+                    q_weights: &WgpuBuffer<u32>,
+                    scales_biases: &WgpuBuffer<u32>,
+                    head_weights: &WgpuBuffer<$ty>,
+                    out: &WgpuBuffer<$ty>,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    n_heads: usize,
+                    d_head: usize,
+                    mask_output_heads: bool,
+                ) -> Result<()> {
+                    crate::application::moe_quant_seam::dispatch_matmul_head_masked(
+                        device,
+                        true,
+                        a,
+                        q_weights,
+                        scales_biases,
+                        head_weights,
+                        out,
+                        m,
+                        n,
+                        k,
+                        n_heads,
+                        d_head,
+                        mask_output_heads,
+                    )
+                }
             }
         )+
     };

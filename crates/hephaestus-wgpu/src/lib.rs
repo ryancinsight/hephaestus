@@ -112,6 +112,7 @@ pub use application::sparse::{
     prepare_spmv, prepare_spmv_many, spmm, spmm_into, spmv, spmv_into, spmv_many, spmv_many_into,
     submit_prepared_sparse_batch,
 };
+pub use application::sparse_router_seam::WgpuSparseRouterOps;
 pub use application::split_seam::{WgpuSplitOps, split_into};
 pub use application::stack_seam::{WgpuStackOps, stack_into};
 pub use application::stateful_update::WgpuStatefulUpdateOps;

@@ -23,7 +23,7 @@ const SHARD_SHIFT: u32 = NUM_SHARDS.trailing_zeros();
 const SETS_PER_SHARD: usize = 128;
 const NUM_WAYS: usize = 8;
 const MAX_SLOTS: usize = 9;
-const CANONICAL_LAYOUT_COUNT: usize = 16;
+const CANONICAL_LAYOUT_COUNT: usize = 19;
 
 const _: () = assert!(NUM_SHARDS.is_power_of_two());
 const _: () = assert!(SETS_PER_SHARD.is_power_of_two());
@@ -106,6 +106,12 @@ pub(crate) enum DynamicLayoutKind {
     RmsNormResidualInPlace = 24,
     /// `[dyn_uniform, ro, ro, ro, ro, ro, rw, rw, rw]` for fused QK-Norm + RoPE + KV-cache write.
     QkNormRopeKvWrite = 25,
+    /// `[dyn_uniform, ro, ro, ro, ro, rw]` for fused MoH router head-weight generation.
+    MohRouterWeights = 26,
+    /// `[dyn_uniform, ro, ro, ro, ro, rw, rw]` for fused sparse top-K router.
+    SparseRouterTopK = 27,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, ro, rw]` for indexed quantized MoE Gate+Up+SwiGLU.
+    MoeGateUpSwiGluIndexed = 28,
 }
 
 /// Deduplicated canonical binding schemas shared by [`DynamicLayoutKind`] variants.
@@ -144,6 +150,12 @@ enum CanonicalLayoutKind {
     DynRwRo2Rw = 14,
     /// `[dyn_uniform, ro, ro, ro, ro, ro, rw, rw, rw]` — fused QK-Norm + RoPE + KV-cache write.
     DynRo5Rw3 = 15,
+    /// `[dyn_uniform, ro, ro, ro, ro, rw]` — fused MoH router weights.
+    DynRo4Rw = 16,
+    /// `[dyn_uniform, ro, ro, ro, ro, rw, rw]` — fused sparse top-K router.
+    DynRo4Rw2 = 17,
+    /// `[dyn_uniform, ro, ro, ro, ro, ro, ro, rw]` — indexed quantized MoE Gate+Up+SwiGLU.
+    DynRo6Rw = 18,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +188,9 @@ impl CanonicalLayoutKind {
             Self::DynRo3Rw2 => "hephaestus-bgl-dyn-ro3-rw2",
             Self::DynRwRo2Rw => "hephaestus-bgl-dyn-rw-ro2-rw",
             Self::DynRo5Rw3 => "hephaestus-bgl-dyn-ro5-rw3",
+            Self::DynRo4Rw => "hephaestus-bgl-dyn-ro4-rw",
+            Self::DynRo4Rw2 => "hephaestus-bgl-dyn-ro4-rw2",
+            Self::DynRo6Rw => "hephaestus-bgl-dyn-ro6-rw",
         }
     }
 
@@ -198,6 +213,9 @@ impl CanonicalLayoutKind {
             Self::DynRo3Rw2 => &[DynUniform, Ro, Ro, Ro, Rw, Rw],
             Self::DynRwRo2Rw => &[DynUniform, Rw, Ro, Ro, Rw],
             Self::DynRo5Rw3 => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Rw, Rw],
+            Self::DynRo4Rw => &[DynUniform, Ro, Ro, Ro, Ro, Rw],
+            Self::DynRo4Rw2 => &[DynUniform, Ro, Ro, Ro, Ro, Rw, Rw],
+            Self::DynRo6Rw => &[DynUniform, Ro, Ro, Ro, Ro, Ro, Ro, Rw],
         }
     }
 }
@@ -225,6 +243,9 @@ impl DynamicLayoutKind {
             Self::RmsNormResidual => CanonicalLayoutKind::DynRo3Rw2,
             Self::RmsNormResidualInPlace => CanonicalLayoutKind::DynRwRo2Rw,
             Self::QkNormRopeKvWrite => CanonicalLayoutKind::DynRo5Rw3,
+            Self::MohRouterWeights => CanonicalLayoutKind::DynRo4Rw,
+            Self::SparseRouterTopK => CanonicalLayoutKind::DynRo4Rw2,
+            Self::MoeGateUpSwiGluIndexed => CanonicalLayoutKind::DynRo6Rw,
         }
     }
 
@@ -833,6 +854,21 @@ mod tests {
                 DynamicLayoutKind::QkNormRopeKvWrite,
                 CanonicalLayoutKind::DynRo5Rw3,
                 &[DynUniform, Ro, Ro, Ro, Ro, Ro, Rw, Rw, Rw],
+            ),
+            (
+                DynamicLayoutKind::MohRouterWeights,
+                CanonicalLayoutKind::DynRo4Rw,
+                &[DynUniform, Ro, Ro, Ro, Ro, Rw],
+            ),
+            (
+                DynamicLayoutKind::SparseRouterTopK,
+                CanonicalLayoutKind::DynRo4Rw2,
+                &[DynUniform, Ro, Ro, Ro, Ro, Rw, Rw],
+            ),
+            (
+                DynamicLayoutKind::MoeGateUpSwiGluIndexed,
+                CanonicalLayoutKind::DynRo6Rw,
+                &[DynUniform, Ro, Ro, Ro, Ro, Ro, Ro, Rw],
             ),
         ];
         let mut seen = [false; CANONICAL_LAYOUT_COUNT];

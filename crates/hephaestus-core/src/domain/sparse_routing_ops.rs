@@ -241,7 +241,9 @@ pub fn validate_sparse_router_config(
         return Ok(());
     }
     if cfg.num_slots == 0 {
-        return Err(cfg_err("sparse_router num_slots must be > 0 when top_k > 0"));
+        return Err(cfg_err(
+            "sparse_router num_slots must be > 0 when top_k > 0",
+        ));
     }
     let expected_out = cfg
         .rows
@@ -397,7 +399,9 @@ pub fn validate_head_masked_flash_decode_multi_query_config(
         .batch
         .checked_mul(seq_q)
         .and_then(|v| v.checked_mul(cfg.base.n_q))
-        .ok_or_else(|| cfg_err("flash_decode_mq_head_masked head_weights length overflows usize"))?;
+        .ok_or_else(|| {
+            cfg_err("flash_decode_mq_head_masked head_weights length overflows usize")
+        })?;
     if head_weights_len != expected_hw {
         return Err(cfg_err(format!(
             "flash_decode_mq_head_masked head_weights mismatch: expected {expected_hw}, got {head_weights_len}"
@@ -581,7 +585,9 @@ pub fn validate_head_masked_quant_matmul_shapes(
         .checked_mul(d_head)
         .ok_or_else(|| cfg_err(format!("{label} n_heads * d_head overflows usize")))?;
     if n_heads == 0 || d_head == 0 {
-        return Err(cfg_err(format!("{label} requires positive n_heads and d_head")));
+        return Err(cfg_err(format!(
+            "{label} requires positive n_heads and d_head"
+        )));
     }
     if mask_output_heads {
         if n != q_dim {
