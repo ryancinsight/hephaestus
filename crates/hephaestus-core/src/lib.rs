@@ -166,6 +166,13 @@ pub use domain::sliding_window::{
 };
 pub use domain::sort::{SortOps, validate_sort_shape};
 pub use domain::sparse::{BatchSubmitOps, SparseOperatorOps, validate_csr};
+pub use domain::sparse_routing_ops::{
+    HeadMaskedFlashDecodeConfig, MohHeadExpandConfig, SPARSE_ROUTER_MAX_SLOTS, SparseRouterConfig,
+    SparseRouterOps, SparseRouterScoreKind, validate_head_masked_flash_decode_config,
+    validate_head_masked_flash_decode_multi_query_config, validate_head_masked_quant_matmul_shapes,
+    validate_moe_down_reduce_indexed_shapes, validate_moe_gate_up_swiglu_indexed_shapes,
+    validate_moh_router_config, validate_sparse_router_config,
+};
 pub use domain::split::{SplitOps, validate_split_shape};
 pub use domain::stack::{StackOps, validate_stack_shape};
 pub use domain::staggered::{Staggered3DOps, Staggered3DParams, StaggeredAxis};

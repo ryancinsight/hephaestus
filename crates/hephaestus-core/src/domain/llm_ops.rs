@@ -9,6 +9,7 @@ use eunomia::{F16, Pod};
 
 use crate::domain::device::ComputeDevice;
 use crate::domain::error::{HephaestusError, Result};
+use crate::domain::sparse_routing_ops::HeadMaskedFlashDecodeConfig;
 
 /// Device-neutral fused RMS normalization seam.
 ///
@@ -400,6 +401,65 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
             ),
         })
     }
+
+    /// Single-token head-masked SparseMoH Flash-Decode with optional head-tiered KV windows.
+    ///
+    /// `head_weights` has shape `[B, n_q]`. Workgroups whose weight equals `0.0`
+    /// write zeros without reading any K/V cache bytes; active heads scale their
+    /// output by `head_weights[b, q_head]` in-register.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_head_masked_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _k: &D::Buffer<T>,
+        _v: &D::Buffer<T>,
+        _head_weights: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _cfg: HeadMaskedFlashDecodeConfig,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_head_masked_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Multi-query causal head-masked SparseMoH Flash-Decode (`1 <= seq_q <= 8`).
+    ///
+    /// `head_weights` has shape `[B, seq_q, n_q]`. Workgroups whose weight equals `0.0`
+    /// write zeros without reading any K/V cache bytes; active heads scale their
+    /// output by `head_weights[b, qi, q_head]` in-register.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_multi_query_head_masked_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _k: &D::Buffer<T>,
+        _v: &D::Buffer<T>,
+        _head_weights: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _cfg: HeadMaskedFlashDecodeConfig,
+        _seq_q: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_multi_query_head_masked_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Configuration for fused QK-Norm + NeoX RoPE + KV-cache tail write from a
@@ -668,6 +728,200 @@ pub trait QuantizedMatmulOps<D: ComputeDevice, T: Pod> {
         Err(HephaestusError::Unsupported {
             message: format!(
                 "{} does not implement q8_gate_up_swiglu_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute indexed sparse MoE fused Q4 Gate+Up+SwiGLU over stacked expert slabs.
+    ///
+    /// Reads `expert_indices` (`[m, top_k]`) on device and writes `[m * top_k, n]` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_moe_gate_up_swiglu_indexed_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _expert_indices: &D::Buffer<u32>,
+        _gate_q: &D::Buffer<u32>,
+        _gate_sb: &D::Buffer<u32>,
+        _up_q: &D::Buffer<u32>,
+        _up_sb: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _num_experts: usize,
+        _top_k: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q4_moe_gate_up_swiglu_indexed_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute indexed sparse MoE Q4 down-projection and weighted reduction over stacked slabs.
+    ///
+    /// Reads `expert_indices` (`[m, top_k]`) and `expert_weights` (`[m, top_k]`) on device
+    /// and writes (or adds when `accumulate=true`) `[m, n]` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_moe_down_reduce_indexed_into(
+        &self,
+        _device: &D,
+        _mlp_in: &D::Buffer<T>,
+        _expert_indices: &D::Buffer<u32>,
+        _expert_weights: &D::Buffer<f32>,
+        _down_q: &D::Buffer<u32>,
+        _down_sb: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _num_experts: usize,
+        _top_k: usize,
+        _n: usize,
+        _k: usize,
+        _accumulate: bool,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q4_moe_down_reduce_indexed_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute indexed sparse MoE fused Q8 Gate+Up+SwiGLU over stacked expert slabs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn q8_moe_gate_up_swiglu_indexed_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _expert_indices: &D::Buffer<u32>,
+        _gate_q: &D::Buffer<u32>,
+        _gate_sb: &D::Buffer<u32>,
+        _up_q: &D::Buffer<u32>,
+        _up_sb: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _num_experts: usize,
+        _top_k: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q8_moe_gate_up_swiglu_indexed_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute indexed sparse MoE Q8 down-projection and weighted reduction over stacked slabs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn q8_moe_down_reduce_indexed_into(
+        &self,
+        _device: &D,
+        _mlp_in: &D::Buffer<T>,
+        _expert_indices: &D::Buffer<u32>,
+        _expert_weights: &D::Buffer<f32>,
+        _down_q: &D::Buffer<u32>,
+        _down_sb: &D::Buffer<u32>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _num_experts: usize,
+        _top_k: usize,
+        _n: usize,
+        _k: usize,
+        _accumulate: bool,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q8_moe_down_reduce_indexed_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute head-masked Q4 matrix multiplication skipping inactive SparseMoH head weights.
+    ///
+    /// When `mask_output_heads == true`, `n == n_heads * d_head` (`q_only` projection);
+    /// inactive output heads skip their entire `K`-loop and emit `0.0`.
+    /// When `mask_output_heads == false`, `k == n_heads * d_head` (`o_proj`, requiring
+    /// `d_head % 64 == 0`); inactive input head chunks are skipped without reading weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn q4_matmul_head_masked_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _q_weights: &D::Buffer<u32>,
+        _scales_biases: &D::Buffer<u32>,
+        _head_weights: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _n_heads: usize,
+        _d_head: usize,
+        _mask_output_heads: bool,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q4_matmul_head_masked_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Compute head-masked Q8 matrix multiplication skipping inactive SparseMoH head weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn q8_matmul_head_masked_into(
+        &self,
+        _device: &D,
+        _a: &D::Buffer<T>,
+        _q_weights: &D::Buffer<u32>,
+        _scales_biases: &D::Buffer<u32>,
+        _head_weights: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _n_heads: usize,
+        _d_head: usize,
+        _mask_output_heads: bool,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q8_matmul_head_masked_into",
                 core::any::type_name::<Self>()
             ),
         })
