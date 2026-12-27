@@ -251,6 +251,13 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
         n_heads: 0,
         d_head: 0,
     };
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wx, wz, m, true,
+        )?)
+    } else {
+        None
+    };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
     let bg = device.cached_dynamic_bind_group(
@@ -268,10 +275,7 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
         ],
         cacheable,
     );
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wx, wz, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);
@@ -414,6 +418,13 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
         n_heads: 0,
         d_head: 0,
     };
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wx, 1, m, true,
+        )?)
+    } else {
+        None
+    };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
     let bg = device.cached_dynamic_bind_group(
@@ -430,10 +441,7 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
         ],
         cacheable,
     );
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wx, 1, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);
@@ -566,6 +574,13 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
         n_heads: to_u32(n_heads, label)?,
         d_head: to_u32(d_head, label)?,
     };
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wx, 1, m, true,
+        )?)
+    } else {
+        None
+    };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
     let bg = device.cached_dynamic_bind_group(
@@ -581,10 +596,7 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
         ],
         cacheable,
     );
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wx, 1, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bg, &[u_off]);

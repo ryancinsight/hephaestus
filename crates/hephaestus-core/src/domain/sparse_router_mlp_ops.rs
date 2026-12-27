@@ -85,6 +85,11 @@ fn validate_mlp_weights(
     if !cfg.norm_feature_weight.is_finite() {
         return Err(cfg_err("sparse_router_mlp norm_feature_weight must be finite"));
     }
+    if cfg.norm_feature_weight != 0.0 && cfg.base.norm_eps <= 0.0 {
+        return Err(cfg_err(
+            "sparse_router_mlp norm_eps must be > 0 when norm_feature_weight != 0",
+        ));
+    }
     if cfg.mlp_hidden == 0 || cfg.mlp_hidden > SPARSE_ROUTER_MAX_SLOTS {
         return Err(cfg_err(format!(
             "sparse_router_mlp mlp_hidden ({}) must be in 1..={SPARSE_ROUTER_MAX_SLOTS}",

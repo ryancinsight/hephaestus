@@ -11,7 +11,8 @@ use hephaestus_core::{
     MolHaltStepConfig, Result, RowIndexedDecodeOps, SparseDepthLoopOps,
     validate_flash_decode_row_indexed, validate_gather_scatter_rows, validate_mod_route_tokens,
     validate_moe_down_active_rows, validate_moe_gate_up_active_rows, validate_mol_halt_step,
-    validate_quant_head_masked_active_rows, validate_quant_matmul_active_rows,
+    validate_quant_gate_up_active_rows, validate_quant_head_masked_active_rows,
+    validate_quant_matmul_active_rows,
 };
 
 use self::shaders::{
@@ -156,7 +157,7 @@ pub(crate) fn prepare_indirect_grid(
     max_rows: usize,
     y_is_active: bool,
 ) -> Result<(wgpu::Buffer, u64)> {
-    let (grid_buf, slot_idx) = device.next_indirect_grid_slot()?;
+    let (grid_buf, slot_idx, grid_cacheable) = device.next_indirect_grid_slot()?;
     let meta = GridMeta {
         wx,
         wz,
@@ -185,7 +186,7 @@ pub(crate) fn prepare_indirect_grid(
             (active_count.raw(), None),
             (&grid_buf, None),
         ],
-        cacheable,
+        cacheable && grid_cacheable,
     );
     device.submit_indirect_pass_or_batch_retained(
         "hephaestus-write-indirect-grid",
@@ -225,6 +226,38 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         cum_halt.len(), active_mask.len(), mol_weighted.len(),
                         out_active_rows.len(), out_active_count.len(), gate_b, cfg,
                     )?;
+                    if cfg.rows == 0 {
+                        device.flush_batch()?;
+                        device.queue().write_buffer(
+                            out_active_count.raw(),
+                            0,
+                            eunomia::layout::bytes_of(&[0_u32, 1, 1, 0]),
+                        );
+                        return Ok(());
+                    }
+                    let rw_raws = [
+                        remain.raw(), cum_halt.raw(), active_mask.raw(),
+                        mol_weighted.raw(), out_active_rows.raw(), out_active_count.raw(),
+                    ];
+                    let ro_raws = [h_in.raw(), pre_norm_weight.raw(), gate_w.raw()];
+                    for &rw in &rw_raws {
+                        for &ro in &ro_raws {
+                            if rw == ro {
+                                return Err(HephaestusError::InvalidConfiguration {
+                                    message: "mol_halt_step read and read_write buffers must not alias".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    for i in 0..rw_raws.len() {
+                        for j in (i + 1)..rw_raws.len() {
+                            if rw_raws[i] == rw_raws[j] {
+                                return Err(HephaestusError::InvalidConfiguration {
+                                    message: "mol_halt_step output/state buffers must not alias".to_owned(),
+                                });
+                            }
+                        }
+                    }
                     let meta = MolMeta {
                         rows: to_u32(cfg.rows, "mol rows")?,
                         hidden: to_u32(cfg.hidden, "mol hidden")?,
@@ -297,6 +330,35 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         out_selected_rows.len(), out_selected_weights.len(), out_active_count.len(),
                         router_b, cfg,
                     )?;
+                    if cfg.batch == 0 || cfg.seq_len == 0 {
+                        device.flush_batch()?;
+                        device.queue().write_buffer(
+                            out_active_count.raw(),
+                            0,
+                            eunomia::layout::bytes_of(&[0_u32, 1, 1, 0]),
+                        );
+                        return Ok(());
+                    }
+                    let ro_raws = [x.raw(), pre_norm_weight.raw(), router_w.raw(), parent_active_mask.raw()];
+                    let rw_raws = [out_selected_rows.raw(), out_selected_weights.raw(), out_active_count.raw()];
+                    for &rw in &rw_raws {
+                        for &ro in &ro_raws {
+                            if rw == ro {
+                                return Err(HephaestusError::InvalidConfiguration {
+                                    message: "mod_route_tokens read and read_write buffers must not alias".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    for i in 0..rw_raws.len() {
+                        for j in (i + 1)..rw_raws.len() {
+                            if rw_raws[i] == rw_raws[j] {
+                                return Err(HephaestusError::InvalidConfiguration {
+                                    message: "mod_route_tokens output buffers must not alias".to_owned(),
+                                });
+                            }
+                        }
+                    }
                     if !cfg.use_threshold && cfg.seq_len > 512 {
                         return Err(HephaestusError::InvalidConfiguration {
                             message: format!(
@@ -373,6 +435,14 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     if max_rows == 0 || hidden == 0 {
                         return Ok(());
                     }
+                    if dst.raw() == src.raw() || dst.raw() == row_ids.raw() || dst.raw() == active_count.raw() {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "gather_rows dst must not alias inputs".to_owned(),
+                        });
+                    }
+                    let (grid_buf, grid_off) = prepare_indirect_grid(
+                        device, active_count, 1, 1, max_rows, true,
+                    )?;
                     let meta = RowMeta {
                         max_rows: to_u32(max_rows, "gather max_rows")?,
                         hidden: to_u32(hidden, "gather hidden")?,
@@ -407,7 +477,7 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         |pass| {
                             pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &bg, &[u_off]);
-                            pass.dispatch_workgroups_indirect(active_count.raw(), 0);
+                            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
                         },
                     )
                 }
@@ -432,6 +502,18 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     if max_rows == 0 || hidden == 0 {
                         return Ok(());
                     }
+                    if dst.raw() == src_delta.raw()
+                        || dst.raw() == row_ids.raw()
+                        || dst.raw() == row_weights.raw()
+                        || dst.raw() == active_count.raw()
+                    {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "scatter_add_weighted_rows dst must not alias inputs".to_owned(),
+                        });
+                    }
+                    let (grid_buf, grid_off) = prepare_indirect_grid(
+                        device, active_count, 1, 1, max_rows, true,
+                    )?;
                     let meta = RowMeta {
                         max_rows: to_u32(max_rows, "scatter max_rows")?,
                         hidden: to_u32(hidden, "scatter hidden")?,
@@ -467,7 +549,7 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         |pass| {
                             pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &bg, &[u_off]);
-                            pass.dispatch_workgroups_indirect(active_count.raw(), 0);
+                            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
                         },
                     )
                 }
@@ -493,14 +575,13 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         q.len(), k_cache.len(), v_cache.len(), head_weights.len(),
                         row_ids.len(), active_count.len(), out.len(), max_rows, hm_cfg, head_masked,
                     )?;
-                    if max_rows == 0 || hm_cfg.base.d_head > 256 {
-                        return if hm_cfg.base.d_head > 256 {
-                            Err(HephaestusError::InvalidConfiguration {
-                                message: format!("flash_decode_row_indexed d_head ({}) > 256", hm_cfg.base.d_head),
-                            })
-                        } else {
-                            Ok(())
-                        };
+                    if max_rows == 0 {
+                        return Ok(());
+                    }
+                    if hm_cfg.base.d_head > 256 {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: format!("flash_decode_row_indexed d_head ({}) > 256", hm_cfg.base.d_head),
+                        });
                     }
                     let cfg = hm_cfg.base;
                     let (r_win, r_sink) = if hm_cfg.routed_window_size.is_some() {
@@ -605,6 +686,12 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     mask_output_heads: bool,
                     is_q8: bool,
                 ) -> Result<()> {
+                    ensure_f16::<$ty>(device, "quant_matmul_head_masked_active_rows")?;
+                    if active_count.len() < 4 {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "quant_matmul_head_masked_active_rows active_count length must be >= 4".to_owned(),
+                        });
+                    }
                     validate_quant_head_masked_active_rows(
                         is_q8, a.len(), q_weights.len(), scales_biases.len(), head_weights.len(),
                         out.len(), max_rows, n, k, n_heads, d_head, mask_output_heads,
@@ -630,8 +717,8 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     hidden: usize,
                     is_q8: bool,
                 ) -> Result<()> {
-                    validate_quant_matmul_active_rows(
-                        a.len(), gate_q.len(), gate_sb.len(), out.len(),
+                    validate_quant_gate_up_active_rows(
+                        a.len(), gate_q.len(), gate_sb.len(), up_q.len(), up_sb.len(), out.len(),
                         active_count.len(), max_rows, inter, hidden, is_q8,
                     )?;
                     if is_q8 {
@@ -659,6 +746,11 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     hidden: usize,
                     is_q8: bool,
                 ) -> Result<()> {
+                    if active_count.len() < 4 {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "quant_moe_gate_up_swiglu_active_rows active_count length must be >= 4".to_owned(),
+                        });
+                    }
                     validate_moe_gate_up_active_rows(
                         is_q8, a.len(), expert_indices.len(), gate_q.len(), gate_sb.len(),
                         up_q.len(), up_sb.len(), out.len(), max_rows, num_experts, top_k, inter, hidden,
@@ -687,6 +779,11 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     accumulate: bool,
                     is_q8: bool,
                 ) -> Result<()> {
+                    if active_count.len() < 4 {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "quant_moe_down_reduce_active_rows active_count length must be >= 4".to_owned(),
+                        });
+                    }
                     validate_moe_down_active_rows(
                         is_q8, mlp_in.len(), expert_indices.len(), expert_weights.len(),
                         down_q.len(), down_sb.len(), out.len(), max_rows, num_experts, top_k, hidden, inter,

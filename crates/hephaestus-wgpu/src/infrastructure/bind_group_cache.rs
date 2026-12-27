@@ -295,7 +295,7 @@ fn create_layout(device: &wgpu::Device, kind: CanonicalLayoutKind) -> wgpu::Bind
         count: None,
     }; MAX_SLOTS];
     for (idx, slot) in schema.iter().enumerate() {
-        let binding = u32::try_from(idx).expect("invariant: schema len <= MAX_SLOTS (9)");
+        let binding = u32::try_from(idx).expect("invariant: schema len <= MAX_SLOTS (10)");
         let ty = match slot {
             SlotKind::Ro => wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -457,7 +457,7 @@ fn build_bind_group(
         } else {
             entries_key[0]
         };
-        let binding = u32::try_from(idx).expect("invariant: bind group len <= MAX_SLOTS (9)");
+        let binding = u32::try_from(idx).expect("invariant: bind group len <= MAX_SLOTS (10)");
         wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -640,7 +640,7 @@ impl BindGroupCache {
         }
         let candidate = CacheEntry {
             layout: canonical,
-            len: u8::try_from(bindings.len()).expect("invariant: bind group len <= MAX_SLOTS (9)"),
+            len: u8::try_from(bindings.len()).expect("invariant: bind group len <= MAX_SLOTS (10)"),
             slots,
             bind_group: bind_group.clone(),
         };

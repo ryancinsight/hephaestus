@@ -964,63 +964,72 @@ impl WgpuDevice {
         })
     }
 
-    /// Return a disjoint 16-byte indirect-dispatch grid slot `(buffer, slot_index)`
+    /// Return a disjoint 16-byte indirect-dispatch grid slot `(buffer, slot_index, cacheable)`
     /// (`offset_bytes = slot_index * 16`). Lazily allocates a single 64 KiB (4,096-slot)
     /// buffer per device when inside a batch, resetting `cursor = 0` on batch flush.
+    ///
+    /// Outside a batch, returns an ephemeral 16-byte buffer with `cacheable = false`.
     ///
     /// # Errors
     ///
     /// Returns [`HephaestusError::AllocationFailed`] if allocation fails.
-    pub(crate) fn next_indirect_grid_slot(&self) -> Result<(wgpu::Buffer, u32)> {
+    pub(crate) fn next_indirect_grid_slot(&self) -> Result<(wgpu::Buffer, u32, bool)> {
         const INDIRECT_SLOTS: u32 = 4096;
         const INDIRECT_BYTES: u64 = (INDIRECT_SLOTS as u64) * 16;
 
-        let flush_payload = {
-            let mut state = self
-                .batch_state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.depth == 0 {
-                drop(state);
-                let buf = self.allocate_buffer(&wgpu::BufferDescriptor {
-                    label: Some("hephaestus-indirect-grid-ephemeral"),
-                    size: 16,
-                    usage: SCRATCH_USAGES,
-                    mapped_at_creation: false,
-                })?;
-                return Ok((buf, 0));
+        loop {
+            let step = {
+                let mut state = self
+                    .batch_state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.depth == 0 {
+                    Ok(None)
+                } else if state.indirect_grid_cursor >= INDIRECT_SLOTS {
+                    Err(Self::take_flush_payload(&mut state))
+                } else {
+                    let buf = if let Some(ref b) = state.indirect_grid_buf {
+                        b.clone()
+                    } else {
+                        let b = self.allocate_buffer(&wgpu::BufferDescriptor {
+                            label: Some("hephaestus-indirect-grid-arena"),
+                            size: INDIRECT_BYTES,
+                            usage: SCRATCH_USAGES,
+                            mapped_at_creation: false,
+                        })?;
+                        state.indirect_grid_buf = Some(b.clone());
+                        b
+                    };
+                    let slot = state.indirect_grid_cursor;
+                    state.indirect_grid_cursor = state.indirect_grid_cursor.saturating_add(1);
+                    Ok(Some((buf, slot, true)))
+                }
+            };
+            match step {
+                Ok(Some(res)) => return Ok(res),
+                Ok(None) => {
+                    let buf = self.allocate_buffer(&wgpu::BufferDescriptor {
+                        label: Some("hephaestus-indirect-grid-ephemeral"),
+                        size: 16,
+                        usage: SCRATCH_USAGES,
+                        mapped_at_creation: false,
+                    })?;
+                    return Ok((buf, 0, false));
+                }
+                Err(Some(payload)) => {
+                    self.submit_flush_payload("hephaestus-batch-flush", payload)?;
+                }
+                Err(None) => {
+                    let mut state = self
+                        .batch_state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.indirect_grid_cursor = 0;
+                }
             }
-            if state.indirect_grid_cursor >= INDIRECT_SLOTS {
-                Self::take_flush_payload(&mut state)
-            } else {
-                None
-            }
-        };
-        if let Some(payload) = flush_payload {
-            self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
-
-        let mut state = self
-            .batch_state
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let buf = if let Some(ref b) = state.indirect_grid_buf {
-            b.clone()
-        } else {
-            let b = self.allocate_buffer(&wgpu::BufferDescriptor {
-                label: Some("hephaestus-indirect-grid-arena"),
-                size: INDIRECT_BYTES,
-                usage: SCRATCH_USAGES,
-                mapped_at_creation: false,
-            })?;
-            state.indirect_grid_buf = Some(b.clone());
-            b
-        };
-        let slot = state.indirect_grid_cursor;
-        state.indirect_grid_cursor = state.indirect_grid_cursor.saturating_add(1);
-        Ok((buf, slot))
     }
 
     /// Encode an indirect-dispatched compute pass inside the current batch encoder

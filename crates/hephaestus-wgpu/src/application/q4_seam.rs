@@ -768,6 +768,14 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         })
     };
 
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?)
+    } else {
+        None
+    };
+
     let meta = Q4MatmulMeta {
         m: to_u32(m, "q4_matmul m")?,
         n: to_u32(n, "q4_matmul n")?,
@@ -789,10 +797,7 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(
             "hephaestus-q4-matmul-indirect",
             u_binding.into_retained(),
@@ -942,6 +947,14 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         })
     };
 
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?)
+    } else {
+        None
+    };
+
     let meta = Q4MatmulMeta {
         m: to_u32(m, "q4_gate_up_swiglu m")?,
         n: to_u32(n, "q4_gate_up_swiglu n")?,
@@ -965,10 +978,7 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(
             "hephaestus-q4-gate-up-swiglu-indirect",
             u_binding.into_retained(),
@@ -1679,6 +1689,14 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         })
     };
 
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?)
+    } else {
+        None
+    };
+
     let meta = Q4MatmulMeta {
         m: to_u32(m, "q8_matmul m")?,
         n: to_u32(n, "q8_matmul n")?,
@@ -1700,10 +1718,7 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(
             "hephaestus-q8-matmul-indirect",
             u_binding.into_retained(),
@@ -1853,6 +1868,14 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         })
     };
 
+    let indirect_grid = if let Some(active_count) = indirect_active_count {
+        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?)
+    } else {
+        None
+    };
+
     let meta = Q4MatmulMeta {
         m: to_u32(m, "q8_gate_up_swiglu m")?,
         n: to_u32(n, "q8_gate_up_swiglu n")?,
@@ -1876,10 +1899,7 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    if let Some(active_count) = indirect_active_count {
-        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?;
+    if let Some((grid_buf, grid_off)) = indirect_grid {
         device.submit_indirect_pass_or_batch_retained(
             "hephaestus-q8-gate-up-swiglu-indirect",
             u_binding.into_retained(),

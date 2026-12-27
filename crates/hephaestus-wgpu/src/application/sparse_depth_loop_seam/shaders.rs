@@ -110,7 +110,10 @@ fn main() {{
             var logit = params.gate_b;
             for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
                 let xv = f32(h_in[rbase + c]);
-                let nv = select(xv, xv * inv_rms * f32(pre_norm_w[c]), params.has_pre_norm != 0u);
+                var nv = xv;
+                if (params.has_pre_norm != 0u) {{
+                    nv = xv * inv_rms * f32(pre_norm_w[c]);
+                }}
                 logit = logit + nv * gate_w[c];
             }}
             if (params.norm_feature_weight != 0.0) {{
@@ -213,7 +216,10 @@ fn score_row(row: u32) -> f32 {{
     var logit = params.router_b;
     for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
         let xv = f32(x_in[rbase + c]);
-        let nv = select(xv, xv * inv_rms * f32(pre_norm_w[c]), params.has_pre_norm != 0u);
+        var nv = xv;
+        if (params.has_pre_norm != 0u) {{
+            nv = xv * inv_rms * f32(pre_norm_w[c]);
+        }}
         logit = logit + nv * router_w[c];
     }}
     if (params.norm_feature_weight != 0.0) {{
@@ -302,7 +308,7 @@ struct RowMeta {{
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
-    let idx = wid.x;
+    let idx = wid.y;
     let n = min(active_count[0], params.max_rows);
     if (idx >= n) {{
         return;
@@ -341,7 +347,7 @@ struct RowMeta {{
 
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
-    let idx = wid.x;
+    let idx = wid.y;
     let n = min(active_count[0], params.max_rows);
     if (idx >= n) {{
         return;
@@ -437,7 +443,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
         acc_vals[t] = 0.0;
     }}
-    var m_cur: f32 = -1e38;
+    var has_any: bool = false;
+    var bad_score: bool = false;
+    var m_cur: f32 = 0.0;
     var l_cur: f32 = 0.0;
     for (var ki: u32 = 0u; ki < params.kv_len; ki = ki + 1u) {{
         if (!is_visible(ki, params.kv_len, has_win, win, sink)) {{
@@ -449,19 +457,35 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
             dot = dot + f32(q[out_base + d]) * f32(k_cache[k_off + d]);
         }}
         let s = dot * params.scale;
-        let m_new = max(m_cur, s);
-        let alpha = exp(m_cur - m_new);
-        let p = exp(s - m_new);
-        l_cur = l_cur * alpha + p;
-        for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-            let c = lid.x + t * 64u;
-            if (c < params.d_head) {{
-                acc_vals[t] = acc_vals[t] * alpha + p * f32(v_cache[k_off + c]);
-            }}
+        if (!(s == s) || abs(s) > 3.4e38) {{
+            bad_score = true;
+            break;
         }}
-        m_cur = m_new;
+        if (!has_any) {{
+            m_cur = s;
+            l_cur = 1.0;
+            for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                let c = lid.x + t * 64u;
+                if (c < params.d_head) {{
+                    acc_vals[t] = f32(v_cache[k_off + c]);
+                }}
+            }}
+            has_any = true;
+        }} else {{
+            let m_new = max(m_cur, s);
+            let alpha = exp(m_cur - m_new);
+            let p = exp(s - m_new);
+            l_cur = l_cur * alpha + p;
+            for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                let c = lid.x + t * 64u;
+                if (c < params.d_head) {{
+                    acc_vals[t] = acc_vals[t] * alpha + p * f32(v_cache[k_off + c]);
+                }}
+            }}
+            m_cur = m_new;
+        }}
     }}
-    let inv_l = select(0.0, 1.0 / l_cur, l_cur > 0.0);
+    let inv_l = select(0.0, 1.0 / l_cur, has_any && !bad_score && l_cur > 0.0);
     for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
         let c = lid.x + t * 64u;
         if (c < params.d_head) {{

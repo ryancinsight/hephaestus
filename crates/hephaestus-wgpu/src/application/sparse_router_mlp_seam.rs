@@ -176,10 +176,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>) {{
 
     for (var h: u32 = 0u; h < params.mlp_hidden; h = h + 1u) {{
         let wbase = h * d;
-        var acc = select(0.0, b1[h], params.has_bias != 0u);
+        var acc: f32 = 0.0;
+        if (params.has_bias != 0u) {{
+            acc = b1[h];
+        }}
         for (var c: u32 = 0u; c < d; c = c + 1u) {{
             let xv = f32(x_in[rbase + c]);
-            let nv = select(xv, xv * inv_rms * f32(pre_norm_w[c]), params.has_pre_norm != 0u);
+            var nv = xv;
+            if (params.has_pre_norm != 0u) {{
+                nv = xv * inv_rms * f32(pre_norm_w[c]);
+            }}
             acc = acc + nv * w1[wbase + c];
         }}
         hid_vals[h] = acc * sigmoid_stable(acc);
@@ -188,7 +194,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>) {{
     var max_l: f32 = -1e38;
     for (var s: u32 = 0u; s < params.num_slots; s = s + 1u) {{
         let wbase = s * params.mlp_hidden;
-        var acc = select(0.0, b2[s], params.has_bias != 0u) + norm_feat;
+        var acc: f32 = norm_feat;
+        if (params.has_bias != 0u) {{
+            acc = acc + b2[s];
+        }}
         for (var h: u32 = 0u; h < params.mlp_hidden; h = h + 1u) {{
             acc = acc + hid_vals[h] * w2[wbase + h];
         }}

@@ -134,6 +134,10 @@ pub trait SparseDepthLoopOps<D: ComputeDevice, T: Pod> {
     /// Scatter-add `row_weights[i] * src_delta[i]` into `dst[row_ids[i]]` for
     /// `i < active_count[0]` via indirect GPU dispatch (zero work when `active_count[0] == 0`).
     ///
+    /// Callers must ensure `row_ids[0..min(active_count[0], max_rows)]` contains unique indices
+    /// (guaranteed by `mol_halt_step_into` and `mod_route_tokens_into`); duplicate destination
+    /// rows race on parallel GPU execution.
+    ///
     /// # Errors
     ///
     /// Returns [`HephaestusError::InvalidConfiguration`] on shape/aliasing errors.
@@ -330,6 +334,11 @@ pub fn validate_mol_halt_step(
     if !cfg.norm_eps.is_finite() || cfg.norm_eps < 0.0 {
         return Err(cfg_err(format!("mol_halt_step norm_eps invalid: {}", cfg.norm_eps)));
     }
+    if cfg.norm_feature_weight != 0.0 && cfg.norm_eps <= 0.0 {
+        return Err(cfg_err(
+            "mol_halt_step norm_eps must be > 0 when norm_feature_weight != 0",
+        ));
+    }
     if !cfg.exit_threshold.is_finite() || cfg.exit_threshold <= 0.0 || cfg.exit_threshold > 1.0 {
         return Err(cfg_err(format!(
             "mol_halt_step exit_threshold must be in (0, 1], got {}",
@@ -404,6 +413,11 @@ pub fn validate_mod_route_tokens(
 ) -> Result<()> {
     if !cfg.norm_eps.is_finite() || cfg.norm_eps < 0.0 {
         return Err(cfg_err(format!("mod_route norm_eps invalid: {}", cfg.norm_eps)));
+    }
+    if cfg.norm_feature_weight != 0.0 && cfg.norm_eps <= 0.0 {
+        return Err(cfg_err(
+            "mod_route norm_eps must be > 0 when norm_feature_weight != 0",
+        ));
     }
     if !router_b.is_finite() || !cfg.norm_feature_weight.is_finite() || !cfg.threshold.is_finite() {
         return Err(cfg_err("mod_route scalar params must be finite"));
@@ -588,8 +602,54 @@ pub fn validate_quant_matmul_active_rows(
     let exp_q = n.checked_mul(k / wpu).ok_or_else(|| cfg_err("overflow"))?;
     let exp_sb = n.checked_mul(k / gs).ok_or_else(|| cfg_err("overflow"))?;
     let exp_out = max_rows.checked_mul(n).ok_or_else(|| cfg_err("overflow"))?;
-    if a_len < exp_a || q_len != exp_q || sb_len != exp_sb || out_len < exp_out {
+    if a_len != exp_a || q_len != exp_q || sb_len != exp_sb || out_len != exp_out {
         return Err(cfg_err(format!("{label} shape mismatch")));
+    }
+    Ok(())
+}
+
+/// Validate [`RowIndexedDecodeOps::quant_gate_up_swiglu_active_rows_into`].
+///
+/// # Errors
+///
+/// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_quant_gate_up_active_rows(
+    a_len: usize,
+    gate_q_len: usize,
+    gate_sb_len: usize,
+    up_q_len: usize,
+    up_sb_len: usize,
+    out_len: usize,
+    active_count_len: usize,
+    max_rows: usize,
+    inter: usize,
+    hidden: usize,
+    is_q8: bool,
+) -> Result<()> {
+    validate_quant_matmul_active_rows(
+        a_len,
+        gate_q_len,
+        gate_sb_len,
+        out_len,
+        active_count_len,
+        max_rows,
+        inter,
+        hidden,
+        is_q8,
+    )?;
+    if max_rows == 0 || inter == 0 || hidden == 0 {
+        return Ok(());
+    }
+    let (gs, wpu, label) = if is_q8 {
+        (Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, "q8_gate_up_active_rows")
+    } else {
+        (Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, "q4_gate_up_active_rows")
+    };
+    let exp_q = inter.checked_mul(hidden / wpu).ok_or_else(|| cfg_err("overflow"))?;
+    let exp_sb = inter.checked_mul(hidden / gs).ok_or_else(|| cfg_err("overflow"))?;
+    if up_q_len != exp_q || up_sb_len != exp_sb {
+        return Err(cfg_err(format!("{label} up weight shape mismatch")));
     }
     Ok(())
 }
