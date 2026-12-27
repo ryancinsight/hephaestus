@@ -14,9 +14,7 @@ use hephaestus_core::{
     validate_sparse_router_config,
 };
 
-use crate::application::pipeline::{
-    MAX_WORKGROUPS_PER_DIM, cached_pipeline_with_layout, try_cached_pipeline_with_layout,
-};
+use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
 use crate::application::strided::to_u32;
 use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -234,12 +232,13 @@ fn main(
     if (tid == 0u) {{
         if (params.score_kind == 0u) {{
             var max_l: f32 = -3.402823466e38;
+            var has_max: bool = false;
             for (var s: u32 = 0u; s < params.num_slots; s = s + 1u) {{
-                if (logits_sm[s] > max_l) {{ max_l = logits_sm[s]; }}
+                if (!has_max || logits_sm[s] > max_l) {{ max_l = logits_sm[s]; has_max = true; }}
             }}
             var sum_e: f32 = 0.0;
             for (var s: u32 = 0u; s < params.num_slots; s = s + 1u) {{
-                let e = exp(clamp(logits_sm[s] - max_l, -88.0, 0.0));
+                let e = select(exp(clamp(logits_sm[s] - max_l, -88.0, 0.0)), 0.0, !has_max || max_l == -3.402823466e38);
                 probs_sm[s] = e;
                 sum_e = sum_e + e;
             }}
@@ -371,14 +370,43 @@ fn build_meta(
     })
 }
 
-fn check_grid(rows: usize, op: &str) -> Result<u32> {
+fn check_grid(device: &WgpuDevice, rows: usize, op: &str) -> Result<u32> {
     let wg_x = to_u32(rows, op)?;
-    if wg_x > MAX_WORKGROUPS_PER_DIM {
+    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    if wg_x > max_wg {
         return Err(HephaestusError::DispatchFailed {
-            message: format!("{op} grid ({wg_x}, 1, 1) exceeds {MAX_WORKGROUPS_PER_DIM}"),
+            message: format!("{op} grid ({wg_x}, 1, 1) exceeds {max_wg}"),
         });
     }
     Ok(wg_x)
+}
+
+fn check_storage_limits(
+    device: &WgpuDevice,
+    required_buffers: u32,
+    sizes: &[u64],
+    op: &str,
+) -> Result<()> {
+    let limits = device.limits();
+    if limits.max_storage_buffers_per_shader_stage < required_buffers {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "{op} requires {required_buffers} storage buffers per stage, device limit is {}",
+                limits.max_storage_buffers_per_shader_stage
+            ),
+        });
+    }
+    let max_bind = limits.max_storage_buffer_binding_size;
+    for &sz in sizes {
+        if sz > max_bind {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "{op} storage buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,7 +447,20 @@ fn dispatch_sparse_router_topk<T: DialectScalar<Wgsl> + Pod>(
     if cfg.rows == 0 || cfg.top_k == 0 {
         return Ok(());
     }
-    let wg_x = check_grid(cfg.rows, "sparse_router_topk")?;
+    let wg_x = check_grid(device, cfg.rows, "sparse_router_topk")?;
+    check_storage_limits(
+        device,
+        6,
+        &[
+            x.raw().size(),
+            pre_norm_weight.raw().size(),
+            gate_w.raw().size(),
+            load_balance_bias.raw().size(),
+            out_indices.raw().size(),
+            out_weights.raw().size(),
+        ],
+        "sparse_router_topk",
+    )?;
     let meta = build_meta(cfg, None)?;
     let pipeline = router_pipeline::<T>(device, false, DynamicLayoutKind::SparseRouterTopK);
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
@@ -482,7 +523,19 @@ fn dispatch_moh_router_weights<T: DialectScalar<Wgsl> + Pod>(
     if router_cfg.rows == 0 {
         return Ok(());
     }
-    let wg_x = check_grid(router_cfg.rows, "moh_router_weights")?;
+    let wg_x = check_grid(device, router_cfg.rows, "moh_router_weights")?;
+    check_storage_limits(
+        device,
+        5,
+        &[
+            x.raw().size(),
+            pre_norm_weight.raw().size(),
+            gate_w.raw().size(),
+            load_balance_bias.raw().size(),
+            out_head_weights.raw().size(),
+        ],
+        "moh_router_weights",
+    )?;
     let meta = build_meta(router_cfg, Some(moh_cfg))?;
     let pipeline = router_pipeline::<T>(device, true, DynamicLayoutKind::MohRouterWeights);
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;

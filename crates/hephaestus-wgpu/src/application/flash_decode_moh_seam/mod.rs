@@ -15,8 +15,8 @@ use hephaestus_core::{
 };
 
 use crate::application::flash_decode_seam::{
-    FlashDecodeMergeKernel, FlashDecodeMeta, WGSL_FLASH_DECODE_META, choose_num_splits,
-    d_cap_for_head_dim, flash_decode_merge_shader, supports_fixed_32_subgroups, visible_window,
+    FlashDecodeMergeKernel, FlashDecodeMeta, choose_num_splits, d_cap_for_head_dim,
+    flash_decode_merge_shader, supports_fixed_32_subgroups, visible_window,
 };
 use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
 use crate::application::strided::to_u32;
@@ -44,6 +44,8 @@ struct MohFlashDecodeMeta {
     split_len: u32,
     scale: f32,
 }
+
+const _: () = assert!(core::mem::size_of::<MohFlashDecodeMeta>() == 64);
 
 mod shaders;
 use shaders::{
@@ -75,6 +77,11 @@ fn build_meta(
     num_splits: usize,
     split_len: usize,
 ) -> Result<MohFlashDecodeMeta> {
+    let (routed_win, routed_sink) = if cfg.routed_window_size.is_some() {
+        (cfg.routed_window_size, cfg.routed_sink_tokens)
+    } else {
+        (cfg.base.window_size, cfg.base.num_sink_tokens)
+    };
     Ok(MohFlashDecodeMeta {
         n_q: to_u32(cfg.base.n_q, "moh_fd n_q")?,
         n_kv: to_u32(cfg.base.n_kv, "moh_fd n_kv")?,
@@ -85,9 +92,9 @@ fn build_meta(
         shared_window_size: to_u32(cfg.base.window_size.unwrap_or(0), "moh_fd shared_win")?,
         shared_sink_tokens: to_u32(cfg.base.num_sink_tokens, "moh_fd shared_sink")?,
         shared_has_window: u32::from(cfg.base.window_size.is_some()),
-        routed_window_size: to_u32(cfg.routed_window_size.unwrap_or(0), "moh_fd routed_win")?,
-        routed_sink_tokens: to_u32(cfg.routed_sink_tokens, "moh_fd routed_sink")?,
-        routed_has_window: u32::from(cfg.routed_window_size.is_some()),
+        routed_window_size: to_u32(routed_win.unwrap_or(0), "moh_fd routed_win")?,
+        routed_sink_tokens: to_u32(routed_sink, "moh_fd routed_sink")?,
+        routed_has_window: u32::from(routed_win.is_some()),
         num_shared_kv_heads: to_u32(cfg.num_shared_kv_heads, "moh_fd num_shared_kv")?,
         num_splits: to_u32(num_splits, "moh_fd num_splits")?,
         split_len: to_u32(split_len, "moh_fd split_len")?,
@@ -194,12 +201,37 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
         )
     };
 
-    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    let limits = device.limits();
+    if limits.max_storage_buffers_per_shader_stage < 5 {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "flash_decode_head_masked requires 5 storage buffers per stage, device limit is {}",
+                limits.max_storage_buffers_per_shader_stage
+            ),
+        });
+    }
+    let max_bind = limits.max_storage_buffer_binding_size;
+    for sz in [
+        q.raw().size(),
+        k.raw().size(),
+        v.raw().size(),
+        out.raw().size(),
+        head_weights.raw().size(),
+    ] {
+        if sz > max_bind {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "flash_decode_head_masked buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
+                ),
+            });
+        }
+    }
+    let max_wg = limits.max_compute_workgroups_per_dimension;
     let wg_y = to_u32(cfg.base.n_q, "moh_fd wg_y")?;
     let wg_z = to_u32(b, "moh_fd wg_z")?;
     let wg_x_chk = to_u32(num_splits, "moh_fd wg_x")?;
     if wg_x_chk > max_wg || wg_y > max_wg || wg_z > max_wg {
-        return Err(HephaestusError::InvalidConfiguration {
+        return Err(HephaestusError::DispatchFailed {
             message: format!(
                 "flash_decode_head_masked grid ({wg_x_chk}, {wg_y}, {wg_z}) exceeds max_compute_workgroups_per_dimension={max_wg}"
             ),
@@ -316,7 +348,6 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
         um_cacheable && scratch_cacheable,
     );
     let wg_x = to_u32(num_splits, "moh_fd wg_x")?;
-    let _ = WGSL_FLASH_DECODE_META;
     device.submit_pass_or_batch_retained(
         "hephaestus-moh-fd-split",
         u_binding
@@ -430,12 +461,37 @@ pub(crate) fn dispatch_flash_decode_multi_query_head_masked<T: DialectScalar<Wgs
         ],
         cacheable,
     );
-    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    let limits = device.limits();
+    if limits.max_storage_buffers_per_shader_stage < 5 {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "flash_decode_multi_query_head_masked requires 5 storage buffers per stage, device limit is {}",
+                limits.max_storage_buffers_per_shader_stage
+            ),
+        });
+    }
+    let max_bind = limits.max_storage_buffer_binding_size;
+    for sz in [
+        q.raw().size(),
+        k.raw().size(),
+        v.raw().size(),
+        out.raw().size(),
+        head_weights.raw().size(),
+    ] {
+        if sz > max_bind {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "flash_decode_multi_query_head_masked buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
+                ),
+            });
+        }
+    }
+    let max_wg = limits.max_compute_workgroups_per_dimension;
     let wg_x = to_u32(seq_q, "moh_fd_mq wg_x")?;
     let wg_y = to_u32(cfg.base.n_q, "moh_fd_mq wg_y")?;
     let wg_z = to_u32(cfg.base.batch, "moh_fd_mq wg_z")?;
     if wg_x > max_wg || wg_y > max_wg || wg_z > max_wg {
-        return Err(HephaestusError::InvalidConfiguration {
+        return Err(HephaestusError::DispatchFailed {
             message: format!(
                 "flash_decode_multi_query_head_masked grid ({wg_x}, {wg_y}, {wg_z}) exceeds max_compute_workgroups_per_dimension={max_wg}"
             ),

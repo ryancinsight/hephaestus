@@ -17,9 +17,7 @@ use hephaestus_core::{
     validate_moe_gate_up_swiglu_indexed_shapes,
 };
 
-use crate::application::pipeline::{
-    MAX_WORKGROUPS_PER_DIM, cached_pipeline_with_layout, try_cached_pipeline_with_layout,
-};
+use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
 use crate::application::strided::to_u32;
 use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -89,11 +87,40 @@ fn pick_pipeline<T: DialectScalar<Wgsl>>(
     )
 }
 
-fn check_grid_3d(wx: u32, wy: u32, wz: u32, label: &str) -> Result<()> {
-    if wx > MAX_WORKGROUPS_PER_DIM || wy > MAX_WORKGROUPS_PER_DIM || wz > MAX_WORKGROUPS_PER_DIM {
+fn check_grid_3d(device: &WgpuDevice, wx: u32, wy: u32, wz: u32, label: &str) -> Result<()> {
+    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    if wx > max_wg || wy > max_wg || wz > max_wg {
         return Err(HephaestusError::DispatchFailed {
-            message: format!("{label} grid ({wx}, {wy}, {wz}) exceeds {MAX_WORKGROUPS_PER_DIM}"),
+            message: format!("{label} grid ({wx}, {wy}, {wz}) exceeds {max_wg}"),
         });
+    }
+    Ok(())
+}
+
+fn check_storage_limits(
+    device: &WgpuDevice,
+    required_buffers: u32,
+    sizes: &[u64],
+    label: &str,
+) -> Result<()> {
+    let limits = device.limits();
+    if limits.max_storage_buffers_per_shader_stage < required_buffers {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "{label} requires {required_buffers} storage buffers per stage, device limit is {}",
+                limits.max_storage_buffers_per_shader_stage
+            ),
+        });
+    }
+    let max_bind = limits.max_storage_buffer_binding_size;
+    for &sz in sizes {
+        if sz > max_bind {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "{label} storage buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -153,7 +180,21 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed<T: DialectScalar<Wgsl> + Pod>(
     let wx = to_u32(n.div_ceil(4), label)?;
     let wy = to_u32(m, label)?;
     let wz = to_u32(top_k, label)?;
-    check_grid_3d(wx, wy, wz, label)?;
+    check_grid_3d(device, wx, wy, wz, label)?;
+    check_storage_limits(
+        device,
+        7,
+        &[
+            a.raw().size(),
+            expert_indices.raw().size(),
+            gate_q.raw().size(),
+            gate_sb.raw().size(),
+            up_q.raw().size(),
+            up_sb.raw().size(),
+            out.raw().size(),
+        ],
+        label,
+    )?;
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
     let pipeline = pick_pipeline::<T>(
         device,
@@ -244,12 +285,31 @@ pub(crate) fn dispatch_moe_down_reduce_indexed<T: DialectScalar<Wgsl> + Pod>(
             message: format!("{label} output must not alias inputs"),
         });
     }
-    if m == 0 || top_k == 0 || n == 0 || k == 0 {
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+    if top_k == 0 {
+        if !accumulate {
+            return device.clear_buffer_zero(out);
+        }
         return Ok(());
     }
     let wx = to_u32(n.div_ceil(4), label)?;
     let wy = to_u32(m, label)?;
-    check_grid_3d(wx, wy, 1, label)?;
+    check_grid_3d(device, wx, wy, 1, label)?;
+    check_storage_limits(
+        device,
+        6,
+        &[
+            mlp_in.raw().size(),
+            expert_indices.raw().size(),
+            expert_weights.raw().size(),
+            down_q.raw().size(),
+            down_sb.raw().size(),
+            out.raw().size(),
+        ],
+        label,
+    )?;
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
     let pipeline = pick_pipeline::<T>(
         device,
@@ -342,7 +402,19 @@ pub(crate) fn dispatch_matmul_head_masked<T: DialectScalar<Wgsl> + Pod>(
     }
     let wx = to_u32(n.div_ceil(4), label)?;
     let wy = to_u32(m, label)?;
-    check_grid_3d(wx, wy, 1, label)?;
+    check_grid_3d(device, wx, wy, 1, label)?;
+    check_storage_limits(
+        device,
+        5,
+        &[
+            a.raw().size(),
+            q_weights.raw().size(),
+            scales_biases.raw().size(),
+            out.raw().size(),
+            head_weights.raw().size(),
+        ],
+        label,
+    )?;
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
     let cfg_bits = u32::from(is_q8) | (u32::from(mask_output_heads) << 1);
     let pipeline = pick_pipeline::<T>(

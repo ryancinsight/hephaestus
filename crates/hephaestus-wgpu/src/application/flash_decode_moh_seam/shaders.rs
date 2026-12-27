@@ -77,9 +77,9 @@ pub(super) fn moh_fd_single_vec4_shader<T: DialectScalar<Wgsl>>(is_split: bool) 
         return;"
             ),
             format!(
-                r"        let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);
+                r"        let scale_out = select(hw / l_total, 0.0, l_total == 0.0);
         if (lane_ok) {{
-            out[qo_base + tid] = vec4<{ty}>(o_total * (inv_l * hw));
+            out[qo_base + tid] = vec4<{ty}>(o_total * scale_out);
         }}"
             ),
         )
@@ -395,8 +395,8 @@ fn main(
                 }}
             }}
         }}
-        let inv_l = select(1.0 / l_total, 0.0, l_total == 0.0);
-        if (lane_ok) {{ out[qo_base + tid] = vec4<{ty}>(o_total * (inv_l * hw)); }}
+        let scale_out = select(hw / l_total, 0.0, l_total == 0.0);
+        if (lane_ok) {{ out[qo_base + tid] = vec4<{ty}>(o_total * scale_out); }}
     }}
 }}
 "#

@@ -6,7 +6,6 @@ fn quant_chunk_dot_fn(is_q8: bool, is_f16: bool) -> String {
     } else {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;"
     };
-    let k_a_stride = if is_f16 { "k >> 3u" } else { "k >> 2u" };
     let (load_fn, dot_body) = if is_q8 {
         let load = if is_f16 {
             r"let a_raw = a[a_row_base + chunk * 2u + hi];
@@ -63,7 +62,6 @@ fn quant_chunk_dot_fn(is_q8: bool, is_f16: bool) -> String {
         );
         (a_binding, body)
     };
-    let _ = k_a_stride;
     format!("{load_fn}\n{dot_body}")
 }
 
@@ -187,7 +185,7 @@ fn main(
     let sum_g = {red_g};
     let sum_u = {red_u};
     if (tid == 0u && in_bounds) {{
-        let silu_g = select(sum_g / (1.0 + exp(-sum_g)), 0.0, sum_g < -80.0);
+        let silu_g = select(sum_g / (1.0 + exp(clamp(-sum_g, -88.0, 88.0))), 0.0, sum_g < -80.0);
         out[(row * params.top_k + k_slot) * params.n + col] = {ty}(silu_g * sum_u);
     }}
 }}
@@ -238,10 +236,12 @@ fn main(
     var total: f32 = 0.0;
     for (var k_slot: u32 = 0u; k_slot < params.top_k; k_slot = k_slot + 1u) {{
         let idx_pos = row * params.top_k + k_slot;
-        let w = select(0.0, expert_weights[idx_pos], row < params.m);
-        if (w == 0.0) {{ continue; }}
+        var w: f32 = 0.0;
+        if (row < params.m) {{
+            w = expert_weights[idx_pos];
+        }}
         var acc: f32 = 0.0;
-        if (in_bounds) {{
+        if (w != 0.0 && in_bounds) {{
             let e = min(expert_indices[idx_pos], params.num_experts - 1u);
             let a_row_base = idx_pos * ({k_a_stride});
             let q_row = (e * params.n + col) * k_chunks;
@@ -251,7 +251,9 @@ fn main(
             }}
         }}
         let s = {red_acc};
-        total = fma(w, s, total);
+        if (w != 0.0) {{
+            total = fma(w, s, total);
+        }}
     }}
     if (tid == 0u && in_bounds) {{
         let dst = row * params.n + col;

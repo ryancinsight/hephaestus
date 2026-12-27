@@ -930,3 +930,238 @@ fn sparse_routing_bind_group_cache_steady_state_zero_misses() {
         "expected >= 3 steady-state bind group hits"
     );
 }
+
+#[test]
+fn sparse_routing_edge_cases_f32_non_mult4_zero_weight_and_window_inherit() {
+    let Some(gpu) = gpu_device() else { return };
+
+    // 1. base.window_size = Some(8), routed_window_size = None must inherit base window on routed heads.
+    let (batch, n_q, n_kv, d_head, kv_len) = (1usize, 4usize, 4usize, 64usize, 24usize);
+    let q: Vec<f32> = (0..batch * n_q * d_head)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+        .collect();
+    let k: Vec<f32> = (0..batch * n_kv * kv_len * d_head)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+        .collect();
+    let v: Vec<f32> = (0..batch * n_kv * kv_len * d_head)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let hw = vec![1.0_f32, 0.0, 0.8, 0.0];
+    let cfg = HeadMaskedFlashDecodeConfig {
+        base: FlashDecodeConfig {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride: kv_len,
+            kv_len,
+            scale: 1.0 / (d_head as f32).sqrt(),
+            window_size: Some(8),
+            num_sink_tokens: 2,
+        },
+        num_shared_kv_heads: 1,
+        routed_window_size: None,
+        routed_sink_tokens: 0,
+    };
+    let gq = gpu.upload(&q).expect("gq");
+    let gk = gpu.upload(&k).expect("gk");
+    let gv = gpu.upload(&v).expect("gv");
+    let ghw = gpu.upload(&hw).expect("ghw");
+    let go = gpu.alloc_zeroed::<f32>(q.len()).expect("go");
+    WgpuFlashAttentionDecodeOps
+        .flash_decode_head_masked_into(&gpu, &gq, &gk, &gv, &ghw, &go, cfg)
+        .expect("f32 moh fd inherit window");
+    let got = gpu.download_owned(&go).expect("dl");
+    let exp = ref_flash_decode_hm(&q, &k, &v, &hw, cfg, 1, false);
+    assert_close(&got, &exp, 1e-4, "f32_inherit_base_window");
+
+    // 2. f32 MoE indexed with non-multiple-of-4 n=67, accumulate=false, zero-weight slot (NaN guard), and expert index >= num_experts clamp.
+    let (m, d, inter_gu, out_n, num_experts, top_k) =
+        (2usize, 64usize, 67usize, 67usize, 3usize, 2usize);
+    let wg: Vec<f32> = (0..num_experts * inter_gu * d)
+        .map(|i| ((i * 7 % 23) as f32 - 11.0) * 0.04)
+        .collect();
+    let wd: Vec<f32> = (0..num_experts * out_n * 64)
+        .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.04)
+        .collect();
+    let pg = quantize_q4_group64_f32(&wg, num_experts * inter_gu, d).expect("pg");
+    let pd = quantize_q4_group64_f32(&wd, num_experts * out_n, 64).expect("pd");
+    let dd = dequantize_q4_group64_f32(&pd.q_weights, &pd.scales_biases, num_experts * out_n, 64)
+        .expect("dd");
+    let a: Vec<f32> = (0..m * d).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+    let idx = vec![0_u32, 99, 2, 1]; // 99 clamps to num_experts - 1 == 2
+    let wts = vec![0.0_f32, 1.0, 0.5, 0.5]; // row 0 slot 0 weight == 0.0
+    let ga = gpu.upload(&a).expect("ga");
+    let gidx = gpu.upload(&idx).expect("gidx");
+    let gwts = gpu.upload(&wts).expect("gwts");
+    let ggq = gpu.upload(&pg.q_weights).expect("ggq");
+    let ggsb = gpu.upload(&pg.scales_biases).expect("ggsb");
+    let gdq = gpu.upload(&pd.q_weights).expect("gdq");
+    let gdsb = gpu.upload(&pd.scales_biases).expect("gdsb");
+    let gmlp_gu = gpu
+        .alloc_zeroed::<f32>(m * top_k * inter_gu)
+        .expect("gmlp_gu");
+    WgpuQuantizedMatmulOps
+        .q4_moe_gate_up_swiglu_indexed_into(
+            &gpu,
+            &ga,
+            &gidx,
+            &ggq,
+            &ggsb,
+            &ggq,
+            &ggsb,
+            &gmlp_gu,
+            m,
+            num_experts,
+            top_k,
+            inter_gu,
+            d,
+        )
+        .expect("f32 q4 gu non-mult4");
+    let mut mlp_host: Vec<f32> = (0..m * top_k * 64)
+        .map(|i| ((i * 3 % 13) as f32 - 6.0) * 0.1)
+        .collect();
+    mlp_host[0..64].fill(f32::NAN); // zero weight must skip cleanly with no NaN!
+    let gmlp_nan = gpu.upload(&mlp_host).expect("gmlp64");
+    let gout = gpu.upload(&vec![999.0_f32; m * out_n]).expect("gout");
+    WgpuQuantizedMatmulOps
+        .q4_moe_down_reduce_indexed_into(
+            &gpu,
+            &gmlp_nan,
+            &gidx,
+            &gwts,
+            &gdq,
+            &gdsb,
+            &gout,
+            m,
+            num_experts,
+            top_k,
+            out_n,
+            64,
+            false,
+        )
+        .expect("f32 q4 dr non-mult4");
+    let mut exp = vec![0.0_f32; m * out_n];
+    for row in 0..m {
+        for ks in 0..top_k {
+            let w = wts[row * top_k + ks];
+            if w == 0.0 {
+                continue;
+            }
+            let e = (idx[row * top_k + ks] as usize).min(num_experts - 1);
+            for c in 0..out_n {
+                let mut dot = 0.0_f64;
+                for kk in 0..64 {
+                    dot += f64::from(mlp_host[(row * top_k + ks) * 64 + kk])
+                        * f64::from(dd[(e * out_n + c) * 64 + kk]);
+                }
+                exp[row * out_n + c] += (f64::from(w) * dot) as f32;
+            }
+        }
+    }
+    assert_close(
+        &gpu.download_owned(&gout).expect("dl dr"),
+        &exp,
+        1e-3,
+        "f32_q4_dr_nan_zero_w_non_mult4",
+    );
+
+    // 3. Exact-zero inactive output heads in q_only matmul.
+    let n_heads = 2usize;
+    let q_dim = 128usize;
+    let w_q = quantize_q4_group64_f32(&vec![0.1_f32; q_dim * d], q_dim, d).expect("wq");
+    let gqq = gpu.upload(&w_q.q_weights).expect("gqq");
+    let gqsb = gpu.upload(&w_q.scales_biases).expect("gqsb");
+    let ghw2 = gpu.upload(&[1.0_f32, 0.0, 0.0, 1.0]).expect("ghw2");
+    let go_q = gpu.alloc_zeroed::<f32>(m * q_dim).expect("go_q");
+    WgpuQuantizedMatmulOps
+        .q4_matmul_head_masked_into(
+            &gpu, &ga, &gqq, &gqsb, &ghw2, &go_q, m, q_dim, d, n_heads, 64, true,
+        )
+        .expect("q_only exact zero");
+    let qo_host = gpu.download_owned(&go_q).expect("dl qo");
+    assert!(qo_host[64..128].iter().all(|&v| v == 0.0));
+    assert!(qo_host[128..192].iter().all(|&v| v == 0.0));
+
+    // 4. All-shared MoH num_slots=0 rejects empty dummy gate_w/bias buffers and succeeds with len-1 dummies.
+    let empty_f32 = gpu.upload(&Vec::<f32>::new()).expect("empty");
+    let one_f32 = gpu.upload(&[0.0_f32]).expect("one");
+    let x1 = gpu.upload(&vec![0.5_f32; d]).expect("x1");
+    let out_hw = gpu.alloc_zeroed::<f32>(2).expect("out_hw");
+    let rcfg0 = SparseRouterConfig {
+        rows: 1,
+        hidden: d,
+        num_slots: 0,
+        top_k: 0,
+        score_kind: SparseRouterScoreKind::Softmax,
+        norm_eps: 1e-5,
+        has_pre_norm: false,
+        logit_softcap: None,
+        norm_topk_prob: false,
+        routed_scale: 1.0,
+    };
+    let moh0 = MohHeadExpandConfig {
+        n_heads: 2,
+        n_kv_heads: 2,
+        num_shared_heads: 2,
+        shared_weight_scale: 1.0,
+        route_by_kv_group: false,
+    };
+    assert!(matches!(
+        WgpuSparseRouterOps.moh_router_weights_into(
+            &gpu, &x1, &one_f32, &empty_f32, &one_f32, &out_hw, rcfg0, moh0
+        ),
+        Err(HephaestusError::InvalidConfiguration { .. })
+    ));
+    WgpuSparseRouterOps
+        .moh_router_weights_into(
+            &gpu, &x1, &one_f32, &one_f32, &one_f32, &out_hw, rcfg0, moh0,
+        )
+        .expect("all-shared moh dummy len-1");
+    assert_eq!(
+        gpu.download_owned(&out_hw).expect("dl hw0"),
+        vec![1.0_f32, 1.0_f32]
+    );
+
+    // 5. top_k == 0 && !accumulate clears stale output buffer.
+    let g_stale = gpu.upload(&vec![7.0_f32; out_n]).expect("stale");
+    WgpuQuantizedMatmulOps
+        .q4_moe_down_reduce_indexed_into(
+            &gpu,
+            &gmlp_nan,
+            &gidx,
+            &gwts,
+            &gdq,
+            &gdsb,
+            &g_stale,
+            1,
+            num_experts,
+            0,
+            out_n,
+            64,
+            false,
+        )
+        .expect("top_k=0 clear");
+    assert!(
+        gpu.download_owned(&g_stale)
+            .expect("dl stale")
+            .iter()
+            .all(|&v| v == 0.0)
+    );
+
+    // 6. Broad aliasing checks on sparse_router_topk and moh_router_weights.
+    let g_idx_bad = gpu.alloc_zeroed::<u32>(1).expect("idx_bad");
+    let g_w_bad = gpu.alloc_zeroed::<f32>(1).expect("w_bad");
+    assert!(matches!(
+        WgpuSparseRouterOps.sparse_router_topk_into(
+            &gpu, &x1, &one_f32, &one_f32, &one_f32, &g_idx_bad, &one_f32, rcfg0
+        ),
+        Err(HephaestusError::InvalidConfiguration { .. })
+    ));
+    assert!(matches!(
+        WgpuSparseRouterOps
+            .moh_router_weights_into(&gpu, &x1, &one_f32, &one_f32, &one_f32, &x1, rcfg0, moh0),
+        Err(HephaestusError::InvalidConfiguration { .. })
+    ));
+    let _ = g_w_bad;
+}

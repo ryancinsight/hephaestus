@@ -151,6 +151,10 @@ macro_rules! impl_host_sparse_router {
                     out_weights: &HostBuffer<f32>,
                     cfg: SparseRouterConfig,
                 ) -> Result<()> {
+                    check_alias(
+                        out_weights.aliases(gate_w) || out_weights.aliases(load_balance_bias),
+                        "sparse_router_topk out_weights must not alias gate_w or load_balance_bias",
+                    )?;
                     let xv = x.read().to_vec();
                     let nv = pre_norm_weight.read().to_vec();
                     let gv = gate_w.read().to_vec();
@@ -190,6 +194,10 @@ macro_rules! impl_host_sparse_router {
                     router_cfg: SparseRouterConfig,
                     moh_cfg: MohHeadExpandConfig,
                 ) -> Result<()> {
+                    check_alias(
+                        out_head_weights.aliases(x) || out_head_weights.aliases(pre_norm_weight),
+                        "moh_router_weights output must not alias x or pre_norm_weight",
+                    )?;
                     let xv = x.read().to_vec();
                     let nv = pre_norm_weight.read().to_vec();
                     let gv = gate_w.read().to_vec();
@@ -433,6 +441,10 @@ pub(crate) fn moe_gate_up_swiglu_indexed_host<T: HostLlmFloat>(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    check_alias(
+        out.aliases(a),
+        "moe_gate_up_swiglu output must not alias activation input",
+    )?;
     let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
     let idx_v = expert_indices.read().to_vec();
     let gq = gate_q.read().to_vec();
@@ -474,7 +486,11 @@ pub(crate) fn moe_gate_up_swiglu_indexed_host<T: HostLlmFloat>(
                 let sr = (e * n + col) * gpr;
                 let g = dot_row_q(is_q8, ar, &gq[qr..qr + wpr], &gsb[sr..sr + gpr], k);
                 let u = dot_row_q(is_q8, ar, &uq[qr..qr + wpr], &usb[sr..sr + gpr], k);
-                let silu = g / (1.0 + (-g).exp());
+                let silu = if g < -80.0 {
+                    0.0
+                } else {
+                    g / (1.0 + (-g).exp())
+                };
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     res[(row * top_k + ks) * n + col] = T::from_f32_val((silu * u) as f32);
@@ -502,6 +518,10 @@ pub(crate) fn moe_down_reduce_indexed_host<T: HostLlmFloat>(
     k: usize,
     accumulate: bool,
 ) -> Result<()> {
+    check_alias(
+        out.aliases(mlp_in),
+        "moe_down_reduce output must not alias mlp_in",
+    )?;
     let mlp_v: Vec<f32> = mlp_in.read().iter().map(|&v| v.to_f32_val()).collect();
     let idx_v = expert_indices.read().to_vec();
     let w_v = expert_weights.read().to_vec();
@@ -526,7 +546,13 @@ pub(crate) fn moe_down_reduce_indexed_host<T: HostLlmFloat>(
         n,
         k,
     )?;
-    if m == 0 || top_k == 0 || n == 0 || k == 0 {
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+    if top_k == 0 {
+        if !accumulate {
+            out.write().fill(T::from_f32_val(0.0));
+        }
         return Ok(());
     }
     let (gs, wpu) = if is_q8 {
@@ -577,6 +603,10 @@ pub(crate) fn matmul_head_masked_host<T: HostLlmFloat>(
     d_head: usize,
     mask_output_heads: bool,
 ) -> Result<()> {
+    check_alias(
+        out.aliases(a) || out.aliases(head_weights),
+        "matmul_head_masked output must not alias a or head_weights",
+    )?;
     let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
     let q_v = q_weights.read().to_vec();
     let sb_v = scales_biases.read().to_vec();

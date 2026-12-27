@@ -79,6 +79,9 @@ pub struct HeadMaskedFlashDecodeConfig {
     /// Number of leading KV groups treated as shared/global heads (`<= base.n_kv`).
     pub num_shared_kv_heads: usize,
     /// Optional tighter sliding window applied only to routed KV groups.
+    ///
+    /// When `Some`, must be positive (use `None` to inherit `base.window_size`
+    /// and `base.num_sink_tokens`).
     pub routed_window_size: Option<usize>,
     /// Number of leading sink tokens retained by routed KV groups when `routed_window_size` is set.
     pub routed_sink_tokens: usize,
@@ -212,11 +215,21 @@ fn validate_router_common(
             "sparse_router gate_w length mismatch: expected {expected_gate}, got {gate_w_len}"
         )));
     }
+    if cfg.num_slots == 0 && gate_w_len < 1 {
+        return Err(cfg_err(
+            "sparse_router requires non-empty dummy gate_w buffer when num_slots=0",
+        ));
+    }
     if cfg.num_slots > 0 && bias_len != cfg.num_slots {
         return Err(cfg_err(format!(
             "sparse_router load_balance_bias length mismatch: expected {}, got {bias_len}",
             cfg.num_slots
         )));
+    }
+    if cfg.num_slots == 0 && bias_len < 1 {
+        return Err(cfg_err(
+            "sparse_router requires non-empty dummy load_balance_bias buffer when num_slots=0",
+        ));
     }
     Ok(())
 }
