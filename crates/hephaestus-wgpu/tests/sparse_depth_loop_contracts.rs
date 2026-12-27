@@ -1003,12 +1003,10 @@ fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
     let hw_masked: Vec<f32> = (0..max_rows * n_q)
         .map(|i| hw_pattern[i % hw_pattern.len()])
         .collect();
-    let hw_poison: Vec<f32> = (0..max_rows * n_q)
-        .map(|i| if i % 2 == 0 { 0.0 } else { 99.0 })
-        .collect();
+    let hw_dummy_one = vec![99.0_f32; 1];
     let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
 
-    for d_head in [128usize, 64, 37] {
+    for d_head in [128usize, 64, 37, 256] {
         let q_all = det_vec(max_rows * n_q * d_head, 1.7 + d_head as f32, 0.4);
         let k_cache = det_vec(max_rows * n_kv * kv_stride * d_head, 2.3, 0.3);
         let v_cache = det_vec(max_rows * n_kv * kv_stride * d_head, 3.7, 0.5);
@@ -1028,11 +1026,43 @@ fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
             routed_window_size: Some(6),
             routed_sink_tokens: 1,
         };
+        let hm_cfg_empty = HeadMaskedFlashDecodeConfig {
+            base: FlashDecodeConfig {
+                kv_len: 0,
+                ..hm_cfg.base
+            },
+            ..hm_cfg
+        };
 
-        for (head_masked, hw_data, active_count, label) in [
-            (true, &hw_masked, [3_u32, 1, 1, 0], "masked_non_unit"),
-            (false, &hw_poison, [4_u32, 1, 1, 0], "unmasked_ignores_hw"),
-            (true, &hw_masked, [0_u32, 1, 1, 0], "zero_active_sentinel"),
+        for (head_masked, hw_data, active_count, cfg_use, label) in [
+            (
+                true,
+                &hw_masked,
+                [3_u32, 1, 1, 0],
+                hm_cfg,
+                "masked_non_unit",
+            ),
+            (
+                false,
+                &hw_dummy_one,
+                [4_u32, 1, 1, 0],
+                hm_cfg,
+                "unmasked_dummy_hw1",
+            ),
+            (
+                true,
+                &hw_masked,
+                [0_u32, 1, 1, 0],
+                hm_cfg,
+                "zero_active_sentinel",
+            ),
+            (
+                true,
+                &hw_masked,
+                [2_u32, 1, 1, 0],
+                hm_cfg_empty,
+                "empty_kv_len0",
+            ),
         ] {
             let sentinel = vec![-9.0_f32; max_rows * n_q * d_head];
             let h_q = host.upload(&q_all).unwrap();
@@ -1053,7 +1083,7 @@ fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
                     &h_ac,
                     &h_out,
                     max_rows,
-                    hm_cfg,
+                    cfg_use,
                     head_masked,
                 )
                 .unwrap();
@@ -1077,7 +1107,7 @@ fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
                     &g_ac,
                     &g_out,
                     max_rows,
-                    hm_cfg,
+                    cfg_use,
                     head_masked,
                 )
                 .unwrap();
@@ -1113,7 +1143,7 @@ fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
                         &g_ac,
                         &g_out16,
                         max_rows,
-                        hm_cfg,
+                        cfg_use,
                         head_masked,
                     )
                     .unwrap();
@@ -1131,6 +1161,36 @@ fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
             }
         }
     }
+
+    // Reject d_head > 256 cleanly.
+    let d_bad = 260usize;
+    let bad_cfg = HeadMaskedFlashDecodeConfig {
+        base: FlashDecodeConfig {
+            batch: 1,
+            n_q: 1,
+            n_kv: 1,
+            d_head: d_bad,
+            kv_stride: 1,
+            kv_len: 1,
+            scale: 1.0,
+            window_size: None,
+            num_sink_tokens: 0,
+        },
+        num_shared_kv_heads: 1,
+        routed_window_size: None,
+        routed_sink_tokens: 0,
+    };
+    let zq = gpu.alloc_zeroed::<f32>(d_bad).unwrap();
+    let zi = gpu.upload(&[0_u32]).unwrap();
+    let zac = gpu.upload(&[1_u32, 1, 1, 0]).unwrap();
+    assert!(
+        WgpuRowIndexedDecodeOps
+            .flash_decode_row_indexed_into(
+                &gpu, &zq, &zq, &zq, &zq, &zi, &zac, &zq, 1, bad_cfg, false
+            )
+            .is_err(),
+        "d_head=260 must return Err"
+    );
 }
 
 #[test]
@@ -1141,9 +1201,9 @@ fn sparse_router_mlp_1024x64_and_streaming_parity() {
     let host = HostDevice::new();
     let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
 
-    let cases: &[(usize, usize, usize, usize, usize, &str)] = &[
-        (8, 1024, 64, 8, 2, "cached_1024x64"),
-        (3, 1536, 12, 6, 2, "stream_1536x12_unaligned"),
+    let cases: &[(usize, usize, usize, usize, usize, bool, &str)] = &[
+        (8, 1024, 64, 8, 2, true, "cached_1024x64_grouped"),
+        (3, 1025, 12, 13, 3, false, "stream_1025x12_s13_perhead"),
     ];
     let combos: &[(SparseRouterScoreKind, bool, bool, Option<f32>, f32)] = &[
         (SparseRouterScoreKind::Softmax, true, true, Some(4.0), 0.25),
@@ -1152,7 +1212,7 @@ fn sparse_router_mlp_1024x64_and_streaming_parity() {
         (SparseRouterScoreKind::Sigmoid, false, true, Some(3.0), 0.15),
     ];
 
-    for &(rows, hidden, mlp_hidden, num_slots, top_k, case_name) in cases {
+    for &(rows, hidden, mlp_hidden, num_slots, top_k, route_by_kv_group, case_name) in cases {
         let x = det_vec(rows * hidden, 1.3, 0.6);
         let norm = (0..hidden)
             .map(|i| 0.75 + 0.35 * (i as f32 * 0.19).cos())
@@ -1221,11 +1281,15 @@ fn sparse_router_mlp_1024x64_and_streaming_parity() {
             assert_close(&dl(&gpu, &gw), &exp_w, 1e-4, &format!("{lbl} weights"));
 
             let moh_cfg = MohHeadExpandConfig {
-                n_heads: (2 + num_slots) * 2,
+                n_heads: if route_by_kv_group {
+                    (2 + num_slots) * 2
+                } else {
+                    2 + num_slots
+                },
                 n_kv_heads: 2 + num_slots,
                 num_shared_heads: 2,
-                shared_weight_scale: 1.0,
-                route_by_kv_group: true,
+                shared_weight_scale: 1.25,
+                route_by_kv_group,
             };
             let h_hw = host.alloc_zeroed::<f32>(rows * moh_cfg.n_heads).unwrap();
             HostSparseRouterMlpOps
@@ -1244,8 +1308,41 @@ fn sparse_router_mlp_1024x64_and_streaming_parity() {
             assert_close(&dl(&gpu, &g_hw), &exp_hw, 1e-4, &format!("{lbl} moh_f32"));
 
             if has_f16 {
-                let gx16 = gpu.upload(&f16_vec(&x)).unwrap();
-                let gn16 = gpu.upload(&f16_vec(&norm)).unwrap();
+                let x16 = f16_vec(&x);
+                let norm16 = f16_vec(&norm);
+                let hx16 = host.upload(&x16).unwrap();
+                let hn16 = host.upload(&norm16).unwrap();
+                let hi16_ref = host.alloc_zeroed::<u32>(rows * top_k).unwrap();
+                let hw16_ref = host.alloc_zeroed::<f32>(rows * top_k).unwrap();
+                HostSparseRouterMlpOps
+                    .sparse_router_mlp_topk_into(
+                        &host, &hx16, &hn16, &hw1, &hb1, &hw2, &hb2, &hlb, &hi16_ref, &hw16_ref,
+                        cfg,
+                    )
+                    .unwrap();
+                let exp_idx16 = dl(&host, &hi16_ref);
+                let exp_w16 = dl(&host, &hw16_ref);
+
+                let h_hw16_ref = host.alloc_zeroed::<F16>(rows * moh_cfg.n_heads).unwrap();
+                HostSparseRouterMlpOps
+                    .moh_router_mlp_weights_into(
+                        &host,
+                        &hx16,
+                        &hn16,
+                        &hw1,
+                        &hb1,
+                        &hw2,
+                        &hb2,
+                        &hlb,
+                        &h_hw16_ref,
+                        cfg,
+                        moh_cfg,
+                    )
+                    .unwrap();
+                let exp_hw16 = f32_from_f16(&dl(&host, &h_hw16_ref));
+
+                let gx16 = gpu.upload(&x16).unwrap();
+                let gn16 = gpu.upload(&norm16).unwrap();
                 let gi16 = gpu.alloc_zeroed::<u32>(rows * top_k).unwrap();
                 let gw16 = gpu.alloc_zeroed::<f32>(rows * top_k).unwrap();
                 WgpuSparseRouterMlpOps
@@ -1253,28 +1350,26 @@ fn sparse_router_mlp_1024x64_and_streaming_parity() {
                         &gpu, &gx16, &gn16, &gw1, &gb1, &gw2, &gb2, &glb, &gi16, &gw16, cfg,
                     )
                     .unwrap();
-                // F16 input rounding can swap near-tie slots, so check weight bounds & finiteness;
-                // verify moh_f16 matches host closely when slot indices align.
-                let got_w16 = dl(&gpu, &gw16);
-                assert!(
-                    got_w16.iter().all(|v| v.is_finite()),
-                    "{lbl} f16 topk non-finite"
+                assert_eq!(dl(&gpu, &gi16), exp_idx16, "{lbl} f16_topk_idx");
+                assert_close(
+                    &dl(&gpu, &gw16),
+                    &exp_w16,
+                    1e-3,
+                    &format!("{lbl} f16_topk_w"),
                 );
+
                 let g_hw16 = gpu.alloc_zeroed::<F16>(rows * moh_cfg.n_heads).unwrap();
                 WgpuSparseRouterMlpOps
                     .moh_router_mlp_weights_into(
                         &gpu, &gx16, &gn16, &gw1, &gb1, &gw2, &gb2, &glb, &g_hw16, cfg, moh_cfg,
                     )
                     .unwrap();
-                let got_hw16 = f32_from_f16(&dl(&gpu, &g_hw16));
-                assert!(
-                    got_hw16.iter().all(|v| v.is_finite()),
-                    "{lbl} f16 moh non-finite"
+                assert_close(
+                    &f32_from_f16(&dl(&gpu, &g_hw16)),
+                    &exp_hw16,
+                    5e-3,
+                    &format!("{lbl} f16_moh_w"),
                 );
-                if dl(&gpu, &gi16) == exp_idx {
-                    assert_close(&got_w16, &exp_w, 5e-3, &format!("{lbl} f16_topk_w"));
-                    assert_close(&got_hw16, &exp_hw, 1e-2, &format!("{lbl} f16_moh_w"));
-                }
             }
         }
     }
@@ -1410,6 +1505,8 @@ fn bench_mlp_router_and_row_indexed_fd_m4_max() {
         .unwrap();
         gpu.synchronize().unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        println!("FLASH_DECODE_ROW_INDEXED_F16 (B=8, n_q=16, n_kv=8, d=128, kv=256): {us:.2} us/dispatch");
+        println!(
+            "FLASH_DECODE_ROW_INDEXED_F16 (B=8, n_q=16, n_kv=8, d=128, kv=256): {us:.2} us/dispatch"
+        );
     }
 }

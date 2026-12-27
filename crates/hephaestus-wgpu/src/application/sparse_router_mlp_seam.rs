@@ -48,6 +48,10 @@ struct SparseRouterMlpMeta {
 }
 
 const _: () = assert!(core::mem::size_of::<SparseRouterMlpMeta>() == 80);
+// Workgroup shared memory budget: x_norm_sm (1024*4) + 6*MAX_SLOTS*4 + smem_sg (8*4)
+// + smem_red (8*32*4 portable) + 2 scalars (8) must fit WGSL's 16,384 B minimum.
+const _: () =
+    assert!(1024 * 4 + 6 * SPARSE_ROUTER_MAX_SLOTS * 4 + 8 * 4 + 8 * 32 * 4 + 8 <= 16_384);
 
 fn ensure_f16<T: 'static>(device: &WgpuDevice, op: &str) -> Result<()> {
     if TypeId::of::<T>() == TypeId::of::<F16>()
@@ -74,12 +78,9 @@ fn router_mlp_wgsl<T: DialectScalar<Wgsl>>(
          @group(0) @binding(9) var<storage, read_write> out_weights: array<f32>;"
             .to_owned()
     };
-    let sg_builtin = if use_subgroups && !fixed_32_sg {
-        "\n    @builtin(subgroup_size) sg_size: u32,"
-    } else {
-        ""
-    };
-    let smem_reduce_fn = if use_subgroups && fixed_32_sg {
+    let sg_builtin = "";
+    let use_sg_add = use_subgroups && fixed_32_sg;
+    let smem_reduce_fn = if use_sg_add {
         ""
     } else {
         r"
@@ -104,12 +105,8 @@ fn sg_reduce_sum(val: f32, tid: u32, sg: u32) -> f32 {
 "
     };
     let reduce_expr = |out: &str, inp: &str| -> String {
-        if use_subgroups && fixed_32_sg {
+        if use_sg_add {
             format!("let {out} = subgroupAdd({inp});")
-        } else if use_subgroups {
-            format!(
-                "var {out}: f32 = 0.0;\n    if (sg_size == 32u) {{ {out} = subgroupAdd({inp}); }} else {{ {out} = sg_reduce_sum({inp}, tid, sg); }}"
-            )
         } else {
             format!("let {out} = sg_reduce_sum({inp}, tid, sg);")
         }
@@ -321,8 +318,12 @@ fn main(
                 acc = acc + b2[s];
             }}
             if (params.has_softcap != 0u) {{
-                let ratio = clamp(acc / params.logit_softcap, -20.0, 20.0);
-                acc = params.logit_softcap * tanh(ratio);
+                let ratio = acc / params.logit_softcap;
+                acc = select(
+                    params.logit_softcap * tanh(clamp(ratio, -20.0, 20.0)),
+                    ratio,
+                    ratio != ratio,
+                );
             }}
             logits[s] = acc;
             picked[s] = 0u;
@@ -521,6 +522,17 @@ macro_rules! impl_wgpu_sparse_router_mlp {
                         x.len(), pre_norm_weight.len(), w1.len(), b1.len(), w2.len(), b2.len(),
                         load_balance_bias.len(), out_indices.len(), out_weights.len(), cfg,
                     )?;
+                    if out_weights.aliases(w1)
+                        || out_weights.aliases(b1)
+                        || out_weights.aliases(w2)
+                        || out_weights.aliases(b2)
+                        || out_weights.aliases(load_balance_bias)
+                    {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "sparse_router_mlp_topk out_weights aliases an input buffer"
+                                .to_owned(),
+                        });
+                    }
                     if cfg.base.rows == 0 || cfg.base.top_k == 0 {
                         return Ok(());
                     }
@@ -597,6 +609,12 @@ macro_rules! impl_wgpu_sparse_router_mlp {
                         x.len(), pre_norm_weight.len(), w1.len(), b1.len(), w2.len(), b2.len(),
                         load_balance_bias.len(), out_head_weights.len(), cfg, moh_cfg,
                     )?;
+                    if out_head_weights.aliases(x) || out_head_weights.aliases(pre_norm_weight) {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "moh_router_mlp_weights out_head_weights aliases an input buffer"
+                                .to_owned(),
+                        });
+                    }
                     if cfg.base.rows == 0 {
                         return Ok(());
                     }
@@ -661,38 +679,66 @@ mod shader_compile_tests {
         let mut limits = WgpuDevice::default_device_limits();
         limits.max_storage_buffers_per_shader_stage = Some(10);
         limits.max_buffers_and_acceleration_structures_per_shader_stage = Some(11);
-        let Ok(dev) = WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
-            "hephaestus-mlp-compile-test",
-            DevicePreference::HighPerformance,
-            &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
-            limits,
-        ) else {
+        let Ok(dev) =
+            WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
+                "hephaestus-mlp-compile-test",
+                DevicePreference::HighPerformance,
+                &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
+                limits,
+            )
+        else {
             return;
         };
-        if !dev.supports_device_feature(DeviceFeature::Subgroups) {
-            return;
-        }
+        let has_f16 = dev.supports_device_feature(DeviceFeature::ShaderF16);
         let fixed = dev.has_fixed_32_subgroups();
-        let mode = if fixed { 2 } else { 1 };
+        let has_sg = dev.supports_device_feature(DeviceFeature::Subgroups);
         let bgl_t = dev.dynamic_bind_group_layout(DynamicLayoutKind::SparseRouterMlpTopK);
         let bgl_m = dev.dynamic_bind_group_layout(DynamicLayoutKind::MohRouterMlpWeights);
-        try_cached_pipeline_with_layout(
-            &dev,
-            (TypeId::of::<SparseRouterMlpTopKKernel>(), TypeId::of::<f32>(), mode),
-            "test-mlp-topk-f32",
-            bgl_t,
-            || router_mlp_wgsl::<f32>(false, true, fixed),
-        )
-        .expect("f32 mlp topk subgroup shader must compile cleanly");
-        if dev.supports_device_feature(DeviceFeature::ShaderF16) {
-            try_cached_pipeline_with_layout(
-                &dev,
-                (TypeId::of::<MohRouterMlpWeightsKernel>(), TypeId::of::<F16>(), mode),
-                "test-mlp-moh-f16",
-                bgl_m,
-                || router_mlp_wgsl::<F16>(true, true, fixed),
-            )
-            .expect("f16 mlp moh subgroup shader must compile cleanly");
+        let mut modes = vec![(0u32, false, false)];
+        if has_sg {
+            modes.push((1, true, false));
+            if fixed {
+                modes.push((2, true, true));
+            }
+        }
+        for (mode, use_sg, fixed_sg) in modes {
+            for (expand_moh, bgl, marker, name) in [
+                (
+                    false,
+                    bgl_t,
+                    TypeId::of::<SparseRouterMlpTopKKernel>(),
+                    "topk",
+                ),
+                (
+                    true,
+                    bgl_m,
+                    TypeId::of::<MohRouterMlpWeightsKernel>(),
+                    "moh",
+                ),
+            ] {
+                try_cached_pipeline_with_layout(
+                    &dev,
+                    (marker, TypeId::of::<f32>(), mode),
+                    "test-mlp-f32",
+                    bgl,
+                    || router_mlp_wgsl::<f32>(expand_moh, use_sg, fixed_sg),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("f32 mlp {name} mode={mode} shader failed to compile: {e}")
+                });
+                if has_f16 {
+                    try_cached_pipeline_with_layout(
+                        &dev,
+                        (marker, TypeId::of::<F16>(), mode),
+                        "test-mlp-f16",
+                        bgl,
+                        || router_mlp_wgsl::<F16>(expand_moh, use_sg, fixed_sg),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("f16 mlp {name} mode={mode} shader failed to compile: {e}")
+                    });
+                }
+            }
         }
     }
 }

@@ -838,30 +838,67 @@ mod shader_compile_tests {
         let mut limits = WgpuDevice::default_device_limits();
         limits.max_storage_buffers_per_shader_stage = Some(10);
         limits.max_buffers_and_acceleration_structures_per_shader_stage = Some(11);
-        let Ok(dev) = WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
-            "hephaestus-ri-compile-test",
-            DevicePreference::HighPerformance,
-            &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
-            limits,
-        ) else {
+        let Ok(dev) =
+            WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
+                "hephaestus-ri-compile-test",
+                DevicePreference::HighPerformance,
+                &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
+                limits,
+            )
+        else {
             return;
         };
+        let bgl = dev.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeTwoTier);
+        let has_f16 = dev.supports_device_feature(DeviceFeature::ShaderF16);
+        try_cached_pipeline_with_layout(
+            &dev,
+            (
+                TypeId::of::<FlashDecodeRowIndexedKernel>(),
+                TypeId::of::<f32>(),
+                0,
+            ),
+            "test-ri-scalar-f32",
+            bgl,
+            flash_decode_row_indexed_shader::<f32>,
+        )
+        .expect("f32 row-indexed scalar shader must compile cleanly");
+        if has_f16 {
+            try_cached_pipeline_with_layout(
+                &dev,
+                (
+                    TypeId::of::<FlashDecodeRowIndexedKernel>(),
+                    TypeId::of::<F16>(),
+                    0,
+                ),
+                "test-ri-scalar-f16",
+                bgl,
+                flash_decode_row_indexed_shader::<F16>,
+            )
+            .expect("f16 row-indexed scalar shader must compile cleanly");
+        }
         if !supports_fixed_32_subgroups(&dev) {
             return;
         }
-        let bgl = dev.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeTwoTier);
         try_cached_pipeline_with_layout(
             &dev,
-            (TypeId::of::<FlashDecodeRowIndexedKernel>(), TypeId::of::<f32>(), 1),
+            (
+                TypeId::of::<FlashDecodeRowIndexedKernel>(),
+                TypeId::of::<f32>(),
+                1,
+            ),
             "test-ri-vec4-f32",
             bgl,
             flash_decode_row_indexed_vec4_shader::<f32>,
         )
         .expect("f32 row-indexed vec4 shader must compile cleanly");
-        if dev.supports_device_feature(DeviceFeature::ShaderF16) {
+        if has_f16 {
             try_cached_pipeline_with_layout(
                 &dev,
-                (TypeId::of::<FlashDecodeRowIndexedKernel>(), TypeId::of::<F16>(), 1),
+                (
+                    TypeId::of::<FlashDecodeRowIndexedKernel>(),
+                    TypeId::of::<F16>(),
+                    1,
+                ),
                 "test-ri-vec4-f16",
                 bgl,
                 flash_decode_row_indexed_vec4_shader::<F16>,

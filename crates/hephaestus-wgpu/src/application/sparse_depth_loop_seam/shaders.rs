@@ -421,7 +421,10 @@ fn main(
     let d4 = params.d_head >> 2u;
     let lane_ok = tid < d4;
     let qo_base = (i * params.n_q + h) * d4;
-    let hw = select(1.0, f32(head_weights[i * params.n_q + h]), params.head_masked != 0u);
+    var hw: f32 = 1.0;
+    if (params.head_masked != 0u) {{
+        hw = f32(head_weights[i * params.n_q + h]);
+    }}
     let is_masked_zero = (params.head_masked != 0u) && (hw == 0.0);
     let skip_kv = !b_valid || is_masked_zero;
 
@@ -563,7 +566,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let b_valid = b < params.batch;
     let safe_b = select(0u, b, b_valid);
     let out_base = (i * params.n_q + h) * params.d_head;
-    let hw = select(1.0, f32(head_weights[i * params.n_q + h]), params.head_masked != 0u);
+    var hw: f32 = 1.0;
+    if (params.head_masked != 0u) {{
+        hw = f32(head_weights[i * params.n_q + h]);
+    }}
     let is_masked_zero = (params.head_masked != 0u) && (hw == 0.0);
     let skip_kv = !b_valid || is_masked_zero;
     let n_rep = params.n_q / params.n_kv;
@@ -587,17 +593,18 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     var bad_score: bool = false;
     var m_cur: f32 = 0.0;
     var l_cur: f32 = 0.0;
-    let kv_loop_len = select(params.kv_len, 0u, skip_kv);
-    for (var ki: u32 = 0u; ki < kv_loop_len; ki = ki + 1u) {{
+    for (var ki: u32 = 0u; ki < params.kv_len; ki = ki + 1u) {{
         if (!is_visible(ki, params.kv_len, has_win, win, sink)) {{
             continue;
         }}
         let k_off = kv_base + ki * params.d_head;
         var partial: f32 = 0.0;
-        for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-            let c = lid.x + t * 64u;
-            if (c < params.d_head) {{
-                partial = fma(q_vals[t], f32(k_cache[k_off + c]), partial);
+        if (!skip_kv) {{
+            for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                let c = lid.x + t * 64u;
+                if (c < params.d_head) {{
+                    partial = fma(q_vals[t], f32(k_cache[k_off + c]), partial);
+                }}
             }}
         }}
         smem_dot[lid.x] = partial;
@@ -614,31 +621,33 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         workgroupBarrier();
         let s = (smem_dot[0] + smem_dot[1]) * params.scale;
         workgroupBarrier();
-        if (!(s == s) || abs(s) > 3.4e38) {{
-            bad_score = true;
-        }} else if (!bad_score) {{
-            if (!has_any) {{
-                m_cur = s;
-                l_cur = 1.0;
-                for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-                    let c = lid.x + t * 64u;
-                    if (c < params.d_head) {{
-                        acc_vals[t] = f32(v_cache[k_off + c]);
+        if (!skip_kv) {{
+            if (!(s == s) || abs(s) > 3.4e38) {{
+                bad_score = true;
+            }} else if (!bad_score) {{
+                if (!has_any) {{
+                    m_cur = s;
+                    l_cur = 1.0;
+                    for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                        let c = lid.x + t * 64u;
+                        if (c < params.d_head) {{
+                            acc_vals[t] = f32(v_cache[k_off + c]);
+                        }}
                     }}
-                }}
-                has_any = true;
-            }} else {{
-                let m_new = max(m_cur, s);
-                let alpha = exp(m_cur - m_new);
-                let p = exp(s - m_new);
-                l_cur = l_cur * alpha + p;
-                for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-                    let c = lid.x + t * 64u;
-                    if (c < params.d_head) {{
-                        acc_vals[t] = acc_vals[t] * alpha + p * f32(v_cache[k_off + c]);
+                    has_any = true;
+                }} else {{
+                    let m_new = max(m_cur, s);
+                    let alpha = exp(m_cur - m_new);
+                    let p = exp(s - m_new);
+                    l_cur = l_cur * alpha + p;
+                    for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                        let c = lid.x + t * 64u;
+                        if (c < params.d_head) {{
+                            acc_vals[t] = acc_vals[t] * alpha + p * f32(v_cache[k_off + c]);
+                        }}
                     }}
+                    m_cur = m_new;
                 }}
-                m_cur = m_new;
             }}
         }}
     }}
