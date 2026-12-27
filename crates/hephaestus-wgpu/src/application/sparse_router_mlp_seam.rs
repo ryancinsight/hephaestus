@@ -421,6 +421,26 @@ fn router_mlp_pipeline<T: DialectScalar<Wgsl>>(
     )
 }
 
+fn ensure_no_alias(outs: &[&wgpu::Buffer], inputs: &[&wgpu::Buffer], op: &str) -> Result<()> {
+    for (i, &o) in outs.iter().enumerate() {
+        for &inp in inputs {
+            if o == inp {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!("{op} output must not alias an input buffer"),
+                });
+            }
+        }
+        for &other in &outs[i + 1..] {
+            if o == other {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!("{op} output buffers must not alias each other"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_mlp_grid_and_bindings(
     device: &WgpuDevice,
     rows: usize,
@@ -522,17 +542,19 @@ macro_rules! impl_wgpu_sparse_router_mlp {
                         x.len(), pre_norm_weight.len(), w1.len(), b1.len(), w2.len(), b2.len(),
                         load_balance_bias.len(), out_indices.len(), out_weights.len(), cfg,
                     )?;
-                    if out_weights.aliases(w1)
-                        || out_weights.aliases(b1)
-                        || out_weights.aliases(w2)
-                        || out_weights.aliases(b2)
-                        || out_weights.aliases(load_balance_bias)
-                    {
-                        return Err(HephaestusError::InvalidConfiguration {
-                            message: "sparse_router_mlp_topk out_weights aliases an input buffer"
-                                .to_owned(),
-                        });
-                    }
+                    ensure_no_alias(
+                        &[out_indices.raw(), out_weights.raw()],
+                        &[
+                            x.raw(),
+                            pre_norm_weight.raw(),
+                            w1.raw(),
+                            b1.raw(),
+                            w2.raw(),
+                            b2.raw(),
+                            load_balance_bias.raw(),
+                        ],
+                        "sparse_router_mlp_topk",
+                    )?;
                     if cfg.base.rows == 0 || cfg.base.top_k == 0 {
                         return Ok(());
                     }
@@ -609,12 +631,19 @@ macro_rules! impl_wgpu_sparse_router_mlp {
                         x.len(), pre_norm_weight.len(), w1.len(), b1.len(), w2.len(), b2.len(),
                         load_balance_bias.len(), out_head_weights.len(), cfg, moh_cfg,
                     )?;
-                    if out_head_weights.aliases(x) || out_head_weights.aliases(pre_norm_weight) {
-                        return Err(HephaestusError::InvalidConfiguration {
-                            message: "moh_router_mlp_weights out_head_weights aliases an input buffer"
-                                .to_owned(),
-                        });
-                    }
+                    ensure_no_alias(
+                        &[out_head_weights.raw()],
+                        &[
+                            x.raw(),
+                            pre_norm_weight.raw(),
+                            w1.raw(),
+                            b1.raw(),
+                            w2.raw(),
+                            b2.raw(),
+                            load_balance_bias.raw(),
+                        ],
+                        "moh_router_mlp_weights",
+                    )?;
                     if cfg.base.rows == 0 {
                         return Ok(());
                     }
