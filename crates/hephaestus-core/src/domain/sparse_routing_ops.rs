@@ -423,6 +423,7 @@ pub fn validate_head_masked_flash_decode_multi_query_config(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_moe_common(
     group_size: usize,
     weights_per_u32: usize,

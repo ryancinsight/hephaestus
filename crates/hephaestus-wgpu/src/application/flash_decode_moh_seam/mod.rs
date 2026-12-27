@@ -146,6 +146,42 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
     let num_splits = choose_num_splits(max_vis, b.saturating_mul(cfg.base.n_q));
     let is_split = num_splits > 1;
     let split_len = max_vis.div_ceil(num_splits);
+    let limits = device.limits();
+    if limits.max_storage_buffers_per_shader_stage < 5 {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "flash_decode_head_masked requires 5 storage buffers per stage, device limit is {}",
+                limits.max_storage_buffers_per_shader_stage
+            ),
+        });
+    }
+    let max_bind = limits.max_storage_buffer_binding_size;
+    for sz in [
+        q.raw().size(),
+        k.raw().size(),
+        v.raw().size(),
+        out.raw().size(),
+        head_weights.raw().size(),
+    ] {
+        if sz > max_bind {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "flash_decode_head_masked buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
+                ),
+            });
+        }
+    }
+    let max_wg = limits.max_compute_workgroups_per_dimension;
+    let wg_y = to_u32(cfg.base.n_q, "moh_fd wg_y")?;
+    let wg_z = to_u32(b, "moh_fd wg_z")?;
+    let wg_x_chk = to_u32(num_splits, "moh_fd wg_x")?;
+    if wg_x_chk > max_wg || wg_y > max_wg || wg_z > max_wg {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "flash_decode_head_masked grid ({wg_x_chk}, {wg_y}, {wg_z}) exceeds max_compute_workgroups_per_dimension={max_wg}"
+            ),
+        });
+    }
     let meta = build_meta(cfg, 1, num_splits, split_len)?;
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePaged);
     let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
@@ -200,43 +236,6 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
             || moh_fd_single_scalar_shader::<T>(d_cap, is_split),
         )
     };
-
-    let limits = device.limits();
-    if limits.max_storage_buffers_per_shader_stage < 5 {
-        return Err(HephaestusError::Unsupported {
-            message: format!(
-                "flash_decode_head_masked requires 5 storage buffers per stage, device limit is {}",
-                limits.max_storage_buffers_per_shader_stage
-            ),
-        });
-    }
-    let max_bind = limits.max_storage_buffer_binding_size;
-    for sz in [
-        q.raw().size(),
-        k.raw().size(),
-        v.raw().size(),
-        out.raw().size(),
-        head_weights.raw().size(),
-    ] {
-        if sz > max_bind {
-            return Err(HephaestusError::InvalidConfiguration {
-                message: format!(
-                    "flash_decode_head_masked buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
-                ),
-            });
-        }
-    }
-    let max_wg = limits.max_compute_workgroups_per_dimension;
-    let wg_y = to_u32(cfg.base.n_q, "moh_fd wg_y")?;
-    let wg_z = to_u32(b, "moh_fd wg_z")?;
-    let wg_x_chk = to_u32(num_splits, "moh_fd wg_x")?;
-    if wg_x_chk > max_wg || wg_y > max_wg || wg_z > max_wg {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!(
-                "flash_decode_head_masked grid ({wg_x_chk}, {wg_y}, {wg_z}) exceeds max_compute_workgroups_per_dimension={max_wg}"
-            ),
-        });
-    }
 
     if !is_split {
         let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
@@ -399,6 +398,42 @@ pub(crate) fn dispatch_flash_decode_multi_query_head_masked<T: DialectScalar<Wgs
     {
         return Ok(());
     }
+    let limits = device.limits();
+    if limits.max_storage_buffers_per_shader_stage < 5 {
+        return Err(HephaestusError::Unsupported {
+            message: format!(
+                "flash_decode_multi_query_head_masked requires 5 storage buffers per stage, device limit is {}",
+                limits.max_storage_buffers_per_shader_stage
+            ),
+        });
+    }
+    let max_bind = limits.max_storage_buffer_binding_size;
+    for sz in [
+        q.raw().size(),
+        k.raw().size(),
+        v.raw().size(),
+        out.raw().size(),
+        head_weights.raw().size(),
+    ] {
+        if sz > max_bind {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "flash_decode_multi_query_head_masked buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
+                ),
+            });
+        }
+    }
+    let max_wg = limits.max_compute_workgroups_per_dimension;
+    let wg_x = to_u32(seq_q, "moh_fd_mq wg_x")?;
+    let wg_y = to_u32(cfg.base.n_q, "moh_fd_mq wg_y")?;
+    let wg_z = to_u32(cfg.base.batch, "moh_fd_mq wg_z")?;
+    if wg_x > max_wg || wg_y > max_wg || wg_z > max_wg {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!(
+                "flash_decode_multi_query_head_masked grid ({wg_x}, {wg_y}, {wg_z}) exceeds max_compute_workgroups_per_dimension={max_wg}"
+            ),
+        });
+    }
     let meta = build_meta(cfg, seq_q, 1, 0)?;
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePaged);
     let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
@@ -461,42 +496,6 @@ pub(crate) fn dispatch_flash_decode_multi_query_head_masked<T: DialectScalar<Wgs
         ],
         cacheable,
     );
-    let limits = device.limits();
-    if limits.max_storage_buffers_per_shader_stage < 5 {
-        return Err(HephaestusError::Unsupported {
-            message: format!(
-                "flash_decode_multi_query_head_masked requires 5 storage buffers per stage, device limit is {}",
-                limits.max_storage_buffers_per_shader_stage
-            ),
-        });
-    }
-    let max_bind = limits.max_storage_buffer_binding_size;
-    for sz in [
-        q.raw().size(),
-        k.raw().size(),
-        v.raw().size(),
-        out.raw().size(),
-        head_weights.raw().size(),
-    ] {
-        if sz > max_bind {
-            return Err(HephaestusError::InvalidConfiguration {
-                message: format!(
-                    "flash_decode_multi_query_head_masked buffer ({sz} bytes) exceeds max_storage_buffer_binding_size ({max_bind} bytes)"
-                ),
-            });
-        }
-    }
-    let max_wg = limits.max_compute_workgroups_per_dimension;
-    let wg_x = to_u32(seq_q, "moh_fd_mq wg_x")?;
-    let wg_y = to_u32(cfg.base.n_q, "moh_fd_mq wg_y")?;
-    let wg_z = to_u32(cfg.base.batch, "moh_fd_mq wg_z")?;
-    if wg_x > max_wg || wg_y > max_wg || wg_z > max_wg {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!(
-                "flash_decode_multi_query_head_masked grid ({wg_x}, {wg_y}, {wg_z}) exceeds max_compute_workgroups_per_dimension={max_wg}"
-            ),
-        });
-    }
     device.submit_pass_or_batch_retained(
         "hephaestus-moh-fd-mq",
         u_binding.into_retained(),

@@ -368,7 +368,7 @@ fn sparse_router_topk_and_moh_match_ref_f32_and_f16() {
     let gx = gpu.upload(&vec![1e4_f32; 64]).expect("big_x");
     let gn = gpu.upload(&vec![1.0_f32; 64]).expect("big_n");
     let gg = gpu.upload(&vec![1.0_f32; 4 * 64]).expect("big_g");
-    let gb = gpu.upload(&vec![0.0_f32; 4]).expect("big_b");
+    let gb = gpu.upload(&[0.0_f32; 4]).expect("big_b");
     let gi = gpu.alloc_zeroed::<u32>(2).expect("gi");
     let gw = gpu.alloc_zeroed::<f32>(2).expect("gw");
     WgpuSparseRouterOps
@@ -1018,6 +1018,28 @@ fn sparse_routing_edge_cases_f32_non_mult4_zero_weight_and_window_inherit() {
             d,
         )
         .expect("f32 q4 gu non-mult4");
+    let dg = dequantize_q4_group64_f32(&pg.q_weights, &pg.scales_biases, num_experts * inter_gu, d)
+        .expect("dg");
+    let mut exp_gu = vec![0.0_f32; m * top_k * inter_gu];
+    for row in 0..m {
+        for ks in 0..top_k {
+            let e = (idx[row * top_k + ks] as usize).min(num_experts - 1);
+            for c in 0..inter_gu {
+                let mut dot = 0.0_f64;
+                for kk in 0..d {
+                    dot += f64::from(a[row * d + kk]) * f64::from(dg[(e * inter_gu + c) * d + kk]);
+                }
+                let silu = dot / (1.0 + (-dot).exp());
+                exp_gu[(row * top_k + ks) * inter_gu + c] = (silu * dot) as f32;
+            }
+        }
+    }
+    assert_close(
+        &gpu.download_owned(&gmlp_gu).expect("dl gmlp_gu"),
+        &exp_gu,
+        1e-3,
+        "f32_q4_gu_clamped_non_mult4",
+    );
     let mut mlp_host: Vec<f32> = (0..m * top_k * 64)
         .map(|i| ((i * 3 % 13) as f32 - 6.0) * 0.1)
         .collect();
@@ -1149,19 +1171,57 @@ fn sparse_routing_edge_cases_f32_non_mult4_zero_weight_and_window_inherit() {
             .all(|&v| v == 0.0)
     );
 
-    // 6. Broad aliasing checks on sparse_router_topk and moh_router_weights.
-    let g_idx_bad = gpu.alloc_zeroed::<u32>(1).expect("idx_bad");
-    let g_w_bad = gpu.alloc_zeroed::<f32>(1).expect("w_bad");
-    assert!(matches!(
-        WgpuSparseRouterOps.sparse_router_topk_into(
-            &gpu, &x1, &one_f32, &one_f32, &one_f32, &g_idx_bad, &one_f32, rcfg0
-        ),
-        Err(HephaestusError::InvalidConfiguration { .. })
-    ));
-    assert!(matches!(
-        WgpuSparseRouterOps
-            .moh_router_weights_into(&gpu, &x1, &one_f32, &one_f32, &one_f32, &x1, rcfg0, moh0),
-        Err(HephaestusError::InvalidConfiguration { .. })
-    ));
-    let _ = g_w_bad;
+    // 6. Broad aliasing checks on sparse_router_topk and moh_router_weights (matching shapes!).
+    let rcfg_alias = SparseRouterConfig {
+        rows: 1,
+        hidden: d,
+        num_slots: 2,
+        top_k: 2,
+        score_kind: SparseRouterScoreKind::Softmax,
+        norm_eps: 1e-5,
+        has_pre_norm: false,
+        logit_softcap: None,
+        norm_topk_prob: false,
+        routed_scale: 1.0,
+    };
+    let g_alias_w = gpu.upload(&vec![0.1_f32; 2 * d]).expect("alias_w");
+    let g_alias_b = gpu.upload(&[0.0_f32; 2]).expect("alias_b");
+    let g_idx_bad = gpu.alloc_zeroed::<u32>(2).expect("idx_bad");
+    let e_router = WgpuSparseRouterOps
+        .sparse_router_topk_into(
+            &gpu, &x1, &one_f32, &g_alias_w, &g_alias_b, &g_idx_bad, &g_alias_b, rcfg_alias,
+        )
+        .expect_err("router alias");
+    assert!(
+        e_router.to_string().contains("alias"),
+        "expected alias error, got: {e_router}"
+    );
+    let moh_alias = MohHeadExpandConfig {
+        n_heads: d,
+        n_kv_heads: d,
+        num_shared_heads: d,
+        shared_weight_scale: 1.0,
+        route_by_kv_group: false,
+    };
+    let rcfg_moh_alias = SparseRouterConfig {
+        num_slots: 0,
+        top_k: 0,
+        ..rcfg_alias
+    };
+    let e_moh = WgpuSparseRouterOps
+        .moh_router_weights_into(
+            &gpu,
+            &x1,
+            &one_f32,
+            &one_f32,
+            &one_f32,
+            &x1,
+            rcfg_moh_alias,
+            moh_alias,
+        )
+        .expect_err("moh alias");
+    assert!(
+        e_moh.to_string().contains("alias"),
+        "expected alias error, got: {e_moh}"
+    );
 }

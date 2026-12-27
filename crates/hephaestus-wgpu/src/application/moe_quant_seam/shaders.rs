@@ -126,6 +126,7 @@ const WGSL_META: &str = r"struct MoeQuantMeta {
 }
 ";
 
+#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn moe_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     is_q8: bool,
     is_f16: bool,
@@ -193,6 +194,7 @@ fn main(
     )
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn moe_down_reduce_shader<T: DialectScalar<Wgsl>>(
     is_q8: bool,
     is_f16: bool,
@@ -265,6 +267,7 @@ fn main(
     )
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn matmul_head_masked_shader<T: DialectScalar<Wgsl>>(
     is_q8: bool,
     is_f16: bool,

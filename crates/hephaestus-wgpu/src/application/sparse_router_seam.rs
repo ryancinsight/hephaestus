@@ -69,7 +69,9 @@ fn router_common_wgsl<T: DialectScalar<Wgsl>>(
     } else {
         ""
     };
-    let smem_reduce_fn = if !(use_subgroups && fixed_32_sg) {
+    let smem_reduce_fn = if use_subgroups && fixed_32_sg {
+        ""
+    } else {
         r"
 var<workgroup> smem_red: array<f32, 32>;
 fn wg_reduce_sum(val: f32, tid: u32) -> f32 {
@@ -90,8 +92,6 @@ fn wg_reduce_sum(val: f32, tid: u32) -> f32 {
     return total;
 }
 "
-    } else {
-        ""
     };
     let reduce_call = if use_subgroups && fixed_32_sg {
         "let sq_sum = subgroupAdd(local_sq);"
@@ -238,7 +238,8 @@ fn main(
             }}
             var sum_e: f32 = 0.0;
             for (var s: u32 = 0u; s < params.num_slots; s = s + 1u) {{
-                let e = select(exp(clamp(logits_sm[s] - max_l, -88.0, 0.0)), 0.0, !has_max || max_l == -3.402823466e38);
+                let diff = logits_sm[s] - max_l;
+                let e = select(exp(clamp(diff, -88.0, 0.0)), 0.0, !has_max || (max_l - max_l != 0.0) || (diff != diff));
                 probs_sm[s] = e;
                 sum_e = sum_e + e;
             }}
