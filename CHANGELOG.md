@@ -16,6 +16,16 @@
 - [patch] wgpu, metal: `ErfOp` keeps its relative accuracy near zero. The rendering cancelled there: 1.7% off at 1e-5 and exactly 0 at 1e-7. Below 0.5 it is now an odd polynomial within 1.7e-7; from 0.5 up its values are unchanged. The WGSL spelling reports `SUPPORTS_F64 = false`, since both arms are f32-graded (#604).
 - [patch] wgpu, metal, cuda, rocm: `J0Op` and `J1Op` use the right Hankel coefficients for arguments of 8 and above. Nine were wrong, eight of them by a factor of 10 or 100, for errors up to 7e-6 and a jump at 8. In binary64 the arm is now within 4e-11 (#603).
 
+## [0.49.0] - 2026-12-26
+
+`hephaestus-core` 0.49.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.47.0, `hephaestus-host` 0.46.0.
+
+### Added
+
+- [minor] Add `SparseRouterOps` (`SparseRouterScoreKind`, `SparseRouterConfig`, `MohHeadExpandConfig`, `HeadMaskedFlashDecodeConfig`, `sparse_router_topk_into`, `moh_router_weights_into`) with fused GPU top-K gating, clamped `tanh` softcap, deterministic lower-index tie-breaking, and MoH head-weight expansion across `hephaestus-core`, `hephaestus-host`, `hephaestus-wgpu`, and `hephaestus-metal`.
+- [minor] Add zero-KV-bandwidth head-masked SparseMoH Flash-Decoding (`FlashAttentionDecodeOps::{flash_decode_head_masked_into, flash_decode_multi_query_head_masked_into}`) with optional head-tiered `routed_window_size` / `routed_sink_tokens` and Split-K merge reuse (`o_total * hw` scaling in stage 1).
+- [minor] Add indexed quantized sparse MoE and head-masked quantized matmul methods (`QuantizedMatmulOps::{q4,q8}_moe_gate_up_swiglu_indexed_into`, `{q4,q8}_moe_down_reduce_indexed_into`, `{q4,q8}_matmul_head_masked_into`) with `DynRo4Rw`, `DynRo4Rw2`, and `DynRo6Rw` `BindGroupCache` canonical layouts.
+
 ## [0.48.0] - 2026-12-25
 
 `hephaestus-core` 0.48.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.46.0, `hephaestus-host` 0.45.0.

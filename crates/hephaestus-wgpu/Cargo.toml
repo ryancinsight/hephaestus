@@ -1,7 +1,7 @@
 [package]
 name = "hephaestus-wgpu"
 autotests = false
-version = "0.46.0"
+version = "0.47.0"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -99,6 +99,10 @@ path = "tests/canary.rs"
 [[test]]
 name = "q4_and_fused_llm_contracts"
 path = "tests/q4_and_fused_llm_contracts.rs"
+
+[[test]]
+name = "sparse_routing_contracts"
+path = "tests/sparse_routing_contracts.rs"
 
 [lints]
 workspace = true

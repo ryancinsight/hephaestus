@@ -46,6 +46,8 @@ pub mod dot_seam;
 pub mod elementwise_seam;
 /// Device-neutral embedding-table gather seam implementation.
 pub mod embedding_seam;
+/// Head-masked SparseMoH Flash-Decoding seam helpers.
+pub(crate) mod flash_decode_moh_seam;
 /// Device-neutral fused Split-K Flash-Decoding seam implementation.
 pub mod flash_decode_seam;
 /// Device-neutral full-reduction seam implementation.
@@ -65,6 +67,8 @@ pub mod llm_seam;
 pub mod loss;
 /// Device-neutral n-D masked-fill seam.
 pub mod masked_fill_seam;
+/// Indexed quantized sparse MoE and head-masked quantized matmul seam helpers.
+pub(crate) mod moe_quant_seam;
 /// Device-neutral nonzero-coordinate seam implementation.
 pub mod nonzero_seam;
 /// Device-neutral n-D padding seam.
@@ -96,6 +100,8 @@ pub mod sort_seam;
 #[cfg(feature = "sparse")]
 /// GPU Compressed Sparse Row (CSR) sparse matrix operations.
 pub mod sparse;
+/// Device-neutral fused GPU sparse router and MoH head-weight seam implementation.
+pub mod sparse_router_seam;
 /// Device-neutral n-D splitting seam implementation.
 pub mod split_seam;
 /// Device-neutral n-D stacking seam implementation.

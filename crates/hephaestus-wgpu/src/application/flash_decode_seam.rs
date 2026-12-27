@@ -16,9 +16,10 @@ use std::fmt::Write as _;
 use eunomia::{F16, Pod, Zeroable};
 use hephaestus_core::{
     DeviceBuffer, DeviceFeature, DialectScalar, FlashAttentionDecodeOps, FlashDecodeConfig,
-    HephaestusError, QuestSelectConfig, Result, Wgsl, validate_flash_decode_config,
-    validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
-    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    HeadMaskedFlashDecodeConfig, HephaestusError, QuestSelectConfig, Result, Wgsl,
+    validate_flash_decode_config, validate_flash_decode_multi_query_config,
+    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
+    validate_flash_decode_two_tier_config,
 };
 
 use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
@@ -36,28 +37,28 @@ const SPLIT_K_MAX_SPLITS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct FlashDecodeMeta {
-    n_q: u32,
-    n_kv: u32,
-    d_head: u32,
-    kv_stride: u32,
-    sink_end: u32,
-    win_start: u32,
-    total_visible: u32,
-    num_splits: u32,
-    split_len: u32,
-    blocks_per_head: u32,
-    block_size: u32,
-    scale: f32,
-    kv1_len: u32,
-    kv2_stride: u32,
-    split_offset: u32,
-    _pad: u32,
+pub(crate) struct FlashDecodeMeta {
+    pub(crate) n_q: u32,
+    pub(crate) n_kv: u32,
+    pub(crate) d_head: u32,
+    pub(crate) kv_stride: u32,
+    pub(crate) sink_end: u32,
+    pub(crate) win_start: u32,
+    pub(crate) total_visible: u32,
+    pub(crate) num_splits: u32,
+    pub(crate) split_len: u32,
+    pub(crate) blocks_per_head: u32,
+    pub(crate) block_size: u32,
+    pub(crate) scale: f32,
+    pub(crate) kv1_len: u32,
+    pub(crate) kv2_stride: u32,
+    pub(crate) split_offset: u32,
+    pub(crate) _pad: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<FlashDecodeMeta>() == 64);
 
-const WGSL_FLASH_DECODE_META: &str = r"struct FlashDecodeMeta {
+pub(crate) const WGSL_FLASH_DECODE_META: &str = r"struct FlashDecodeMeta {
     n_q: u32,
     n_kv: u32,
     d_head: u32,
@@ -91,13 +92,13 @@ struct FlashDecodeTwoTierSingleKernel;
 struct FlashDecodeTwoTierSplitKernel;
 struct FlashDecodePagedTwoTierSingleKernel;
 struct FlashDecodePagedTwoTierSplitKernel;
-struct FlashDecodeMergeKernel;
+pub(crate) struct FlashDecodeMergeKernel;
 
 /// WGPU device marker implementing [`FlashAttentionDecodeOps`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuFlashAttentionDecodeOps;
 
-fn d_cap_for_head_dim(d_head: usize) -> usize {
+pub(crate) fn d_cap_for_head_dim(d_head: usize) -> usize {
     let per_lane = d_head.div_ceil(32);
     if per_lane <= 1 {
         1
@@ -110,7 +111,7 @@ fn d_cap_for_head_dim(d_head: usize) -> usize {
     }
 }
 
-fn visible_window(
+pub(crate) fn visible_window(
     effective_len: usize,
     window_size: Option<usize>,
     num_sink_tokens: usize,
@@ -124,7 +125,7 @@ fn visible_window(
     (sink_end, win_start, total_visible)
 }
 
-fn choose_num_splits(total_visible: usize, batch_q_heads: usize) -> usize {
+pub(crate) fn choose_num_splits(total_visible: usize, batch_q_heads: usize) -> usize {
     let (threshold, target_tokens) = if batch_q_heads < SPLIT_K_SMALL_BATCH_Q_HEADS {
         (SPLIT_K_SMALL_THRESHOLD, SPLIT_K_SMALL_TARGET_TOKENS)
     } else {
@@ -267,7 +268,7 @@ fn unrolled_write_out(d_cap: usize, ty: &str) -> String {
     s
 }
 
-const FLASH_DECODE_SMEM_REDUCE: &str = r"        smem[tid] = partial_qk;
+pub(crate) const FLASH_DECODE_SMEM_REDUCE: &str = r"        smem[tid] = partial_qk;
         workgroupBarrier();
         if (tid < 16u) { smem[tid] = smem[tid] + smem[tid + 16u]; }
         workgroupBarrier();
@@ -525,7 +526,7 @@ fn main(
     )
 }
 
-fn flash_decode_merge_shader<T: DialectScalar<Wgsl>>(d_cap: usize) -> String {
+pub(crate) fn flash_decode_merge_shader<T: DialectScalar<Wgsl>>(d_cap: usize) -> String {
     let ty = T::TYPE_TOKEN;
     let prelude = T::PRELUDE;
     let mut o_decls = String::new();
@@ -756,7 +757,7 @@ fn main(
     )
 }
 
-fn supports_fixed_32_subgroups(device: &WgpuDevice) -> bool {
+pub(crate) fn supports_fixed_32_subgroups(device: &WgpuDevice) -> bool {
     device.has_fixed_32_subgroups()
 }
 
@@ -2081,6 +2082,37 @@ macro_rules! impl_wgpu_flash_decode {
                     seq_q: usize,
                 ) -> Result<()> {
                     dispatch_flash_decode_multi_query(device, q, k, v, out, cfg, seq_q)
+                }
+
+                fn flash_decode_head_masked_into(
+                    &self,
+                    device: &WgpuDevice,
+                    q: &WgpuBuffer<$ty>,
+                    k: &WgpuBuffer<$ty>,
+                    v: &WgpuBuffer<$ty>,
+                    head_weights: &WgpuBuffer<$ty>,
+                    out: &WgpuBuffer<$ty>,
+                    cfg: HeadMaskedFlashDecodeConfig,
+                ) -> Result<()> {
+                    crate::application::flash_decode_moh_seam::dispatch_flash_decode_head_masked(
+                        device, q, k, v, head_weights, out, cfg,
+                    )
+                }
+
+                fn flash_decode_multi_query_head_masked_into(
+                    &self,
+                    device: &WgpuDevice,
+                    q: &WgpuBuffer<$ty>,
+                    k: &WgpuBuffer<$ty>,
+                    v: &WgpuBuffer<$ty>,
+                    head_weights: &WgpuBuffer<$ty>,
+                    out: &WgpuBuffer<$ty>,
+                    cfg: HeadMaskedFlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    crate::application::flash_decode_moh_seam::dispatch_flash_decode_multi_query_head_masked(
+                        device, q, k, v, head_weights, out, cfg, seq_q,
+                    )
                 }
             }
         )+
