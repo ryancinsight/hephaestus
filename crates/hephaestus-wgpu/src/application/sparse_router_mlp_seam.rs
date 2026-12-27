@@ -651,4 +651,50 @@ macro_rules! impl_wgpu_sparse_router_mlp {
     };
 }
 
+#[cfg(test)]
+mod shader_compile_tests {
+    use super::*;
+    use hephaestus_core::DevicePreference;
+
+    #[test]
+    fn router_mlp_subgroup_shader_compiles_without_fallback() {
+        let mut limits = WgpuDevice::default_device_limits();
+        limits.max_storage_buffers_per_shader_stage = Some(10);
+        limits.max_buffers_and_acceleration_structures_per_shader_stage = Some(11);
+        let Ok(dev) = WgpuDevice::try_with_device_preference_and_optional_device_features_and_limits(
+            "hephaestus-mlp-compile-test",
+            DevicePreference::HighPerformance,
+            &[DeviceFeature::Subgroups, DeviceFeature::ShaderF16],
+            limits,
+        ) else {
+            return;
+        };
+        if !dev.supports_device_feature(DeviceFeature::Subgroups) {
+            return;
+        }
+        let fixed = dev.has_fixed_32_subgroups();
+        let mode = if fixed { 2 } else { 1 };
+        let bgl_t = dev.dynamic_bind_group_layout(DynamicLayoutKind::SparseRouterMlpTopK);
+        let bgl_m = dev.dynamic_bind_group_layout(DynamicLayoutKind::MohRouterMlpWeights);
+        try_cached_pipeline_with_layout(
+            &dev,
+            (TypeId::of::<SparseRouterMlpTopKKernel>(), TypeId::of::<f32>(), mode),
+            "test-mlp-topk-f32",
+            bgl_t,
+            || router_mlp_wgsl::<f32>(false, true, fixed),
+        )
+        .expect("f32 mlp topk subgroup shader must compile cleanly");
+        if dev.supports_device_feature(DeviceFeature::ShaderF16) {
+            try_cached_pipeline_with_layout(
+                &dev,
+                (TypeId::of::<MohRouterMlpWeightsKernel>(), TypeId::of::<F16>(), mode),
+                "test-mlp-moh-f16",
+                bgl_m,
+                || router_mlp_wgsl::<F16>(true, true, fixed),
+            )
+            .expect("f16 mlp moh subgroup shader must compile cleanly");
+        }
+    }
+}
+
 impl_wgpu_sparse_router_mlp!(f32, F16);
