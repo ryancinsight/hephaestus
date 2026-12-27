@@ -986,3 +986,527 @@ fn indirect_clamping_zero_active_tail_f16_and_validation_guards() {
         "norm_eps == 0.0 with norm_feature_weight != 0.0 must fail"
     );
 }
+
+#[test]
+fn flash_decode_row_indexed_non_unit_hw_and_d_head_edges() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let max_rows = 4usize;
+    let n_q = 8usize;
+    let n_kv = 4usize;
+    let kv_stride = 32usize;
+    let kv_len = 24usize;
+    let row_ids = vec![3_u32, 1, 0, 2];
+    let hw_pattern = [0.0_f32, 0.25, 0.75, 1.5, 2.0];
+    let hw_masked: Vec<f32> = (0..max_rows * n_q)
+        .map(|i| hw_pattern[i % hw_pattern.len()])
+        .collect();
+    let hw_dummy_one = vec![99.0_f32; 1];
+    let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
+
+    for d_head in [128usize, 64, 37, 256] {
+        let q_all = det_vec(max_rows * n_q * d_head, 1.7 + d_head as f32, 0.4);
+        let k_cache = det_vec(max_rows * n_kv * kv_stride * d_head, 2.3, 0.3);
+        let v_cache = det_vec(max_rows * n_kv * kv_stride * d_head, 3.7, 0.5);
+        let hm_cfg = HeadMaskedFlashDecodeConfig {
+            base: FlashDecodeConfig {
+                batch: max_rows,
+                n_q,
+                n_kv,
+                d_head,
+                kv_stride,
+                kv_len,
+                scale: 1.0 / (d_head as f32).sqrt(),
+                window_size: Some(8),
+                num_sink_tokens: 2,
+            },
+            num_shared_kv_heads: 2,
+            routed_window_size: Some(6),
+            routed_sink_tokens: 1,
+        };
+        let hm_cfg_empty = HeadMaskedFlashDecodeConfig {
+            base: FlashDecodeConfig {
+                kv_len: 0,
+                ..hm_cfg.base
+            },
+            ..hm_cfg
+        };
+
+        for (head_masked, hw_data, active_count, cfg_use, label) in [
+            (
+                true,
+                &hw_masked,
+                [3_u32, 1, 1, 0],
+                hm_cfg,
+                "masked_non_unit",
+            ),
+            (
+                false,
+                &hw_dummy_one,
+                [4_u32, 1, 1, 0],
+                hm_cfg,
+                "unmasked_dummy_hw1",
+            ),
+            (
+                true,
+                &hw_masked,
+                [0_u32, 1, 1, 0],
+                hm_cfg,
+                "zero_active_sentinel",
+            ),
+            (
+                true,
+                &hw_masked,
+                [2_u32, 1, 1, 0],
+                hm_cfg_empty,
+                "empty_kv_len0",
+            ),
+        ] {
+            let sentinel = vec![-9.0_f32; max_rows * n_q * d_head];
+            let h_q = host.upload(&q_all).unwrap();
+            let h_k = host.upload(&k_cache).unwrap();
+            let h_v = host.upload(&v_cache).unwrap();
+            let h_hw = host.upload(hw_data).unwrap();
+            let h_ids = host.upload(&row_ids).unwrap();
+            let h_ac = host.upload(&active_count).unwrap();
+            let h_out = host.upload(&sentinel).unwrap();
+            HostRowIndexedDecodeOps
+                .flash_decode_row_indexed_into(
+                    &host,
+                    &h_q,
+                    &h_k,
+                    &h_v,
+                    &h_hw,
+                    &h_ids,
+                    &h_ac,
+                    &h_out,
+                    max_rows,
+                    cfg_use,
+                    head_masked,
+                )
+                .unwrap();
+            let exp = dl(&host, &h_out);
+
+            let g_q = gpu.upload(&q_all).unwrap();
+            let g_k = gpu.upload(&k_cache).unwrap();
+            let g_v = gpu.upload(&v_cache).unwrap();
+            let g_hw = gpu.upload(hw_data).unwrap();
+            let g_ids = gpu.upload(&row_ids).unwrap();
+            let g_ac = gpu.upload(&active_count).unwrap();
+            let g_out = gpu.upload(&sentinel).unwrap();
+            WgpuRowIndexedDecodeOps
+                .flash_decode_row_indexed_into(
+                    &gpu,
+                    &g_q,
+                    &g_k,
+                    &g_v,
+                    &g_hw,
+                    &g_ids,
+                    &g_ac,
+                    &g_out,
+                    max_rows,
+                    cfg_use,
+                    head_masked,
+                )
+                .unwrap();
+            let got = dl(&gpu, &g_out);
+            let n_act = active_count[0] as usize;
+            let active_elems = n_act * n_q * d_head;
+            assert_close(
+                &got[..active_elems],
+                &exp[..active_elems],
+                1e-4,
+                &format!("fd_f32_d{d_head}_{label}"),
+            );
+            assert!(
+                got[active_elems..].iter().all(|&v| v == -9.0),
+                "fd_f32_d{d_head}_{label}: inactive rows overwritten"
+            );
+
+            if has_f16 {
+                let s16 = f16_vec(&sentinel);
+                let g_q16 = gpu.upload(&f16_vec(&q_all)).unwrap();
+                let g_k16 = gpu.upload(&f16_vec(&k_cache)).unwrap();
+                let g_v16 = gpu.upload(&f16_vec(&v_cache)).unwrap();
+                let g_hw16 = gpu.upload(&f16_vec(hw_data)).unwrap();
+                let g_out16 = gpu.upload(&s16).unwrap();
+                WgpuRowIndexedDecodeOps
+                    .flash_decode_row_indexed_into(
+                        &gpu,
+                        &g_q16,
+                        &g_k16,
+                        &g_v16,
+                        &g_hw16,
+                        &g_ids,
+                        &g_ac,
+                        &g_out16,
+                        max_rows,
+                        cfg_use,
+                        head_masked,
+                    )
+                    .unwrap();
+                let got16 = f32_from_f16(&dl(&gpu, &g_out16));
+                assert_close(
+                    &got16[..active_elems],
+                    &exp[..active_elems],
+                    1e-2,
+                    &format!("fd_f16_d{d_head}_{label}"),
+                );
+                assert!(
+                    got16[active_elems..].iter().all(|&v| v == -9.0),
+                    "fd_f16_d{d_head}_{label}: inactive rows overwritten"
+                );
+            }
+        }
+    }
+
+    // Reject d_head > 256 cleanly.
+    let d_bad = 260usize;
+    let bad_cfg = HeadMaskedFlashDecodeConfig {
+        base: FlashDecodeConfig {
+            batch: 1,
+            n_q: 1,
+            n_kv: 1,
+            d_head: d_bad,
+            kv_stride: 1,
+            kv_len: 1,
+            scale: 1.0,
+            window_size: None,
+            num_sink_tokens: 0,
+        },
+        num_shared_kv_heads: 1,
+        routed_window_size: None,
+        routed_sink_tokens: 0,
+    };
+    let zq = gpu.alloc_zeroed::<f32>(d_bad).unwrap();
+    let zi = gpu.upload(&[0_u32]).unwrap();
+    let zac = gpu.upload(&[1_u32, 1, 1, 0]).unwrap();
+    assert!(
+        WgpuRowIndexedDecodeOps
+            .flash_decode_row_indexed_into(
+                &gpu, &zq, &zq, &zq, &zq, &zi, &zac, &zq, 1, bad_cfg, false
+            )
+            .is_err(),
+        "d_head=260 must return Err"
+    );
+}
+
+#[test]
+fn sparse_router_mlp_1024x64_and_streaming_parity() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
+
+    let cases: &[(usize, usize, usize, usize, usize, bool, &str)] = &[
+        (8, 1024, 64, 8, 2, true, "cached_1024x64_grouped"),
+        (3, 1025, 12, 13, 3, false, "stream_1025x12_s13_perhead"),
+    ];
+    let combos: &[(SparseRouterScoreKind, bool, bool, Option<f32>, f32)] = &[
+        (SparseRouterScoreKind::Softmax, true, true, Some(4.0), 0.25),
+        (SparseRouterScoreKind::Sigmoid, false, false, None, 0.0),
+        (SparseRouterScoreKind::Softmax, true, false, None, 0.0),
+        (SparseRouterScoreKind::Sigmoid, false, true, Some(3.0), 0.15),
+    ];
+
+    for &(rows, hidden, mlp_hidden, num_slots, top_k, route_by_kv_group, case_name) in cases {
+        let x = det_vec(rows * hidden, 1.3, 0.6);
+        let norm = (0..hidden)
+            .map(|i| 0.75 + 0.35 * (i as f32 * 0.19).cos())
+            .collect::<Vec<_>>();
+        let w1 = det_vec(mlp_hidden * hidden, 2.7, 0.08);
+        let b1 = det_vec(mlp_hidden, 3.1, 0.2);
+        let w2 = det_vec(num_slots * mlp_hidden, 4.3, 0.2);
+        let b2 = det_vec(num_slots, 5.1, 0.15);
+        let lb = det_vec(num_slots, 6.7, 0.05);
+
+        let hx = host.upload(&x).unwrap();
+        let hn = host.upload(&norm).unwrap();
+        let hw1 = host.upload(&w1).unwrap();
+        let hb1 = host.upload(&b1).unwrap();
+        let hw2 = host.upload(&w2).unwrap();
+        let hb2 = host.upload(&b2).unwrap();
+        let hlb = host.upload(&lb).unwrap();
+
+        let gx = gpu.upload(&x).unwrap();
+        let gn = gpu.upload(&norm).unwrap();
+        let gw1 = gpu.upload(&w1).unwrap();
+        let gb1 = gpu.upload(&b1).unwrap();
+        let gw2 = gpu.upload(&w2).unwrap();
+        let gb2 = gpu.upload(&b2).unwrap();
+        let glb = gpu.upload(&lb).unwrap();
+
+        for (ci, &(score_kind, has_pre_norm, has_bias, logit_softcap, norm_feature_weight)) in
+            combos.iter().enumerate()
+        {
+            let cfg = SparseRouterMlpConfig {
+                base: SparseRouterConfig {
+                    rows,
+                    hidden,
+                    num_slots,
+                    top_k,
+                    score_kind,
+                    norm_eps: 1e-5,
+                    logit_softcap,
+                    norm_topk_prob: ci % 2 == 0,
+                    routed_scale: if ci % 2 == 0 { 1.25 } else { 0.75 },
+                    has_pre_norm,
+                },
+                mlp_hidden,
+                has_bias,
+                norm_feature_weight,
+            };
+            let hi = host.alloc_zeroed::<u32>(rows * top_k).unwrap();
+            let hw = host.alloc_zeroed::<f32>(rows * top_k).unwrap();
+            HostSparseRouterMlpOps
+                .sparse_router_mlp_topk_into(
+                    &host, &hx, &hn, &hw1, &hb1, &hw2, &hb2, &hlb, &hi, &hw, cfg,
+                )
+                .unwrap();
+            let exp_idx = dl(&host, &hi);
+            let exp_w = dl(&host, &hw);
+
+            let gi = gpu.alloc_zeroed::<u32>(rows * top_k).unwrap();
+            let gw = gpu.alloc_zeroed::<f32>(rows * top_k).unwrap();
+            WgpuSparseRouterMlpOps
+                .sparse_router_mlp_topk_into(
+                    &gpu, &gx, &gn, &gw1, &gb1, &gw2, &gb2, &glb, &gi, &gw, cfg,
+                )
+                .unwrap();
+            let lbl = format!("{case_name}_c{ci}");
+            assert_eq!(dl(&gpu, &gi), exp_idx, "{lbl} idx");
+            assert_close(&dl(&gpu, &gw), &exp_w, 1e-4, &format!("{lbl} weights"));
+
+            let moh_cfg = MohHeadExpandConfig {
+                n_heads: if route_by_kv_group {
+                    (2 + num_slots) * 2
+                } else {
+                    2 + num_slots
+                },
+                n_kv_heads: 2 + num_slots,
+                num_shared_heads: 2,
+                shared_weight_scale: 1.25,
+                route_by_kv_group,
+            };
+            let h_hw = host.alloc_zeroed::<f32>(rows * moh_cfg.n_heads).unwrap();
+            HostSparseRouterMlpOps
+                .moh_router_mlp_weights_into(
+                    &host, &hx, &hn, &hw1, &hb1, &hw2, &hb2, &hlb, &h_hw, cfg, moh_cfg,
+                )
+                .unwrap();
+            let exp_hw = dl(&host, &h_hw);
+
+            let g_hw = gpu.alloc_zeroed::<f32>(rows * moh_cfg.n_heads).unwrap();
+            WgpuSparseRouterMlpOps
+                .moh_router_mlp_weights_into(
+                    &gpu, &gx, &gn, &gw1, &gb1, &gw2, &gb2, &glb, &g_hw, cfg, moh_cfg,
+                )
+                .unwrap();
+            assert_close(&dl(&gpu, &g_hw), &exp_hw, 1e-4, &format!("{lbl} moh_f32"));
+
+            if has_f16 {
+                let x16 = f16_vec(&x);
+                let norm16 = f16_vec(&norm);
+                let hx16 = host.upload(&x16).unwrap();
+                let hn16 = host.upload(&norm16).unwrap();
+                let hi16_ref = host.alloc_zeroed::<u32>(rows * top_k).unwrap();
+                let hw16_ref = host.alloc_zeroed::<f32>(rows * top_k).unwrap();
+                HostSparseRouterMlpOps
+                    .sparse_router_mlp_topk_into(
+                        &host, &hx16, &hn16, &hw1, &hb1, &hw2, &hb2, &hlb, &hi16_ref, &hw16_ref,
+                        cfg,
+                    )
+                    .unwrap();
+                let exp_idx16 = dl(&host, &hi16_ref);
+                let exp_w16 = dl(&host, &hw16_ref);
+
+                let h_hw16_ref = host.alloc_zeroed::<F16>(rows * moh_cfg.n_heads).unwrap();
+                HostSparseRouterMlpOps
+                    .moh_router_mlp_weights_into(
+                        &host,
+                        &hx16,
+                        &hn16,
+                        &hw1,
+                        &hb1,
+                        &hw2,
+                        &hb2,
+                        &hlb,
+                        &h_hw16_ref,
+                        cfg,
+                        moh_cfg,
+                    )
+                    .unwrap();
+                let exp_hw16 = f32_from_f16(&dl(&host, &h_hw16_ref));
+
+                let gx16 = gpu.upload(&x16).unwrap();
+                let gn16 = gpu.upload(&norm16).unwrap();
+                let gi16 = gpu.alloc_zeroed::<u32>(rows * top_k).unwrap();
+                let gw16 = gpu.alloc_zeroed::<f32>(rows * top_k).unwrap();
+                WgpuSparseRouterMlpOps
+                    .sparse_router_mlp_topk_into(
+                        &gpu, &gx16, &gn16, &gw1, &gb1, &gw2, &gb2, &glb, &gi16, &gw16, cfg,
+                    )
+                    .unwrap();
+                assert_eq!(dl(&gpu, &gi16), exp_idx16, "{lbl} f16_topk_idx");
+                assert_close(
+                    &dl(&gpu, &gw16),
+                    &exp_w16,
+                    1e-3,
+                    &format!("{lbl} f16_topk_w"),
+                );
+
+                let g_hw16 = gpu.alloc_zeroed::<F16>(rows * moh_cfg.n_heads).unwrap();
+                WgpuSparseRouterMlpOps
+                    .moh_router_mlp_weights_into(
+                        &gpu, &gx16, &gn16, &gw1, &gb1, &gw2, &gb2, &glb, &g_hw16, cfg, moh_cfg,
+                    )
+                    .unwrap();
+                assert_close(
+                    &f32_from_f16(&dl(&gpu, &g_hw16)),
+                    &exp_hw16,
+                    5e-3,
+                    &format!("{lbl} f16_moh_w"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Apple M4 Max hardware microbenchmark for Cycle 18 4D shader fixes"]
+fn bench_mlp_router_and_row_indexed_fd_m4_max() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let iters = 100usize;
+    let warmup = 10usize;
+
+    // 1. MLP Router (rows=8, hidden=1024, mlp_hidden=64, num_slots=8, top_k=2)
+    let rows = 8usize;
+    let hidden = 1024usize;
+    let mlp_hidden = 64usize;
+    let num_slots = 8usize;
+    let top_k = 2usize;
+    let x = det_vec(rows * hidden, 1.3, 0.5);
+    let norm = vec![1.0_f32; hidden];
+    let w1 = det_vec(mlp_hidden * hidden, 2.1, 0.05);
+    let b1 = vec![0.0_f32; mlp_hidden];
+    let w2 = det_vec(num_slots * mlp_hidden, 3.3, 0.1);
+    let b2 = vec![0.0_f32; num_slots];
+    let lb = vec![0.0_f32; num_slots];
+    let gw1 = gpu.upload(&w1).unwrap();
+    let gb1 = gpu.upload(&b1).unwrap();
+    let gw2 = gpu.upload(&w2).unwrap();
+    let gb2 = gpu.upload(&b2).unwrap();
+    let glb = gpu.upload(&lb).unwrap();
+    let gi = gpu.alloc_zeroed::<u32>(rows * top_k).unwrap();
+    let gw = gpu.alloc_zeroed::<f32>(rows * top_k).unwrap();
+    let cfg = SparseRouterMlpConfig {
+        base: SparseRouterConfig {
+            rows,
+            hidden,
+            num_slots,
+            top_k,
+            score_kind: SparseRouterScoreKind::Softmax,
+            norm_eps: 1e-5,
+            logit_softcap: None,
+            norm_topk_prob: true,
+            routed_scale: 1.0,
+            has_pre_norm: true,
+        },
+        mlp_hidden,
+        has_bias: true,
+        norm_feature_weight: 0.0,
+    };
+    if gpu.supports_device_feature(DeviceFeature::ShaderF16) {
+        let gx16 = gpu.upload(&f16_vec(&x)).unwrap();
+        let gn16 = gpu.upload(&f16_vec(&norm)).unwrap();
+        for _ in 0..warmup {
+            WgpuSparseRouterMlpOps
+                .sparse_router_mlp_topk_into(
+                    &gpu, &gx16, &gn16, &gw1, &gb1, &gw2, &gb2, &glb, &gi, &gw, cfg,
+                )
+                .unwrap();
+        }
+        gpu.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        gpu.with_batch(|d| {
+            for _ in 0..iters {
+                WgpuSparseRouterMlpOps.sparse_router_mlp_topk_into(
+                    d, &gx16, &gn16, &gw1, &gb1, &gw2, &gb2, &glb, &gi, &gw, cfg,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        gpu.synchronize().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("MLP_ROUTER_F16 (B=8, 1024->64->8): {us:.2} us/dispatch");
+    }
+
+    // 2. flash_decode_row_indexed (B=8, n_q=16, n_kv=8, d_head=128, kv_len=256)
+    let n_q = 16usize;
+    let n_kv = 8usize;
+    let d_head = 128usize;
+    let kv_stride = 256usize;
+    let kv_len = 256usize;
+    let q_all = det_vec(rows * n_q * d_head, 1.1, 0.3);
+    let k_cache = det_vec(rows * n_kv * kv_stride * d_head, 2.2, 0.3);
+    let v_cache = det_vec(rows * n_kv * kv_stride * d_head, 3.3, 0.3);
+    let hw_all = (0..rows * n_q)
+        .map(|i| if i % 4 == 0 { 0.0 } else { 0.5 })
+        .collect::<Vec<_>>();
+    let ids: Vec<u32> = (0..rows as u32).collect();
+    let ac = [rows as u32, 1, 1, 0];
+    let hm_cfg = HeadMaskedFlashDecodeConfig {
+        base: FlashDecodeConfig {
+            batch: rows,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride,
+            kv_len,
+            scale: 1.0 / (d_head as f32).sqrt(),
+            window_size: None,
+            num_sink_tokens: 0,
+        },
+        num_shared_kv_heads: 2,
+        routed_window_size: Some(128),
+        routed_sink_tokens: 4,
+    };
+    if gpu.supports_device_feature(DeviceFeature::ShaderF16) {
+        let gq16 = gpu.upload(&f16_vec(&q_all)).unwrap();
+        let gk16 = gpu.upload(&f16_vec(&k_cache)).unwrap();
+        let gv16 = gpu.upload(&f16_vec(&v_cache)).unwrap();
+        let ghw16 = gpu.upload(&f16_vec(&hw_all)).unwrap();
+        let gids = gpu.upload(&ids).unwrap();
+        let gac = gpu.upload(&ac).unwrap();
+        let gout16 = gpu.alloc_zeroed::<F16>(rows * n_q * d_head).unwrap();
+        for _ in 0..warmup {
+            WgpuRowIndexedDecodeOps
+                .flash_decode_row_indexed_into(
+                    &gpu, &gq16, &gk16, &gv16, &ghw16, &gids, &gac, &gout16, rows, hm_cfg, true,
+                )
+                .unwrap();
+        }
+        gpu.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        gpu.with_batch(|d| {
+            for _ in 0..iters {
+                WgpuRowIndexedDecodeOps.flash_decode_row_indexed_into(
+                    d, &gq16, &gk16, &gv16, &ghw16, &gids, &gac, &gout16, rows, hm_cfg, true,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        gpu.synchronize().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!(
+            "FLASH_DECODE_ROW_INDEXED_F16 (B=8, n_q=16, n_kv=8, d=128, kv=256): {us:.2} us/dispatch"
+        );
+    }
+}
