@@ -663,6 +663,7 @@ dependencies = [
  "eunomia",
  "hephaestus-conformance",
  "hephaestus-core",
+ "hephaestus-host",
  "leto",
  "leto-ops",
  "loom",

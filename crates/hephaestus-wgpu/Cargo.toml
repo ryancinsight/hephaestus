@@ -40,6 +40,7 @@ windows = { workspace = true }
 
 [dev-dependencies]
 hephaestus-conformance = { workspace = true }
+hephaestus-host = { path = "../hephaestus-host" }
 hephaestus-core = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }
 pollster = { workspace = true }
@@ -103,6 +104,10 @@ path = "tests/q4_and_fused_llm_contracts.rs"
 [[test]]
 name = "sparse_routing_contracts"
 path = "tests/sparse_routing_contracts.rs"
+
+[[test]]
+name = "sparse_depth_loop_contracts"
+path = "tests/sparse_depth_loop_contracts.rs"
 
 [lints]
 workspace = true
