@@ -81,6 +81,10 @@ pub mod sliding_window;
 pub mod sort;
 /// Leto-backed sparse-operator and batch-submit seam implementor.
 pub mod sparse;
+/// Host reference zero-D2H SparseMoL/SparseMoD and row-indexed decode implementors.
+pub mod sparse_depth_loop_ops;
+/// Host reference bottleneck-MLP sparse router implementor.
+pub mod sparse_router_mlp_ops;
 /// Host reference sparse router, MoH head-masked Flash-Decode, and indexed MoE implementors.
 pub mod sparse_routing_ops;
 /// Leto-backed splitting seam implementor.
@@ -149,6 +153,8 @@ pub use scatter::HostScatterOps;
 pub use sliding_window::{HostSlidingWindowFold, HostSlidingWindowOps, HostSlidingWindowUnfold};
 pub use sort::HostSortOps;
 pub use sparse::{HostPreparedApply, HostSparseOps};
+pub use sparse_depth_loop_ops::{HostRowIndexedDecodeOps, HostSparseDepthLoopOps};
+pub use sparse_router_mlp_ops::HostSparseRouterMlpOps;
 pub use sparse_routing_ops::HostSparseRouterOps;
 pub use split::HostSplitOps;
 pub use stack::HostStackOps;

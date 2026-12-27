@@ -91,6 +91,10 @@ pub mod sliding_window;
 pub mod sort;
 /// Device-neutral sparse operator contracts.
 pub mod sparse;
+/// Device-neutral zero-D2H SparseMoL/SparseMoD and row-indexed decode contracts.
+pub mod sparse_depth_loop_ops;
+/// Device-neutral bottleneck-MLP sparse router contracts.
+pub mod sparse_router_mlp_ops;
 /// Device-neutral sparse routing, MoH, and indexed MoE kernel contracts.
 pub mod sparse_routing_ops;
 /// Device-neutral n-D splitting seam.
