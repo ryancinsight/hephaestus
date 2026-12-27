@@ -1,4 +1,4 @@
-//! Host reference implementations for [`SparseRouterOps`], head-masked SparseMoH
+//! Host reference implementations for [`hephaestus_core::SparseRouterOps`], head-masked SparseMoH
 //! Flash-Decoding, indexed Q4/Q8 MoE kernels, and head-masked Q4/Q8 matmul.
 
 use hephaestus_core::{
