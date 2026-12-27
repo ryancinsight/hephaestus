@@ -367,6 +367,149 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     )
 }
 
+pub(super) fn flash_decode_row_indexed_vec4_shader<T: DialectScalar<Wgsl>>() -> String {
+    let ty = T::TYPE_TOKEN;
+    let prelude = T::PRELUDE;
+    format!(
+        r"{prelude}
+struct FdRowMeta {{
+    batch: u32,
+    n_q: u32,
+    n_kv: u32,
+    d_head: u32,
+    kv_stride: u32,
+    kv_len: u32,
+    max_rows: u32,
+    head_masked: u32,
+    shared_window_size: u32,
+    shared_sink_tokens: u32,
+    shared_has_window: u32,
+    routed_window_size: u32,
+    routed_sink_tokens: u32,
+    routed_has_window: u32,
+    num_shared_kv_heads: u32,
+    scale: f32,
+}}
+@group(0) @binding(0) var<uniform> params: FdRowMeta;
+@group(0) @binding(1) var<storage, read> q: array<vec4<{ty}>>;
+@group(0) @binding(2) var<storage, read> k_cache: array<vec4<{ty}>>;
+@group(0) @binding(3) var<storage, read> v_cache: array<vec4<{ty}>>;
+@group(0) @binding(4) var<storage, read> head_weights: array<{ty}>;
+@group(0) @binding(5) var<storage, read> row_ids: array<u32>;
+@group(0) @binding(6) var<storage, read_write> out_buf: array<vec4<{ty}>>;
+
+var<workgroup> smem_m: array<f32, 8>;
+var<workgroup> smem_l: array<f32, 8>;
+var<workgroup> smem_bad: array<u32, 8>;
+var<workgroup> smem_o: array<array<vec4<f32>, 32>, 8>;
+
+@compute @workgroup_size(32, 8)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let h = wid.x;
+    let i = wid.z;
+    if (h >= params.n_q || i >= params.max_rows) {{
+        return;
+    }}
+    let b = row_ids[i];
+    let b_valid = b < params.batch;
+    let safe_b = select(0u, b, b_valid);
+    let tid = lid.x;
+    let sg = lid.y;
+    let d4 = params.d_head >> 2u;
+    let lane_ok = tid < d4;
+    let qo_base = (i * params.n_q + h) * d4;
+    let hw = select(1.0, f32(head_weights[i * params.n_q + h]), params.head_masked != 0u);
+    let is_masked_zero = (params.head_masked != 0u) && (hw == 0.0);
+    let skip_kv = !b_valid || is_masked_zero;
+
+    let safe_tid = min(tid, max(d4, 1u) - 1u);
+    let n_rep = params.n_q / params.n_kv;
+    let kv_h = h / n_rep;
+    let use_routed = (params.head_masked != 0u)
+        && (kv_h >= params.num_shared_kv_heads)
+        && (params.routed_has_window != 0u);
+    let has_win = select(params.shared_has_window, params.routed_has_window, use_routed);
+    let win_sz = select(params.shared_window_size, params.routed_window_size, use_routed);
+    let sink_tk = select(params.shared_sink_tokens, params.routed_sink_tokens, use_routed);
+    let end_pos = params.kv_len;
+    let sink_end = select(min(sink_tk, end_pos), end_pos, has_win == 0u);
+    let win_start = select(max(end_pos - min(end_pos, win_sz), sink_end), end_pos, has_win == 0u);
+    let raw_visible = sink_end + (end_pos - win_start);
+    let total_visible = select(raw_visible, 0u, skip_kv);
+    let kv_base = (safe_b * params.n_kv + kv_h) * params.kv_stride * d4;
+
+    let qv = select(vec4<f32>(0.0), vec4<f32>(q[qo_base + safe_tid]), lane_ok && !skip_kv);
+    var ov = vec4<f32>(0.0);
+    var m_i: f32 = -3.402823466e38;
+    var l_i: f32 = 0.0;
+    var bad_score: bool = false;
+
+    for (var vi: u32 = sg; vi < total_visible; vi = vi + 8u) {{
+        let pos = select(win_start + (vi - sink_end), vi, vi < sink_end);
+        let kv_row = kv_base + pos * d4;
+        let kv = select(vec4<f32>(0.0), vec4<f32>(k_cache[kv_row + safe_tid]), lane_ok);
+        let full_dot = subgroupAdd(dot(qv, kv));
+        let score = full_dot * params.scale;
+        let is_bad = !(score == score) || abs(score) > 3.4e38;
+        if (is_bad) {{
+            bad_score = true;
+        }} else if (!bad_score) {{
+            let is_first = l_i == 0.0;
+            let m_new = select(max(m_i, score), score, is_first);
+            let alpha = select(select(exp(m_i - m_new), 1.0, m_i == m_new), 0.0, is_first);
+            let beta = select(exp(score - m_new), 1.0, score == m_new);
+            m_i = m_new;
+            l_i = l_i * alpha + beta;
+            let vv = select(vec4<f32>(0.0), vec4<f32>(v_cache[kv_row + safe_tid]), lane_ok);
+            ov = ov * alpha + vv * beta;
+        }}
+    }}
+
+    if (tid == 0u) {{
+        smem_m[sg] = m_i;
+        smem_l[sg] = l_i;
+        smem_bad[sg] = select(0u, 1u, bad_score);
+    }}
+    smem_o[sg][tid] = ov;
+    workgroupBarrier();
+    if (sg == 0u && b_valid) {{
+        var any_bad: bool = false;
+        var m_max: f32 = -3.402823466e38;
+        var has_any: bool = false;
+        for (var s: u32 = 0u; s < 8u; s = s + 1u) {{
+            if (smem_bad[s] != 0u) {{
+                any_bad = true;
+            }}
+            if (smem_l[s] > 0.0) {{
+                let ms = smem_m[s];
+                if (!has_any || ms > m_max) {{ m_max = ms; has_any = true; }}
+            }}
+        }}
+        var l_total: f32 = 0.0;
+        var o_total = vec4<f32>(0.0);
+        if (has_any && !any_bad) {{
+            for (var s: u32 = 0u; s < 8u; s = s + 1u) {{
+                let ls = smem_l[s];
+                if (ls > 0.0) {{
+                    let w = select(exp(smem_m[s] - m_max), 1.0, smem_m[s] == m_max);
+                    l_total = l_total + w * ls;
+                    o_total = o_total + smem_o[s][tid] * w;
+                }}
+            }}
+        }}
+        let scale_out = select(0.0, hw / l_total, !any_bad && !is_masked_zero && l_total > 0.0);
+        if (lane_ok) {{
+            out_buf[qo_base + tid] = vec4<{ty}>(o_total * scale_out);
+        }}
+    }}
+}}
+"
+    )
+}
+
 pub(super) fn flash_decode_row_indexed_shader<T: DialectScalar<Wgsl>>() -> String {
     let ty = T::TYPE_TOKEN;
     let prelude = T::PRELUDE;
@@ -398,6 +541,8 @@ struct FdRowMeta {{
 @group(0) @binding(5) var<storage, read> row_ids: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out_buf: array<{ty}>;
 
+var<workgroup> smem_dot: array<f32, 64>;
+
 fn is_visible(ki: u32, kv_len: u32, has_win: u32, win: u32, sink: u32) -> bool {{
     if (has_win == 0u) {{
         return true;
@@ -415,19 +560,12 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         return;
     }}
     let b = row_ids[i];
-    if (b >= params.batch) {{
-        return;
-    }}
+    let b_valid = b < params.batch;
+    let safe_b = select(0u, b, b_valid);
     let out_base = (i * params.n_q + h) * params.d_head;
-    if (params.head_masked != 0u) {{
-        let hw = f32(head_weights[i * params.n_q + h]);
-        if (hw == 0.0) {{
-            for (var c: u32 = lid.x; c < params.d_head; c = c + 64u) {{
-                out_buf[out_base + c] = {ty}(0.0);
-            }}
-            return;
-        }}
-    }}
+    let hw = select(1.0, f32(head_weights[i * params.n_q + h]), params.head_masked != 0u);
+    let is_masked_zero = (params.head_masked != 0u) && (hw == 0.0);
+    let skip_kv = !b_valid || is_masked_zero;
     let n_rep = params.n_q / params.n_kv;
     let kv_h = h / n_rep;
     let use_routed = (params.head_masked != 0u)
@@ -436,60 +574,81 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let has_win = select(params.shared_has_window, params.routed_has_window, use_routed);
     let win = select(params.shared_window_size, params.routed_window_size, use_routed);
     let sink = select(params.shared_sink_tokens, params.routed_sink_tokens, use_routed);
-    let kv_base = (b * params.n_kv + kv_h) * params.kv_stride * params.d_head;
+    let kv_base = (safe_b * params.n_kv + kv_h) * params.kv_stride * params.d_head;
 
-    // Each thread computes output dimensions `c = lid.x, lid.x + 64, ...` using exact online softmax.
+    var q_vals: array<f32, 4>;
     var acc_vals: array<f32, 4>;
     for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+        let c = lid.x + t * 64u;
+        q_vals[t] = select(0.0, f32(q[out_base + min(c, max(params.d_head, 1u) - 1u)]), c < params.d_head && !skip_kv);
         acc_vals[t] = 0.0;
     }}
     var has_any: bool = false;
     var bad_score: bool = false;
     var m_cur: f32 = 0.0;
     var l_cur: f32 = 0.0;
-    for (var ki: u32 = 0u; ki < params.kv_len; ki = ki + 1u) {{
+    let kv_loop_len = select(params.kv_len, 0u, skip_kv);
+    for (var ki: u32 = 0u; ki < kv_loop_len; ki = ki + 1u) {{
         if (!is_visible(ki, params.kv_len, has_win, win, sink)) {{
             continue;
         }}
         let k_off = kv_base + ki * params.d_head;
-        var dot: f32 = 0.0;
-        for (var d: u32 = 0u; d < params.d_head; d = d + 1u) {{
-            dot = dot + f32(q[out_base + d]) * f32(k_cache[k_off + d]);
+        var partial: f32 = 0.0;
+        for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+            let c = lid.x + t * 64u;
+            if (c < params.d_head) {{
+                partial = fma(q_vals[t], f32(k_cache[k_off + c]), partial);
+            }}
         }}
-        let s = dot * params.scale;
+        smem_dot[lid.x] = partial;
+        workgroupBarrier();
+        if (lid.x < 32u) {{ smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + 32u]; }}
+        workgroupBarrier();
+        if (lid.x < 16u) {{ smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + 16u]; }}
+        workgroupBarrier();
+        if (lid.x < 8u) {{ smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + 8u]; }}
+        workgroupBarrier();
+        if (lid.x < 4u) {{ smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + 4u]; }}
+        workgroupBarrier();
+        if (lid.x < 2u) {{ smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + 2u]; }}
+        workgroupBarrier();
+        let s = (smem_dot[0] + smem_dot[1]) * params.scale;
+        workgroupBarrier();
         if (!(s == s) || abs(s) > 3.4e38) {{
             bad_score = true;
-            break;
-        }}
-        if (!has_any) {{
-            m_cur = s;
-            l_cur = 1.0;
-            for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-                let c = lid.x + t * 64u;
-                if (c < params.d_head) {{
-                    acc_vals[t] = f32(v_cache[k_off + c]);
+        }} else if (!bad_score) {{
+            if (!has_any) {{
+                m_cur = s;
+                l_cur = 1.0;
+                for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                    let c = lid.x + t * 64u;
+                    if (c < params.d_head) {{
+                        acc_vals[t] = f32(v_cache[k_off + c]);
+                    }}
                 }}
-            }}
-            has_any = true;
-        }} else {{
-            let m_new = max(m_cur, s);
-            let alpha = exp(m_cur - m_new);
-            let p = exp(s - m_new);
-            l_cur = l_cur * alpha + p;
-            for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-                let c = lid.x + t * 64u;
-                if (c < params.d_head) {{
-                    acc_vals[t] = acc_vals[t] * alpha + p * f32(v_cache[k_off + c]);
+                has_any = true;
+            }} else {{
+                let m_new = max(m_cur, s);
+                let alpha = exp(m_cur - m_new);
+                let p = exp(s - m_new);
+                l_cur = l_cur * alpha + p;
+                for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+                    let c = lid.x + t * 64u;
+                    if (c < params.d_head) {{
+                        acc_vals[t] = acc_vals[t] * alpha + p * f32(v_cache[k_off + c]);
+                    }}
                 }}
+                m_cur = m_new;
             }}
-            m_cur = m_new;
         }}
     }}
-    let inv_l = select(0.0, 1.0 / l_cur, has_any && !bad_score && l_cur > 0.0);
-    for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
-        let c = lid.x + t * 64u;
-        if (c < params.d_head) {{
-            out_buf[out_base + c] = {ty}(acc_vals[t] * inv_l);
+    if (b_valid) {{
+        let scale_out = select(0.0, hw / l_cur, has_any && !bad_score && !is_masked_zero && l_cur > 0.0);
+        for (var t: u32 = 0u; t < 4u; t = t + 1u) {{
+            let c = lid.x + t * 64u;
+            if (c < params.d_head) {{
+                out_buf[out_base + c] = {ty}(acc_vals[t] * scale_out);
+            }}
         }}
     }}
 }}

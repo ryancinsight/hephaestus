@@ -485,7 +485,12 @@ macro_rules! impl_host_sparse_depth_loop {
                         }
                         for h in 0..cfg.n_q {
                             let out_base = (i * cfg.n_q + h) * cfg.d_head;
-                            if head_masked && hw[i * cfg.n_q + h].to_f32_val() == 0.0 {
+                            let hw_val = if head_masked {
+                                hw[i * cfg.n_q + h].to_f32_val()
+                            } else {
+                                1.0_f32
+                            };
+                            if head_masked && hw_val == 0.0 {
                                 for c in 0..cfg.d_head {
                                     ov[out_base + c] = <$ty as HostLlmFloat>::from_f32_val(0.0);
                                 }
@@ -532,6 +537,7 @@ macro_rules! impl_host_sparse_depth_loop {
                                 sum_e += e;
                             }
                             let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                            let scale_out = inv * f64::from(hw_val);
                             for c in 0..cfg.d_head {
                                 let mut acc = 0.0_f64;
                                 for (ki, &p) in scores.iter().enumerate() {
@@ -539,7 +545,8 @@ macro_rules! impl_host_sparse_depth_loop {
                                 }
                                 #[allow(clippy::cast_possible_truncation)]
                                 {
-                                    ov[out_base + c] = <$ty as HostLlmFloat>::from_f32_val((acc * inv) as f32);
+                                    ov[out_base + c] =
+                                        <$ty as HostLlmFloat>::from_f32_val((acc * scale_out) as f32);
                                 }
                             }
                         }

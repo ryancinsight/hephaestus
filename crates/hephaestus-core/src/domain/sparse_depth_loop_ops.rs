@@ -166,8 +166,10 @@ pub trait SparseDepthLoopOps<D: ComputeDevice, T: Pod> {
 pub trait RowIndexedDecodeOps<D: ComputeDevice, T: Pod> {
     /// Indirectly-dispatched single-query-per-row Flash-Decode reading KV caches at
     /// `row_ids[i]` for `i in 0..active_count[0]`. When `head_masked` is `true`, skips
-    /// KV heads where `head_weights[i * n_q + q_head] == 0.0` and applies `hm_cfg`'s
-    /// head-tiered routed KV window.
+    /// KV heads where `head_weights[i * n_q + q_head] == 0.0`, scales active heads by
+    /// `head_weights[i * n_q + q_head]` in-register (matching `flash_decode_head_masked_into`),
+    /// and applies `hm_cfg`'s head-tiered routed KV window. When `head_masked` is `false`,
+    /// `head_weights` is ignored (effective scale `1.0`).
     ///
     /// # Errors
     ///

@@ -16,14 +16,16 @@ use hephaestus_core::{
 };
 
 use self::shaders::{
-    flash_decode_row_indexed_shader, gather_rows_shader, mod_route_tokens_shader,
-    mol_halt_step_shader, scatter_add_weighted_rows_shader, write_indirect_grid_shader,
+    flash_decode_row_indexed_shader, flash_decode_row_indexed_vec4_shader, gather_rows_shader,
+    mod_route_tokens_shader, mol_halt_step_shader, scatter_add_weighted_rows_shader,
+    write_indirect_grid_shader,
 };
+use crate::application::flash_decode_seam::supports_fixed_32_subgroups;
 use crate::application::moe_quant_seam::{
     dispatch_matmul_head_masked_opt, dispatch_moe_down_reduce_indexed_opt,
     dispatch_moe_gate_up_swiglu_indexed_opt,
 };
-use crate::application::pipeline::cached_pipeline_with_layout;
+use crate::application::pipeline::{cached_pipeline_with_layout, try_cached_pipeline_with_layout};
 use crate::application::q4_seam::{
     dispatch_q4_gate_up_swiglu_opt, dispatch_q4_matmul_opt, dispatch_q8_gate_up_swiglu_opt,
     dispatch_q8_matmul_opt,
@@ -611,13 +613,41 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         device, active_count, to_u32(cfg.n_q, "fd n_q")?, 1, max_rows, false,
                     )?;
                     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeTwoTier);
-                    let pipeline = cached_pipeline_with_layout(
-                        device,
-                        (TypeId::of::<FlashDecodeRowIndexedKernel>(), TypeId::of::<$ty>(), 0),
-                        "hephaestus-flash-decode-row-indexed",
-                        bgl,
-                        flash_decode_row_indexed_shader::<$ty>,
-                    );
+                    let vec4_bytes = 4 * core::mem::size_of::<$ty>() as u64;
+                    let use_vec4 = cfg.d_head > 0
+                        && cfg.d_head <= 128
+                        && cfg.d_head.is_multiple_of(4)
+                        && supports_fixed_32_subgroups(device)
+                        && q.raw().size().is_multiple_of(vec4_bytes)
+                        && k_cache.raw().size().is_multiple_of(vec4_bytes)
+                        && v_cache.raw().size().is_multiple_of(vec4_bytes)
+                        && out.raw().size().is_multiple_of(vec4_bytes);
+                    let pipeline = if use_vec4 {
+                        try_cached_pipeline_with_layout(
+                            device,
+                            (TypeId::of::<FlashDecodeRowIndexedKernel>(), TypeId::of::<$ty>(), 1),
+                            "hephaestus-flash-decode-row-indexed-vec4",
+                            bgl,
+                            flash_decode_row_indexed_vec4_shader::<$ty>,
+                        )
+                        .unwrap_or_else(|_| {
+                            cached_pipeline_with_layout(
+                                device,
+                                (TypeId::of::<FlashDecodeRowIndexedKernel>(), TypeId::of::<$ty>(), 0),
+                                "hephaestus-flash-decode-row-indexed",
+                                bgl,
+                                flash_decode_row_indexed_shader::<$ty>,
+                            )
+                        })
+                    } else {
+                        cached_pipeline_with_layout(
+                            device,
+                            (TypeId::of::<FlashDecodeRowIndexedKernel>(), TypeId::of::<$ty>(), 0),
+                            "hephaestus-flash-decode-row-indexed",
+                            bgl,
+                            flash_decode_row_indexed_shader::<$ty>,
+                        )
+                    };
                     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
                     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
                     let bg = device.cached_dynamic_bind_group(
