@@ -142,6 +142,43 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed<T: DialectScalar<Wgsl> + Pod>(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    dispatch_moe_gate_up_swiglu_indexed_opt(
+        device,
+        a,
+        expert_indices,
+        gate_q,
+        gate_sb,
+        up_q,
+        up_sb,
+        out,
+        m,
+        num_experts,
+        top_k,
+        n,
+        k,
+        is_q8,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    a: &WgpuBuffer<T>,
+    expert_indices: &WgpuBuffer<u32>,
+    gate_q: &WgpuBuffer<u32>,
+    gate_sb: &WgpuBuffer<u32>,
+    up_q: &WgpuBuffer<u32>,
+    up_sb: &WgpuBuffer<u32>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    num_experts: usize,
+    top_k: usize,
+    n: usize,
+    k: usize,
+    is_q8: bool,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
+) -> Result<()> {
     let label = if is_q8 {
         "q8_moe_gate_up_swiglu"
     } else {
@@ -231,11 +268,22 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed<T: DialectScalar<Wgsl> + Pod>(
         ],
         cacheable,
     );
-    device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wx, wy, wz);
-    })
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wx, wz, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+        })
+    } else {
+        device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups(wx, wy, wz);
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,6 +302,43 @@ pub(crate) fn dispatch_moe_down_reduce_indexed<T: DialectScalar<Wgsl> + Pod>(
     n: usize,
     k: usize,
     accumulate: bool,
+) -> Result<()> {
+    dispatch_moe_down_reduce_indexed_opt(
+        device,
+        mlp_in,
+        expert_indices,
+        expert_weights,
+        down_q,
+        down_sb,
+        out,
+        m,
+        num_experts,
+        top_k,
+        n,
+        k,
+        accumulate,
+        is_q8,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    mlp_in: &WgpuBuffer<T>,
+    expert_indices: &WgpuBuffer<u32>,
+    expert_weights: &WgpuBuffer<f32>,
+    down_q: &WgpuBuffer<u32>,
+    down_sb: &WgpuBuffer<u32>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    num_experts: usize,
+    top_k: usize,
+    n: usize,
+    k: usize,
+    accumulate: bool,
+    is_q8: bool,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
 ) -> Result<()> {
     let label = if is_q8 {
         "q8_moe_down_reduce"
@@ -345,11 +430,22 @@ pub(crate) fn dispatch_moe_down_reduce_indexed<T: DialectScalar<Wgsl> + Pod>(
         ],
         cacheable,
     );
-    device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wx, wy, 1);
-    })
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wx, 1, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+        })
+    } else {
+        device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,6 +463,41 @@ pub(crate) fn dispatch_matmul_head_masked<T: DialectScalar<Wgsl> + Pod>(
     n_heads: usize,
     d_head: usize,
     mask_output_heads: bool,
+) -> Result<()> {
+    dispatch_matmul_head_masked_opt(
+        device,
+        a,
+        q_weights,
+        scales_biases,
+        head_weights,
+        out,
+        m,
+        n,
+        k,
+        n_heads,
+        d_head,
+        mask_output_heads,
+        is_q8,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    a: &WgpuBuffer<T>,
+    q_weights: &WgpuBuffer<u32>,
+    scales_biases: &WgpuBuffer<u32>,
+    head_weights: &WgpuBuffer<T>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+    n_heads: usize,
+    d_head: usize,
+    mask_output_heads: bool,
+    is_q8: bool,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
 ) -> Result<()> {
     let label = if is_q8 {
         "q8_matmul_head_masked"
@@ -450,9 +581,20 @@ pub(crate) fn dispatch_matmul_head_masked<T: DialectScalar<Wgsl> + Pod>(
         ],
         cacheable,
     );
-    device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg, &[u_off]);
-        pass.dispatch_workgroups(wx, wy, 1);
-    })
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wx, 1, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+        })
+    } else {
+        device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[u_off]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        })
+    }
 }

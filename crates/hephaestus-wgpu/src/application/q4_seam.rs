@@ -690,6 +690,21 @@ fn dispatch_q4_matmul<T: DialectScalar<Wgsl> + Pod>(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    dispatch_q4_matmul_opt(device, a, q_weights, scales_biases, out, m, n, k, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    a: &WgpuBuffer<T>,
+    q_weights: &WgpuBuffer<u32>,
+    scales_biases: &WgpuBuffer<u32>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
+) -> Result<()> {
     ensure_f16_supported::<T>(device, "q4_matmul")?;
     validate_q4_matmul_shapes(
         a.len(),
@@ -708,7 +723,10 @@ fn dispatch_q4_matmul<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
-    let (m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
+    let (mut m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
+    if indirect_active_count.is_some() {
+        m_tile = 1;
+    }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q4_matmul workgroups_x")?;
     let wg_y = to_u32(m.div_ceil(m_tile as usize), "q4_matmul workgroups_y")?;
@@ -771,15 +789,30 @@ fn dispatch_q4_matmul<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    device.submit_pass_or_batch_retained(
-        "hephaestus-q4-matmul",
-        u_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        },
-    )
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(
+            "hephaestus-q4-matmul-indirect",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+            },
+        )
+    } else {
+        device.submit_pass_or_batch_retained(
+            "hephaestus-q4-matmul",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            },
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -794,6 +827,25 @@ fn dispatch_q4_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
     m: usize,
     n: usize,
     k: usize,
+) -> Result<()> {
+    dispatch_q4_gate_up_swiglu_opt(
+        device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    a: &WgpuBuffer<T>,
+    gate_q: &WgpuBuffer<u32>,
+    gate_sb: &WgpuBuffer<u32>,
+    up_q: &WgpuBuffer<u32>,
+    up_sb: &WgpuBuffer<u32>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
 ) -> Result<()> {
     ensure_f16_supported::<T>(device, "q4_gate_up_swiglu")?;
     validate_q4_gate_up_swiglu_shapes(
@@ -823,7 +875,10 @@ fn dispatch_q4_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
             ),
         });
     }
-    let (m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
+    let (mut m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
+    if indirect_active_count.is_some() {
+        m_tile = 1;
+    }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q4_gate_up_swiglu workgroups_x")?;
     let wg_y = to_u32(
@@ -910,15 +965,30 @@ fn dispatch_q4_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    device.submit_pass_or_batch_retained(
-        "hephaestus-q4-gate-up-swiglu",
-        u_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        },
-    )
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(
+            "hephaestus-q4-gate-up-swiglu-indirect",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+            },
+        )
+    } else {
+        device.submit_pass_or_batch_retained(
+            "hephaestus-q4-gate-up-swiglu",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            },
+        )
+    }
 }
 
 fn q8_a_load_pair_snippet(is_f16: bool, row_expr: &str, half_idx: u32) -> String {
@@ -1531,6 +1601,21 @@ fn dispatch_q8_matmul<T: DialectScalar<Wgsl> + Pod>(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    dispatch_q8_matmul_opt(device, a, q_weights, scales_biases, out, m, n, k, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    a: &WgpuBuffer<T>,
+    q_weights: &WgpuBuffer<u32>,
+    scales_biases: &WgpuBuffer<u32>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
+) -> Result<()> {
     ensure_f16_supported::<T>(device, "q8_matmul")?;
     validate_q8_matmul_shapes(
         a.len(),
@@ -1549,7 +1634,10 @@ fn dispatch_q8_matmul<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
-    let (m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
+    let (mut m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
+    if indirect_active_count.is_some() {
+        m_tile = 1;
+    }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q8_matmul workgroups_x")?;
     let wg_y = to_u32(m.div_ceil(m_tile as usize), "q8_matmul workgroups_y")?;
@@ -1612,15 +1700,30 @@ fn dispatch_q8_matmul<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    device.submit_pass_or_batch_retained(
-        "hephaestus-q8-matmul",
-        u_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        },
-    )
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(
+            "hephaestus-q8-matmul-indirect",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+            },
+        )
+    } else {
+        device.submit_pass_or_batch_retained(
+            "hephaestus-q8-matmul",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            },
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1635,6 +1738,25 @@ fn dispatch_q8_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
     m: usize,
     n: usize,
     k: usize,
+) -> Result<()> {
+    dispatch_q8_gate_up_swiglu_opt(
+        device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
+    device: &WgpuDevice,
+    a: &WgpuBuffer<T>,
+    gate_q: &WgpuBuffer<u32>,
+    gate_sb: &WgpuBuffer<u32>,
+    up_q: &WgpuBuffer<u32>,
+    up_sb: &WgpuBuffer<u32>,
+    out: &WgpuBuffer<T>,
+    m: usize,
+    n: usize,
+    k: usize,
+    indirect_active_count: Option<&WgpuBuffer<u32>>,
 ) -> Result<()> {
     ensure_f16_supported::<T>(device, "q8_gate_up_swiglu")?;
     validate_q8_gate_up_swiglu_shapes(
@@ -1664,7 +1786,10 @@ fn dispatch_q8_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
             ),
         });
     }
-    let (m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
+    let (mut m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
+    if indirect_active_count.is_some() {
+        m_tile = 1;
+    }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q8_gate_up_swiglu workgroups_x")?;
     let wg_y = to_u32(
@@ -1751,15 +1876,30 @@ fn dispatch_q8_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
         cacheable,
     );
 
-    device.submit_pass_or_batch_retained(
-        "hephaestus-q8-gate-up-swiglu",
-        u_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        },
-    )
+    if let Some(active_count) = indirect_active_count {
+        let (grid_buf, grid_off) = crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+            device, active_count, wg_x, 1, m, true,
+        )?;
+        device.submit_indirect_pass_or_batch_retained(
+            "hephaestus-q8-gate-up-swiglu-indirect",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+            },
+        )
+    } else {
+        device.submit_pass_or_batch_retained(
+            "hephaestus-q8-gate-up-swiglu",
+            u_binding.into_retained(),
+            |pass| {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[u_off]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            },
+        )
+    }
 }
 
 /// WGPU device marker implementing [`hephaestus_core::QuantizedMatmulOps`].
