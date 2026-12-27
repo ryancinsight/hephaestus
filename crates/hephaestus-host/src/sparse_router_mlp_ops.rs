@@ -50,10 +50,10 @@ fn eval_mlp_router_host_f64<T: HostLlmFloat>(
                 vf
             };
         }
-        let norm_feat = if cfg.norm_feature_weight != 0.0 {
-            f64::from(cfg.norm_feature_weight) * (rms + f64::from(base.norm_eps)).ln()
-        } else {
+        let norm_feat = if cfg.norm_feature_weight == 0.0 {
             0.0
+        } else {
+            f64::from(cfg.norm_feature_weight) * (rms + f64::from(base.norm_eps)).ln()
         };
 
         for h in 0..cfg.mlp_hidden {

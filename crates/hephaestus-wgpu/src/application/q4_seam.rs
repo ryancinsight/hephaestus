@@ -769,9 +769,16 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     };
 
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wg_x,
+                1,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };
@@ -833,9 +840,7 @@ fn dispatch_q4_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    dispatch_q4_gate_up_swiglu_opt(
-        device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k, None,
-    )
+    dispatch_q4_gate_up_swiglu_opt(device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,9 +953,16 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     };
 
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wg_x,
+                1,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };
@@ -1690,9 +1702,16 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     };
 
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wg_x,
+                1,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };
@@ -1754,9 +1773,7 @@ fn dispatch_q8_gate_up_swiglu<T: DialectScalar<Wgsl> + Pod>(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    dispatch_q8_gate_up_swiglu_opt(
-        device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k, None,
-    )
+    dispatch_q8_gate_up_swiglu_opt(device, a, gate_q, gate_sb, up_q, up_sb, out, m, n, k, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1869,9 +1886,16 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     };
 
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wg_x, 1, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wg_x,
+                1,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };

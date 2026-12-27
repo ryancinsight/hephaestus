@@ -2,13 +2,12 @@
 //! [`hephaestus_core::RowIndexedDecodeOps`].
 
 use hephaestus_core::{
-    HeadMaskedFlashDecodeConfig, HephaestusError, ModRouteConfig, MolHaltStepConfig,
-    Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, Result,
-    RowIndexedDecodeOps, SparseDepthLoopOps, validate_flash_decode_row_indexed,
-    validate_gather_scatter_rows, validate_mod_route_tokens, validate_moe_down_active_rows,
-    validate_moe_gate_up_active_rows, validate_mol_halt_step,
-    validate_quant_gate_up_active_rows, validate_quant_head_masked_active_rows,
-    validate_quant_matmul_active_rows,
+    HeadMaskedFlashDecodeConfig, HephaestusError, ModRouteConfig, MolHaltStepConfig, Q4_GROUP_SIZE,
+    Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, Result, RowIndexedDecodeOps,
+    SparseDepthLoopOps, validate_flash_decode_row_indexed, validate_gather_scatter_rows,
+    validate_mod_route_tokens, validate_moe_down_active_rows, validate_moe_gate_up_active_rows,
+    validate_mol_halt_step, validate_quant_gate_up_active_rows,
+    validate_quant_head_masked_active_rows, validate_quant_matmul_active_rows,
 };
 
 use crate::llm_ops::{HostLlmFloat, q4_dot_row, q8_dot_row};
@@ -93,12 +92,7 @@ fn dot_quant_row<T: HostLlmFloat>(
     }
 }
 
-fn key_visible(
-    ki: usize,
-    kv_len: usize,
-    win: Option<usize>,
-    sink: usize,
-) -> bool {
+fn key_visible(ki: usize, kv_len: usize, win: Option<usize>, sink: usize) -> bool {
     match win {
         None => true,
         Some(w) => {

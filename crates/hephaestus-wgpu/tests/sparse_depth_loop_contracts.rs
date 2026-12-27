@@ -1,5 +1,10 @@
 //! GPU vs Host parity contract tests for Cycle 17 zero-D2H `SparseDepthLoopOps`,
 //! `RowIndexedDecodeOps`, and `SparseRouterMlpOps` (`f32` and `F16`, batched indirect dispatch).
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
@@ -134,8 +139,7 @@ fn mol_halt_step_soft_and_hard_parity_f32_and_f16() {
         let h_ac = host.alloc_zeroed::<u32>(4).unwrap();
         HostSparseDepthLoopOps
             .mol_halt_step_into(
-                &host, &h_h, &h_n, &h_gw, gate_b, &h_rem, &h_cum, &h_act, &h_mol, &h_ar, &h_ac,
-                cfg,
+                &host, &h_h, &h_n, &h_gw, gate_b, &h_rem, &h_cum, &h_act, &h_mol, &h_ar, &h_ac, cfg,
             )
             .unwrap();
         let cfg_last = MolHaltStepConfig {
@@ -333,7 +337,10 @@ fn sparse_router_mlp_and_moh_parity_f32_and_f16() {
     let b2 = det_vec(num_slots, 10.0, 0.2);
     let lb = det_vec(num_slots, 11.0, 0.05);
 
-    for score_kind in [SparseRouterScoreKind::Softmax, SparseRouterScoreKind::Sigmoid] {
+    for score_kind in [
+        SparseRouterScoreKind::Softmax,
+        SparseRouterScoreKind::Sigmoid,
+    ] {
         let cfg = SparseRouterMlpConfig {
             base: SparseRouterConfig {
                 rows,
@@ -361,7 +368,9 @@ fn sparse_router_mlp_and_moh_parity_f32_and_f16() {
         let hi = host.alloc_zeroed::<u32>(rows * top_k).unwrap();
         let hw = host.alloc_zeroed::<f32>(rows * top_k).unwrap();
         HostSparseRouterMlpOps
-            .sparse_router_mlp_topk_into(&host, &hx, &hn, &hw1, &hb1, &hw2, &hb2, &hlb, &hi, &hw, cfg)
+            .sparse_router_mlp_topk_into(
+                &host, &hx, &hn, &hw1, &hb1, &hw2, &hb2, &hlb, &hi, &hw, cfg,
+            )
             .unwrap();
         let exp_idx = dl(&host, &hi);
         let exp_w = dl(&host, &hw);
@@ -376,7 +385,9 @@ fn sparse_router_mlp_and_moh_parity_f32_and_f16() {
         let gi = gpu.alloc_zeroed::<u32>(rows * top_k).unwrap();
         let gw = gpu.alloc_zeroed::<f32>(rows * top_k).unwrap();
         WgpuSparseRouterMlpOps
-            .sparse_router_mlp_topk_into(&gpu, &gx, &gn, &gw1, &gb1, &gw2, &gb2, &glb, &gi, &gw, cfg)
+            .sparse_router_mlp_topk_into(
+                &gpu, &gx, &gn, &gw1, &gb1, &gw2, &gb2, &glb, &gi, &gw, cfg,
+            )
             .unwrap();
         assert_eq!(dl(&gpu, &gi), exp_idx, "mlp router idx");
         assert_close(&dl(&gpu, &gw), &exp_w, 1e-4, "mlp router weights");
@@ -454,7 +465,9 @@ fn row_indexed_indirect_quant_moe_flash_decode_and_gather_scatter_parity() {
         .take(max_rows * n_q)
         .collect::<Vec<_>>();
     let exp_idx = vec![0_u32, 2, 1, 3, 2, 0, 3, 1, 0, 1, 2, 3, 1, 2, 3, 0];
-    let exp_wt = vec![0.6_f32, 0.4, 0.7, 0.3, 0.5, 0.5, 0.8, 0.2, 0.9, 0.1, 0.55, 0.45, 0.65, 0.35, 0.4, 0.6];
+    let exp_wt = vec![
+        0.6_f32, 0.4, 0.7, 0.3, 0.5, 0.5, 0.8, 0.2, 0.9, 0.1, 0.55, 0.45, 0.65, 0.35, 0.4, 0.6,
+    ];
 
     let hm_cfg = HeadMaskedFlashDecodeConfig {
         base: FlashDecodeConfig {
@@ -568,14 +581,40 @@ fn row_indexed_indirect_quant_moe_flash_decode_and_gather_scatter_parity() {
                 .unwrap();
             HostRowIndexedDecodeOps
                 .quant_moe_gate_up_swiglu_active_rows_into(
-                    &host, &h_gath, &h_eidx, &h_egq, &h_egsb, &h_euq, &h_eusb, &h_ac, &h_moe_mid,
-                    max_rows, num_experts, top_k, inter, hidden, is_q8,
+                    &host,
+                    &h_gath,
+                    &h_eidx,
+                    &h_egq,
+                    &h_egsb,
+                    &h_euq,
+                    &h_eusb,
+                    &h_ac,
+                    &h_moe_mid,
+                    max_rows,
+                    num_experts,
+                    top_k,
+                    inter,
+                    hidden,
+                    is_q8,
                 )
                 .unwrap();
             HostRowIndexedDecodeOps
                 .quant_moe_down_reduce_active_rows_into(
-                    &host, &h_moe_mid, &h_eidx, &h_ewt, &h_edq, &h_edsb, &h_ac, &h_moe_out,
-                    max_rows, num_experts, top_k, hidden, inter, false, is_q8,
+                    &host,
+                    &h_moe_mid,
+                    &h_eidx,
+                    &h_ewt,
+                    &h_edq,
+                    &h_edsb,
+                    &h_ac,
+                    &h_moe_out,
+                    max_rows,
+                    num_experts,
+                    top_k,
+                    hidden,
+                    inter,
+                    false,
+                    is_q8,
                 )
                 .unwrap();
             HostRowIndexedDecodeOps
@@ -623,9 +662,8 @@ fn row_indexed_indirect_quant_moe_flash_decode_and_gather_scatter_parity() {
             let g_fd_out = gpu.alloc_zeroed::<f32>(max_rows * n_q * d_head).unwrap();
 
             gpu.with_batch(|d| {
-                WgpuSparseDepthLoopOps.gather_rows_into(
-                    d, &g_src, &g_ids, &g_ac, &g_gath, max_rows, hidden,
-                )?;
+                WgpuSparseDepthLoopOps
+                    .gather_rows_into(d, &g_src, &g_ids, &g_ac, &g_gath, max_rows, hidden)?;
                 WgpuRowIndexedDecodeOps.quant_matmul_active_rows_into(
                     d, &g_gath, &g_wq, &g_wsb, &g_ac, &g_out_mm, max_rows, hidden, hidden, is_q8,
                 )?;
@@ -638,12 +676,38 @@ fn row_indexed_indirect_quant_moe_flash_decode_and_gather_scatter_parity() {
                     n_q, d_head, true, is_q8,
                 )?;
                 WgpuRowIndexedDecodeOps.quant_moe_gate_up_swiglu_active_rows_into(
-                    d, &g_gath, &g_eidx, &g_egq, &g_egsb, &g_euq, &g_eusb, &g_ac, &g_moe_mid,
-                    max_rows, num_experts, top_k, inter, hidden, is_q8,
+                    d,
+                    &g_gath,
+                    &g_eidx,
+                    &g_egq,
+                    &g_egsb,
+                    &g_euq,
+                    &g_eusb,
+                    &g_ac,
+                    &g_moe_mid,
+                    max_rows,
+                    num_experts,
+                    top_k,
+                    inter,
+                    hidden,
+                    is_q8,
                 )?;
                 WgpuRowIndexedDecodeOps.quant_moe_down_reduce_active_rows_into(
-                    d, &g_moe_mid, &g_eidx, &g_ewt, &g_edq, &g_edsb, &g_ac, &g_moe_out, max_rows,
-                    num_experts, top_k, hidden, inter, false, is_q8,
+                    d,
+                    &g_moe_mid,
+                    &g_eidx,
+                    &g_ewt,
+                    &g_edq,
+                    &g_edsb,
+                    &g_ac,
+                    &g_moe_out,
+                    max_rows,
+                    num_experts,
+                    top_k,
+                    hidden,
+                    inter,
+                    false,
+                    is_q8,
                 )?;
                 WgpuRowIndexedDecodeOps.flash_decode_row_indexed_into(
                     d, &g_q, &g_k, &g_v, &g_hw, &g_ids, &g_ac, &g_fd_out, max_rows, hm_cfg, true,
@@ -700,7 +764,12 @@ fn row_indexed_indirect_quant_moe_flash_decode_and_gather_scatter_parity() {
                 1e-4,
                 &format!("fd_{tag}_n{n_act}"),
             );
-            assert_close(&got_dst, &dl(&host, &h_dst), 1e-3, &format!("scatter_{tag}_n{n_act}"));
+            assert_close(
+                &got_dst,
+                &dl(&host, &h_dst),
+                1e-3,
+                &format!("scatter_{tag}_n{n_act}"),
+            );
             // Inactive rows must NOT have been overwritten!
             if n_act < max_rows {
                 assert_close(
@@ -810,9 +879,8 @@ fn indirect_clamping_zero_active_tail_f16_and_validation_guards() {
         let g_fd = gpu.alloc_zeroed::<F16>(max_rows * n_q * d_head).unwrap();
 
         gpu.with_batch(|d| {
-            WgpuSparseDepthLoopOps.gather_rows_into(
-                d, &g_src, &g_ids, &g_ac, &g_gath, max_rows, hidden,
-            )?;
+            WgpuSparseDepthLoopOps
+                .gather_rows_into(d, &g_src, &g_ids, &g_ac, &g_gath, max_rows, hidden)?;
             WgpuRowIndexedDecodeOps.quant_matmul_active_rows_into(
                 d, &g_gath, &g_wq, &g_wsb, &g_ac, &g_mm, max_rows, hidden, hidden, false,
             )?;

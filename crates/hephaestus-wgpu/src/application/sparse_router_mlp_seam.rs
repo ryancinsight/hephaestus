@@ -255,14 +255,17 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>) {{
     )
 }
 
-fn build_meta(cfg: SparseRouterMlpConfig, moh: Option<MohHeadExpandConfig>) -> Result<SparseRouterMlpMeta> {
+fn build_meta(
+    cfg: SparseRouterMlpConfig,
+    moh: Option<MohHeadExpandConfig>,
+) -> Result<SparseRouterMlpMeta> {
     let base = cfg.base;
     let score_kind = match base.score_kind {
         SparseRouterScoreKind::Softmax => 0,
         SparseRouterScoreKind::Sigmoid => 1,
     };
-    let (n_heads, n_kv_heads, num_shared_heads, route_by_kv_group, shared_weight_scale) =
-        moh.map_or((0, 0, 0, 0, 0.0), |m| {
+    let (n_heads, n_kv_heads, num_shared_heads, route_by_kv_group, shared_weight_scale) = moh
+        .map_or((0, 0, 0, 0, 0.0), |m| {
             (
                 m.n_heads,
                 m.n_kv_heads,

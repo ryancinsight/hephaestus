@@ -252,9 +252,16 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
         d_head: 0,
     };
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wx, wz, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wx,
+                wz,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };
@@ -419,9 +426,16 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
         d_head: 0,
     };
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wx, 1, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wx,
+                1,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };
@@ -575,9 +589,16 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
         d_head: to_u32(d_head, label)?,
     };
     let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-            device, active_count, wx, 1, m, true,
-        )?)
+        Some(
+            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
+                device,
+                active_count,
+                wx,
+                1,
+                m,
+                true,
+            )?,
+        )
     } else {
         None
     };
