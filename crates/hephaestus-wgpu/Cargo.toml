@@ -100,5 +100,9 @@ path = "tests/canary.rs"
 name = "q4_and_fused_llm_contracts"
 path = "tests/q4_and_fused_llm_contracts.rs"
 
+[[test]]
+name = "sparse_routing_contracts"
+path = "tests/sparse_routing_contracts.rs"
+
 [lints]
 workspace = true
