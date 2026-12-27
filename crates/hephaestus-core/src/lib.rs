@@ -166,6 +166,17 @@ pub use domain::sliding_window::{
 };
 pub use domain::sort::{SortOps, validate_sort_shape};
 pub use domain::sparse::{BatchSubmitOps, SparseOperatorOps, validate_csr};
+pub use domain::sparse_depth_loop_ops::{
+    ModRouteConfig, MolHaltStepConfig, RowIndexedDecodeOps, SparseDepthLoopOps,
+    validate_flash_decode_row_indexed, validate_gather_scatter_rows, validate_mod_route_tokens,
+    validate_moe_down_active_rows, validate_moe_gate_up_active_rows, validate_mol_halt_step,
+    validate_quant_gate_up_active_rows, validate_quant_head_masked_active_rows,
+    validate_quant_matmul_active_rows,
+};
+pub use domain::sparse_router_mlp_ops::{
+    SparseRouterMlpConfig, SparseRouterMlpOps, validate_moh_router_mlp_config,
+    validate_sparse_router_mlp_config,
+};
 pub use domain::sparse_routing_ops::{
     HeadMaskedFlashDecodeConfig, MohHeadExpandConfig, SPARSE_ROUTER_MAX_SLOTS, SparseRouterConfig,
     SparseRouterOps, SparseRouterScoreKind, validate_head_masked_flash_decode_config,

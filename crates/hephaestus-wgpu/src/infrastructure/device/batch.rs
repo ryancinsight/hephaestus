@@ -45,7 +45,8 @@ const SCRATCH_MIN_BYTES: u64 = 64 * 1024;
 
 const SCRATCH_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
-    .union(wgpu::BufferUsages::COPY_DST);
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::INDIRECT);
 
 /// Initial heap reservation for the per-batch uniform staging vector (64 KiB).
 const ARENA_STAGING_INITIAL_CAPACITY: usize = 64 * 1024;
@@ -168,6 +169,8 @@ pub(super) struct BatchInner {
     uniform_arena_buf: Option<wgpu::Buffer>,
     batch_scratch: Option<wgpu::Buffer>,
     retired_scratch: Vec<wgpu::Buffer>,
+    indirect_grid_buf: Option<wgpu::Buffer>,
+    indirect_grid_cursor: u32,
     uniform_staging: Vec<u8>,
     uniform_staging_spare: Vec<u8>,
 }
@@ -786,6 +789,7 @@ impl WgpuDevice {
         };
         let scratch_buf = state.batch_scratch.take();
         let retired_scratch = std::mem::take(&mut state.retired_scratch);
+        state.indirect_grid_cursor = 0;
         state.op_count = 0;
         Some(BatchFlushPayload {
             encoder,
@@ -958,6 +962,139 @@ impl WgpuDevice {
         self.submit_or_batch("hephaestus-clear-zero", [], |encoder| {
             encoder.clear_buffer(dst.raw(), 0, Some(clear_bytes));
         })
+    }
+
+    /// Return a disjoint 16-byte indirect-dispatch grid slot `(buffer, slot_index, cacheable)`
+    /// (`offset_bytes = slot_index * 16`). Lazily allocates a single 64 KiB (4,096-slot)
+    /// buffer per device when inside a batch, resetting `cursor = 0` on batch flush.
+    ///
+    /// Outside a batch, returns an ephemeral 16-byte buffer with `cacheable = false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::AllocationFailed`] if allocation fails.
+    pub(crate) fn next_indirect_grid_slot(&self) -> Result<(wgpu::Buffer, u32, bool)> {
+        const INDIRECT_SLOTS: u32 = 4096;
+        const INDIRECT_BYTES: u64 = (INDIRECT_SLOTS as u64) * 16;
+
+        loop {
+            let step = {
+                let mut state = self
+                    .batch_state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.depth == 0 {
+                    Ok(None)
+                } else if state.indirect_grid_cursor >= INDIRECT_SLOTS {
+                    Err(Self::take_flush_payload(&mut state))
+                } else {
+                    let buf = if let Some(ref b) = state.indirect_grid_buf {
+                        b.clone()
+                    } else {
+                        let b = self.allocate_buffer(&wgpu::BufferDescriptor {
+                            label: Some("hephaestus-indirect-grid-arena"),
+                            size: INDIRECT_BYTES,
+                            usage: SCRATCH_USAGES,
+                            mapped_at_creation: false,
+                        })?;
+                        state.indirect_grid_buf = Some(b.clone());
+                        b
+                    };
+                    let slot = state.indirect_grid_cursor;
+                    state.indirect_grid_cursor = state.indirect_grid_cursor.saturating_add(1);
+                    Ok(Some((buf, slot, true)))
+                }
+            };
+            match step {
+                Ok(Some(res)) => return Ok(res),
+                Ok(None) => {
+                    let buf = self.allocate_buffer(&wgpu::BufferDescriptor {
+                        label: Some("hephaestus-indirect-grid-ephemeral"),
+                        size: 16,
+                        usage: SCRATCH_USAGES,
+                        mapped_at_creation: false,
+                    })?;
+                    return Ok((buf, 0, false));
+                }
+                Err(Some(payload)) => {
+                    self.submit_flush_payload("hephaestus-batch-flush", payload)?;
+                }
+                Err(None) => {
+                    let mut state = self
+                        .batch_state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.indirect_grid_cursor = 0;
+                }
+            }
+        }
+    }
+
+    /// Encode an indirect-dispatched compute pass inside the current batch encoder
+    /// (closing any open compute pass first and after so indirect grid buffers are
+    /// never simultaneously bound as writable `STORAGE` and `INDIRECT` in one pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns any WGPU validation or submission error reported by immediate
+    /// submission or auto-flush.
+    pub(crate) fn submit_indirect_pass_or_batch_retained(
+        &self,
+        label: &'static str,
+        uniforms: impl IntoIterator<Item = RetainedUniform>,
+        encode: impl FnOnce(&mut wgpu::ComputePass<'_>),
+    ) -> Result<()> {
+        let flush_payload = {
+            let mut state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.depth == 0 {
+                drop(state);
+                let mut encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(label),
+                        timestamp_writes: None,
+                    });
+                    encode(&mut pass);
+                }
+                let uniforms_vec: Vec<RetainedUniform> = uniforms.into_iter().collect();
+                return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);
+            }
+            // Close prior pass on the same CommandEncoder (zero flush, zero CPU sync).
+            drop(state.compute_pass.take());
+            let mut encoder = state.encoder.take().unwrap_or_else(|| {
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("hephaestus-batch"),
+                    })
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                encode(&mut pass);
+            }
+            state.op_count = state.op_count.saturating_add(1);
+            state.uniforms.extend(uniforms);
+            state.encoder = Some(encoder);
+            if state.op_count >= BATCH_AUTO_FLUSH_OPS {
+                Self::take_flush_payload(&mut state)
+            } else {
+                None
+            }
+        };
+        if let Some(payload) = flush_payload {
+            self.submit_flush_payload("hephaestus-batch-flush", payload)?;
+        }
+        Ok(())
     }
 
     /// Encode a single compute dispatch into the shared open batch compute pass
