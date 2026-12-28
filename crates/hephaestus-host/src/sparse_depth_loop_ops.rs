@@ -437,16 +437,16 @@ macro_rules! impl_host_sparse_depth_loop {
                     {
                         return Err(idx_err("init_mol_state buffer length mismatch"));
                     }
-                    let ptrs = [
-                        remain.read().as_ptr() as usize,
-                        cum_halt.read().as_ptr() as usize,
-                        active_mask.read().as_ptr() as usize,
-                        active_rows.read().as_ptr() as usize,
-                        active_count.read().as_ptr() as usize,
+                    let ids = [
+                        remain.allocation_identity(),
+                        cum_halt.allocation_identity(),
+                        active_mask.allocation_identity(),
+                        active_rows.allocation_identity(),
+                        active_count.allocation_identity(),
                     ];
-                    for i in 0..ptrs.len() {
-                        for j in (i + 1)..ptrs.len() {
-                            if ptrs[i] == ptrs[j] {
+                    for i in 0..ids.len() {
+                        for j in (i + 1)..ids.len() {
+                            if std::ptr::eq(ids[i], ids[j]) {
                                 return Err(idx_err("init_mol_state buffers must not alias"));
                             }
                         }

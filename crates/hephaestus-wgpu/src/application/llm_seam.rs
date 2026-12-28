@@ -1341,7 +1341,9 @@ fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::QkNormRopeKvWrite);
-    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
+    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups)
+        && device.has_fixed_32_subgroups()
+    {
         let sg_key = (
             TypeId::of::<QkNormRopeKvWriteKernel>(),
             TypeId::of::<T>(),

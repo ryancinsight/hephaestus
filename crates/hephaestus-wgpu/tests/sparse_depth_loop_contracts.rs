@@ -2089,6 +2089,24 @@ fn topk_zero_active_rows_preserves_sentinel_and_guards_aliasing() {
         )
         .is_err()
     );
+    // Distinct empty buffers with batch == 0 must NOT trigger false-positive aliasing.
+    let h_e0 = host.alloc_zeroed::<f32>(0).unwrap();
+    let h_e1 = host.alloc_zeroed::<f32>(0).unwrap();
+    let h_u0 = host.alloc_zeroed::<u32>(0).unwrap();
+    let h_u1 = host.alloc_zeroed::<u32>(0).unwrap();
+    assert!(
+        <HostSparseDepthLoopOps as SparseDepthLoopOps<HostDevice, f32>>::init_mol_state_into(
+            &HostSparseDepthLoopOps,
+            &host,
+            &h_e0,
+            &h_e1,
+            &h_u0,
+            &h_u1,
+            &h_ac,
+            0,
+        )
+        .is_ok()
+    );
     // GPU active_count len < 4 rejected.
     let g_ac_short = gpu.upload(&[1_u32]).unwrap();
     assert!(
