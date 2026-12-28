@@ -69,6 +69,7 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     wg_y_threads: u32,
     use_subgroups: bool,
     fixed_32_sg: bool,
+    has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
@@ -92,7 +93,7 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     for r in 0..m_tile {
         let _ = writeln!(
             row_col_decls,
-            "        let r{r} = min(row_base + {r}u, params.m - 1u);"
+            "        let r{r} = min(row_base + {r}u, m_eff - 1u);"
         );
     }
     for c in 0..n_per_sg {
@@ -215,7 +216,7 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 sg_store,
-                "            if (col_base + {c}u < params.n && row_base + {r}u < params.m) {{\n\
+                "            if (col_base + {c}u < params.n && row_base + {r}u < m_eff) {{\n\
                  \x20               out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(sg_sum_{c}_{r});\n\
                  \x20           }}\n"
             );
@@ -238,7 +239,7 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 smem_write,
-                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
+                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < m_eff) {{\n\
                  \x20           out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(smem[{slot}][0] + smem[{slot}][1]);\n\
                  \x20       }}\n"
             );
@@ -300,6 +301,16 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
         (smem_str, "", smem_reduce)
     };
 
+    let active_binding = if has_active_count {
+        "@group(0) @binding(5) var<storage, read> active_count: array<u32>;\n"
+    } else {
+        ""
+    };
+    let m_eff_expr = if has_active_count {
+        "let m_eff = min(active_count[0], params.m);"
+    } else {
+        "let m_eff = params.m;"
+    };
     let cols_per_wg = wg_y_threads * n_per_sg;
     format!(
         r#"{prelude}
@@ -315,21 +326,26 @@ struct Q4MatmulMeta {{
 @group(0) @binding(2) var<storage, read> q_weights: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> scales_biases: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<{ty}>;
-
+{active_binding}
 {smem_decl}@compute @workgroup_size(32, {wg_y_threads}, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
+    let m_eff = {m_eff_placeholder};
+    let wg_col_base = wid.x * {cols_per_wg}u;
+    let row_base = wid.y * {m_tile}u;
+    if (wg_col_base >= params.n || row_base >= m_eff) {{
+        return;
+    }}
     let tid = lid.x;
     let lane_col = lid.y;
-    let col_base = wid.x * {cols_per_wg}u + lane_col * {n_per_sg}u;
-    let row_base = wid.y * {m_tile}u;
+    let col_base = wg_col_base + lane_col * {n_per_sg}u;
     let k_chunks = params.k >> 5u;
     let groups_per_row = params.k >> 6u;
     {k_a_stride_expr}
 
-{acc_decls}    if (col_base < params.n && row_base < params.m) {{
+{acc_decls}    if (col_base < params.n) {{
 {row_col_decls}        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {{
 {chunk_body}        }}
     }}
@@ -338,6 +354,12 @@ fn main(
 "#,
         prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
+        m_eff_placeholder = if has_active_count {
+            "min(active_count[0], params.m)"
+        } else {
+            let _ = m_eff_expr;
+            "params.m"
+        },
     )
 }
 
@@ -348,6 +370,7 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     wg_y_threads: u32,
     use_subgroups: bool,
     fixed_32_sg: bool,
+    has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
@@ -374,7 +397,7 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     for r in 0..m_tile {
         let _ = writeln!(
             row_col_decls,
-            "        let r{r} = min(row_base + {r}u, params.m - 1u);"
+            "        let r{r} = min(row_base + {r}u, m_eff - 1u);"
         );
     }
     for c in 0..n_per_sg {
@@ -512,7 +535,7 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 sg_store,
-                "            if (col_base + {c}u < params.n && row_base + {r}u < params.m) {{\n\
+                "            if (col_base + {c}u < params.n && row_base + {r}u < m_eff) {{\n\
                  \x20               let silu_g = select(sg_g_{c}_{r} / (1.0 + exp(-sg_g_{c}_{r})), 0.0, sg_g_{c}_{r} < -80.0);\n\
                  \x20               out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(silu_g * sg_u_{c}_{r});\n\
                  \x20           }}\n"
@@ -539,7 +562,7 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 smem_write,
-                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
+                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < m_eff) {{\n\
                  \x20           let g = smem_g[{slot}][0] + smem_g[{slot}][1];\n\
                  \x20           let u = smem_u[{slot}][0] + smem_u[{slot}][1];\n\
                  \x20           let silu_g = select(g / (1.0 + exp(-g)), 0.0, g < -80.0);\n\
@@ -607,6 +630,16 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
         (smem_str, "", smem_reduce)
     };
 
+    let active_binding = if has_active_count {
+        "@group(0) @binding(7) var<storage, read> active_count: array<u32>;\n"
+    } else {
+        ""
+    };
+    let m_eff_expr = if has_active_count {
+        "min(active_count[0], params.m)"
+    } else {
+        "params.m"
+    };
     let cols_per_wg = wg_y_threads * n_per_sg;
     format!(
         r#"{prelude}
@@ -624,21 +657,26 @@ struct Q4MatmulMeta {{
 @group(0) @binding(4) var<storage, read> up_q: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> up_sb: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out: array<{ty}>;
-
+{active_binding}
 {smem_decl}@compute @workgroup_size(32, {wg_y_threads}, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
+    let m_eff = {m_eff_expr};
+    let wg_col_base = wid.x * {cols_per_wg}u;
+    let row_base = wid.y * {m_tile}u;
+    if (wg_col_base >= params.n || row_base >= m_eff) {{
+        return;
+    }}
     let tid = lid.x;
     let lane_col = lid.y;
-    let col_base = wid.x * {cols_per_wg}u + lane_col * {n_per_sg}u;
-    let row_base = wid.y * {m_tile}u;
+    let col_base = wg_col_base + lane_col * {n_per_sg}u;
     let k_chunks = params.k >> 5u;
     let groups_per_row = params.k >> 6u;
     {k_a_stride_expr}
 
-{acc_decls}    if (col_base < params.n && row_base < params.m) {{
+{acc_decls}    if (col_base < params.n) {{
 {row_col_decls}        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {{
 {chunk_body}        }}
     }}
@@ -723,9 +761,14 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
-    let (mut m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
-    if indirect_active_count.is_some() {
-        m_tile = 1;
+    let (m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
+    let has_active_count = indirect_active_count.is_some();
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "q4_matmul active_count buffer must have len >= 1".to_string(),
+        });
     }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q4_matmul workgroups_x")?;
@@ -739,9 +782,14 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4Matmul);
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::FlashDecodePaged
+    } else {
+        DynamicLayoutKind::Q4Matmul
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -751,36 +799,45 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         );
         if let Ok(p) =
             try_cached_pipeline_with_layout(device, sg_key, "hephaestus-q4-matmul-sg", bgl, || {
-                q4_matmul_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, true, fixed_32_sg)
+                q4_matmul_shader::<T>(
+                    is_f16,
+                    m_tile,
+                    n_per_sg,
+                    wg_y_threads,
+                    true,
+                    fixed_32_sg,
+                    has_active_count,
+                )
             })
         {
             p
         } else {
             let fb_key = (TypeId::of::<Q4MatmulKernel>(), TypeId::of::<T>(), cfg_bits);
             cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-matmul", bgl, || {
-                q4_matmul_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+                q4_matmul_shader::<T>(
+                    is_f16,
+                    m_tile,
+                    n_per_sg,
+                    wg_y_threads,
+                    false,
+                    false,
+                    has_active_count,
+                )
             })
         }
     } else {
         let fb_key = (TypeId::of::<Q4MatmulKernel>(), TypeId::of::<T>(), cfg_bits);
         cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-matmul", bgl, || {
-            q4_matmul_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+            q4_matmul_shader::<T>(
+                is_f16,
+                m_tile,
+                n_per_sg,
+                wg_y_threads,
+                false,
+                false,
+                has_active_count,
+            )
         })
-    };
-
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wg_x,
-                1,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
     };
 
     let meta = Q4MatmulMeta {
@@ -791,40 +848,48 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bind_group = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::Q4Matmul,
-        "hephaestus-q4-matmul-bg",
-        &[
-            (u_buf, u_size),
-            (a.raw(), None),
-            (q_weights.raw(), None),
-            (scales_biases.raw(), None),
-            (out.raw(), None),
-        ],
-        cacheable,
-    );
-
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(
-            "hephaestus-q4-matmul-indirect",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-            },
+    let bind_group = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q4-matmul-active-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (q_weights.raw(), None),
+                (scales_biases.raw(), None),
+                (out.raw(), None),
+                (active_count.raw(), None),
+            ],
+            cacheable,
         )
     } else {
-        device.submit_pass_or_batch_retained(
-            "hephaestus-q4-matmul",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            },
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q4-matmul-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (q_weights.raw(), None),
+                (scales_biases.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
         )
-    }
+    };
+
+    device.submit_pass_or_batch_retained(
+        if has_active_count {
+            "hephaestus-q4-matmul-active"
+        } else {
+            "hephaestus-q4-matmul"
+        },
+        u_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -877,18 +942,24 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
+    let has_active_count = indirect_active_count.is_some();
+    let required_storage = if has_active_count { 7 } else { 6 };
     let max_storage = device.limits().max_storage_buffers_per_shader_stage;
-    if max_storage < 6 {
+    if max_storage < required_storage {
         return Err(HephaestusError::Unsupported {
             message: format!(
-                "q4_gate_up_swiglu requires max_storage_buffers_per_shader_stage >= 6, device has {max_storage}"
+                "q4_gate_up_swiglu requires max_storage_buffers_per_shader_stage >= {required_storage}, device has {max_storage}"
             ),
         });
     }
-    let (mut m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
-    if indirect_active_count.is_some() {
-        m_tile = 1;
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "q4_gate_up_swiglu active_count buffer must have len >= 1".to_string(),
+        });
     }
+    let (m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q4_gate_up_swiglu workgroups_x")?;
     let wg_y = to_u32(
@@ -904,9 +975,14 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4GateUpSwiGlu);
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::FlashDecodePagedTwoTier
+    } else {
+        DynamicLayoutKind::Q4GateUpSwiGlu
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -927,6 +1003,7 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
                     wg_y_threads,
                     true,
                     fixed_32_sg,
+                    has_active_count,
                 )
             },
         ) {
@@ -938,7 +1015,15 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
                 cfg_bits,
             );
             cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-gate-up-swiglu", bgl, || {
-                q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+                q4_gate_up_swiglu_shader::<T>(
+                    is_f16,
+                    m_tile,
+                    n_per_sg,
+                    wg_y_threads,
+                    false,
+                    false,
+                    has_active_count,
+                )
             })
         }
     } else {
@@ -948,23 +1033,16 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
             cfg_bits,
         );
         cached_pipeline_with_layout(device, fb_key, "hephaestus-q4-gate-up-swiglu", bgl, || {
-            q4_gate_up_swiglu_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+            q4_gate_up_swiglu_shader::<T>(
+                is_f16,
+                m_tile,
+                n_per_sg,
+                wg_y_threads,
+                false,
+                false,
+                has_active_count,
+            )
         })
-    };
-
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wg_x,
-                1,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
     };
 
     let meta = Q4MatmulMeta {
@@ -975,42 +1053,52 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bind_group = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::Q4GateUpSwiGlu,
-        "hephaestus-q4-gate-up-swiglu-bg",
-        &[
-            (u_buf, u_size),
-            (a.raw(), None),
-            (gate_q.raw(), None),
-            (gate_sb.raw(), None),
-            (up_q.raw(), None),
-            (up_sb.raw(), None),
-            (out.raw(), None),
-        ],
-        cacheable,
-    );
-
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(
-            "hephaestus-q4-gate-up-swiglu-indirect",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-            },
+    let bind_group = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q4-gate-up-swiglu-active-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (gate_q.raw(), None),
+                (gate_sb.raw(), None),
+                (up_q.raw(), None),
+                (up_sb.raw(), None),
+                (out.raw(), None),
+                (active_count.raw(), None),
+            ],
+            cacheable,
         )
     } else {
-        device.submit_pass_or_batch_retained(
-            "hephaestus-q4-gate-up-swiglu",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            },
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q4-gate-up-swiglu-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (gate_q.raw(), None),
+                (gate_sb.raw(), None),
+                (up_q.raw(), None),
+                (up_sb.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
         )
-    }
+    };
+
+    device.submit_pass_or_batch_retained(
+        if has_active_count {
+            "hephaestus-q4-gate-up-swiglu-active"
+        } else {
+            "hephaestus-q4-gate-up-swiglu"
+        },
+        u_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        },
+    )
 }
 
 fn q8_a_load_pair_snippet(is_f16: bool, row_expr: &str, half_idx: u32) -> String {
@@ -1037,6 +1125,7 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
     wg_y_threads: u32,
     use_subgroups: bool,
     fixed_32_sg: bool,
+    has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
@@ -1060,7 +1149,7 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
     for r in 0..m_tile {
         let _ = writeln!(
             row_col_decls,
-            "        let r{r} = min(row_base + {r}u, params.m - 1u);"
+            "        let r{r} = min(row_base + {r}u, m_eff - 1u);"
         );
     }
     for c in 0..n_per_sg {
@@ -1181,7 +1270,7 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 sg_store,
-                "            if (col_base + {c}u < params.n && row_base + {r}u < params.m) {{\n\
+                "            if (col_base + {c}u < params.n && row_base + {r}u < m_eff) {{\n\
                  \x20               out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(sg_sum_{c}_{r});\n\
                  \x20           }}\n"
             );
@@ -1204,7 +1293,7 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 smem_write,
-                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
+                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < m_eff) {{\n\
                  \x20           out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(smem[{slot}][0] + smem[{slot}][1]);\n\
                  \x20       }}\n"
             );
@@ -1266,6 +1355,16 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
         (smem_str, "", smem_reduce)
     };
 
+    let active_binding = if has_active_count {
+        "@group(0) @binding(5) var<storage, read> active_count: array<u32>;\n"
+    } else {
+        ""
+    };
+    let m_eff_expr = if has_active_count {
+        "min(active_count[0], params.m)"
+    } else {
+        "params.m"
+    };
     let cols_per_wg = wg_y_threads * n_per_sg;
     format!(
         r#"{prelude}
@@ -1281,21 +1380,26 @@ struct Q4MatmulMeta {{
 @group(0) @binding(2) var<storage, read> q_weights: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> scales_biases: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<{ty}>;
-
+{active_binding}
 {smem_decl}@compute @workgroup_size(32, {wg_y_threads}, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
+    let m_eff = {m_eff_expr};
+    let wg_col_base = wid.x * {cols_per_wg}u;
+    let row_base = wid.y * {m_tile}u;
+    if (wg_col_base >= params.n || row_base >= m_eff) {{
+        return;
+    }}
     let tid = lid.x;
     let lane_col = lid.y;
-    let col_base = wid.x * {cols_per_wg}u + lane_col * {n_per_sg}u;
-    let row_base = wid.y * {m_tile}u;
+    let col_base = wg_col_base + lane_col * {n_per_sg}u;
     let k_chunks = params.k >> 4u;
     let groups_per_row = params.k >> 6u;
     {k_a_stride_expr}
 
-{acc_decls}    if (col_base < params.n && row_base < params.m) {{
+{acc_decls}    if (col_base < params.n) {{
 {row_col_decls}        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {{
 {chunk_body}        }}
     }}
@@ -1314,6 +1418,7 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     wg_y_threads: u32,
     use_subgroups: bool,
     fixed_32_sg: bool,
+    has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
@@ -1340,7 +1445,7 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     for r in 0..m_tile {
         let _ = writeln!(
             row_col_decls,
-            "        let r{r} = min(row_base + {r}u, params.m - 1u);"
+            "        let r{r} = min(row_base + {r}u, m_eff - 1u);"
         );
     }
     for c in 0..n_per_sg {
@@ -1474,7 +1579,7 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 sg_store,
-                "            if (col_base + {c}u < params.n && row_base + {r}u < params.m) {{\n\
+                "            if (col_base + {c}u < params.n && row_base + {r}u < m_eff) {{\n\
                  \x20               let silu_g = select(sg_g_{c}_{r} / (1.0 + exp(-sg_g_{c}_{r})), 0.0, sg_g_{c}_{r} < -80.0);\n\
                  \x20               out[(row_base + {r}u) * params.n + (col_base + {c}u)] = {ty}(silu_g * sg_u_{c}_{r});\n\
                  \x20           }}\n"
@@ -1501,7 +1606,7 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
             );
             let _ = write!(
                 smem_write,
-                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < params.m) {{\n\
+                "        if ((col_base + {c}u) < params.n && (row_base + {r}u) < m_eff) {{\n\
                  \x20           let g = smem_g[{slot}][0] + smem_g[{slot}][1];\n\
                  \x20           let u = smem_u[{slot}][0] + smem_u[{slot}][1];\n\
                  \x20           let silu_g = select(g / (1.0 + exp(-g)), 0.0, g < -80.0);\n\
@@ -1569,6 +1674,16 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
         (smem_str, "", smem_reduce)
     };
 
+    let active_binding = if has_active_count {
+        "@group(0) @binding(7) var<storage, read> active_count: array<u32>;\n"
+    } else {
+        ""
+    };
+    let m_eff_expr = if has_active_count {
+        "min(active_count[0], params.m)"
+    } else {
+        "params.m"
+    };
     let cols_per_wg = wg_y_threads * n_per_sg;
     format!(
         r#"{prelude}
@@ -1586,21 +1701,26 @@ struct Q4MatmulMeta {{
 @group(0) @binding(4) var<storage, read> up_q: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> up_sb: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out: array<{ty}>;
-
+{active_binding}
 {smem_decl}@compute @workgroup_size(32, {wg_y_threads}, 1)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
+    let m_eff = {m_eff_expr};
+    let wg_col_base = wid.x * {cols_per_wg}u;
+    let row_base = wid.y * {m_tile}u;
+    if (wg_col_base >= params.n || row_base >= m_eff) {{
+        return;
+    }}
     let tid = lid.x;
     let lane_col = lid.y;
-    let col_base = wid.x * {cols_per_wg}u + lane_col * {n_per_sg}u;
-    let row_base = wid.y * {m_tile}u;
+    let col_base = wg_col_base + lane_col * {n_per_sg}u;
     let k_chunks = params.k >> 4u;
     let groups_per_row = params.k >> 6u;
     {k_a_stride_expr}
 
-{acc_decls}    if (col_base < params.n && row_base < params.m) {{
+{acc_decls}    if (col_base < params.n) {{
 {row_col_decls}        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {{
 {chunk_body}        }}
     }}
@@ -1656,9 +1776,14 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
-    let (mut m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
-    if indirect_active_count.is_some() {
-        m_tile = 1;
+    let (m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
+    let has_active_count = indirect_active_count.is_some();
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "q8_matmul active_count buffer must have len >= 1".to_string(),
+        });
     }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q8_matmul workgroups_x")?;
@@ -1672,9 +1797,14 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4Matmul);
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::FlashDecodePaged
+    } else {
+        DynamicLayoutKind::Q4Matmul
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -1684,36 +1814,45 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         );
         if let Ok(p) =
             try_cached_pipeline_with_layout(device, sg_key, "hephaestus-q8-matmul-sg", bgl, || {
-                q8_matmul_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, true, fixed_32_sg)
+                q8_matmul_shader::<T>(
+                    is_f16,
+                    m_tile,
+                    n_per_sg,
+                    wg_y_threads,
+                    true,
+                    fixed_32_sg,
+                    has_active_count,
+                )
             })
         {
             p
         } else {
             let fb_key = (TypeId::of::<Q8MatmulKernel>(), TypeId::of::<T>(), cfg_bits);
             cached_pipeline_with_layout(device, fb_key, "hephaestus-q8-matmul", bgl, || {
-                q8_matmul_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+                q8_matmul_shader::<T>(
+                    is_f16,
+                    m_tile,
+                    n_per_sg,
+                    wg_y_threads,
+                    false,
+                    false,
+                    has_active_count,
+                )
             })
         }
     } else {
         let fb_key = (TypeId::of::<Q8MatmulKernel>(), TypeId::of::<T>(), cfg_bits);
         cached_pipeline_with_layout(device, fb_key, "hephaestus-q8-matmul", bgl, || {
-            q8_matmul_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+            q8_matmul_shader::<T>(
+                is_f16,
+                m_tile,
+                n_per_sg,
+                wg_y_threads,
+                false,
+                false,
+                has_active_count,
+            )
         })
-    };
-
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wg_x,
-                1,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
     };
 
     let meta = Q4MatmulMeta {
@@ -1724,40 +1863,48 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bind_group = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::Q4Matmul,
-        "hephaestus-q8-matmul-bg",
-        &[
-            (u_buf, u_size),
-            (a.raw(), None),
-            (q_weights.raw(), None),
-            (scales_biases.raw(), None),
-            (out.raw(), None),
-        ],
-        cacheable,
-    );
-
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(
-            "hephaestus-q8-matmul-indirect",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-            },
+    let bind_group = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q8-matmul-active-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (q_weights.raw(), None),
+                (scales_biases.raw(), None),
+                (out.raw(), None),
+                (active_count.raw(), None),
+            ],
+            cacheable,
         )
     } else {
-        device.submit_pass_or_batch_retained(
-            "hephaestus-q8-matmul",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            },
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q8-matmul-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (q_weights.raw(), None),
+                (scales_biases.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
         )
-    }
+    };
+
+    device.submit_pass_or_batch_retained(
+        if has_active_count {
+            "hephaestus-q8-matmul-active"
+        } else {
+            "hephaestus-q8-matmul"
+        },
+        u_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1810,18 +1957,24 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
+    let has_active_count = indirect_active_count.is_some();
+    let required_storage = if has_active_count { 7 } else { 6 };
     let max_storage = device.limits().max_storage_buffers_per_shader_stage;
-    if max_storage < 6 {
+    if max_storage < required_storage {
         return Err(HephaestusError::Unsupported {
             message: format!(
-                "q8_gate_up_swiglu requires max_storage_buffers_per_shader_stage >= 6, device has {max_storage}"
+                "q8_gate_up_swiglu requires max_storage_buffers_per_shader_stage >= {required_storage}, device has {max_storage}"
             ),
         });
     }
-    let (mut m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
-    if indirect_active_count.is_some() {
-        m_tile = 1;
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "q8_gate_up_swiglu active_count buffer must have len >= 1".to_string(),
+        });
     }
+    let (m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
     let wg_x = to_u32(n.div_ceil(cols_per_wg), "q8_gate_up_swiglu workgroups_x")?;
     let wg_y = to_u32(
@@ -1837,9 +1990,14 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4GateUpSwiGlu);
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::FlashDecodePagedTwoTier
+    } else {
+        DynamicLayoutKind::Q4GateUpSwiGlu
+    };
+    let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -1860,6 +2018,7 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
                     wg_y_threads,
                     true,
                     fixed_32_sg,
+                    has_active_count,
                 )
             },
         ) {
@@ -1871,7 +2030,15 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
                 cfg_bits,
             );
             cached_pipeline_with_layout(device, fb_key, "hephaestus-q8-gate-up-swiglu", bgl, || {
-                q8_gate_up_swiglu_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+                q8_gate_up_swiglu_shader::<T>(
+                    is_f16,
+                    m_tile,
+                    n_per_sg,
+                    wg_y_threads,
+                    false,
+                    false,
+                    has_active_count,
+                )
             })
         }
     } else {
@@ -1881,23 +2048,16 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
             cfg_bits,
         );
         cached_pipeline_with_layout(device, fb_key, "hephaestus-q8-gate-up-swiglu", bgl, || {
-            q8_gate_up_swiglu_shader::<T>(is_f16, m_tile, n_per_sg, wg_y_threads, false, false)
+            q8_gate_up_swiglu_shader::<T>(
+                is_f16,
+                m_tile,
+                n_per_sg,
+                wg_y_threads,
+                false,
+                false,
+                has_active_count,
+            )
         })
-    };
-
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wg_x,
-                1,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
     };
 
     let meta = Q4MatmulMeta {
@@ -1908,42 +2068,52 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bind_group = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::Q4GateUpSwiGlu,
-        "hephaestus-q8-gate-up-swiglu-bg",
-        &[
-            (u_buf, u_size),
-            (a.raw(), None),
-            (gate_q.raw(), None),
-            (gate_sb.raw(), None),
-            (up_q.raw(), None),
-            (up_sb.raw(), None),
-            (out.raw(), None),
-        ],
-        cacheable,
-    );
-
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(
-            "hephaestus-q8-gate-up-swiglu-indirect",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-            },
+    let bind_group = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q8-gate-up-swiglu-active-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (gate_q.raw(), None),
+                (gate_sb.raw(), None),
+                (up_q.raw(), None),
+                (up_sb.raw(), None),
+                (out.raw(), None),
+                (active_count.raw(), None),
+            ],
+            cacheable,
         )
     } else {
-        device.submit_pass_or_batch_retained(
-            "hephaestus-q8-gate-up-swiglu",
-            u_binding.into_retained(),
-            |pass| {
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bind_group, &[u_off]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            },
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-q8-gate-up-swiglu-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (gate_q.raw(), None),
+                (gate_sb.raw(), None),
+                (up_q.raw(), None),
+                (up_sb.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
         )
-    }
+    };
+
+    device.submit_pass_or_batch_retained(
+        if has_active_count {
+            "hephaestus-q8-gate-up-swiglu-active"
+        } else {
+            "hephaestus-q8-gate-up-swiglu"
+        },
+        u_binding.into_retained(),
+        |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[u_off]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        },
+    )
 }
 
 /// WGPU device marker implementing [`hephaestus_core::QuantizedMatmulOps`].
@@ -2223,3 +2393,61 @@ macro_rules! impl_wgpu_q4_ops {
 }
 
 impl_wgpu_q4_ops!(f32, F16);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::naga::{
+        front::wgsl::parse_str,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    fn validate_wgsl(src: &str, label: &str, use_sg: bool) {
+        let module = parse_str(src).unwrap_or_else(|e| panic!("{label} parse failed: {e}\n{src}"));
+        let mut caps = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        if src.contains("enable f16;") {
+            caps |= Capabilities::SHADER_FLOAT16;
+        }
+        if use_sg {
+            caps |= Capabilities::SUBGROUP;
+        }
+        let mut validator = Validator::new(ValidationFlags::all(), caps);
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label} validate failed: {e:?}\n{src}"));
+    }
+
+    #[test]
+    fn q4_q8_active_row_shaders_validate_under_naga() {
+        for m_tile in [1, 4] {
+            for has_active in [false, true] {
+                for (use_sg, fixed_32) in [(false, false), (true, false), (true, true)] {
+                    validate_wgsl(
+                        &q4_matmul_shader::<f32>(false, m_tile, 2, 4, use_sg, fixed_32, has_active),
+                        "q4_matmul_f32",
+                        use_sg,
+                    );
+                    validate_wgsl(
+                        &q4_gate_up_swiglu_shader::<F16>(
+                            true, m_tile, 1, 4, use_sg, fixed_32, has_active,
+                        ),
+                        "q4_swiglu_f16",
+                        use_sg,
+                    );
+                    validate_wgsl(
+                        &q8_matmul_shader::<F16>(true, m_tile, 2, 4, use_sg, fixed_32, has_active),
+                        "q8_matmul_f16",
+                        use_sg,
+                    );
+                    validate_wgsl(
+                        &q8_gate_up_swiglu_shader::<f32>(
+                            false, m_tile, 1, 4, use_sg, fixed_32, has_active,
+                        ),
+                        "q8_swiglu_f32",
+                        use_sg,
+                    );
+                }
+            }
+        }
+    }
+}

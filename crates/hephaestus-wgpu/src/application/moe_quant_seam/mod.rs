@@ -39,8 +39,20 @@ struct MoeQuantMeta {
 const _: () = assert!(core::mem::size_of::<MoeQuantMeta>() == 32);
 
 struct MoeGateUpKernel;
+struct MoeGateUpGroupedKernel;
 struct MoeDownReduceKernel;
+struct MoeDownReduceGroupedKernel;
 struct QuantMatmulHeadMaskedKernel;
+
+const GROUPED_MAX_M: usize = 8;
+const GROUPED_MAX_EXPERTS: usize = 32;
+const GROUPED_MAX_SLOTS: usize = 64;
+
+fn use_grouped_moe(m: usize, num_experts: usize, top_k: usize) -> bool {
+    (2..=GROUPED_MAX_M).contains(&m)
+        && num_experts <= GROUPED_MAX_EXPERTS
+        && m.saturating_mul(top_k) <= GROUPED_MAX_SLOTS
+}
 
 fn ensure_f16<T: 'static>(device: &WgpuDevice, op: &str) -> Result<()> {
     if TypeId::of::<T>() == TypeId::of::<F16>()
@@ -55,7 +67,10 @@ fn ensure_f16<T: 'static>(device: &WgpuDevice, op: &str) -> Result<()> {
 
 /// WGSL helper computing `(dot_val, sum_a)` over one chunk (Q4 = 32 weights, Q8 = 16 weights).
 mod shaders;
-use shaders::{matmul_head_masked_shader, moe_down_reduce_shader, moe_gate_up_swiglu_shader};
+use shaders::{
+    matmul_head_masked_shader, moe_down_reduce_grouped_shader, moe_down_reduce_shader,
+    moe_gate_up_swiglu_grouped_shader, moe_gate_up_swiglu_shader,
+};
 fn pick_pipeline<T: DialectScalar<Wgsl>>(
     device: &WgpuDevice,
     marker: TypeId,
@@ -214,33 +229,64 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
     if m == 0 || top_k == 0 || n == 0 || k == 0 {
         return Ok(());
     }
+    let has_active_count = indirect_active_count.is_some();
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("{label} active_count buffer must have len >= 1"),
+        });
+    }
+    let grouped = use_grouped_moe(m, num_experts, top_k);
     let wx = to_u32(n.div_ceil(4), label)?;
-    let wy = to_u32(m, label)?;
-    let wz = to_u32(top_k, label)?;
+    let (wy, wz) = if grouped {
+        (to_u32(num_experts, label)?, 1)
+    } else {
+        (to_u32(m, label)?, to_u32(top_k, label)?)
+    };
     check_grid_3d(device, wx, wy, wz, label)?;
-    check_storage_limits(
-        device,
-        7,
-        &[
-            a.raw().size(),
-            expert_indices.raw().size(),
-            gate_q.raw().size(),
-            gate_sb.raw().size(),
-            up_q.raw().size(),
-            up_sb.raw().size(),
-            out.raw().size(),
-        ],
-        label,
-    )?;
+    let required_buffers = if has_active_count { 8 } else { 7 };
+    let mut sizes = vec![
+        a.raw().size(),
+        expert_indices.raw().size(),
+        gate_q.raw().size(),
+        gate_sb.raw().size(),
+        up_q.raw().size(),
+        up_sb.raw().size(),
+        out.raw().size(),
+    ];
+    if let Some(active_count) = indirect_active_count {
+        sizes.push(active_count.raw().size());
+    }
+    check_storage_limits(device, required_buffers, &sizes, label)?;
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let pipeline = pick_pipeline::<T>(
-        device,
-        TypeId::of::<MoeGateUpKernel>(),
-        u32::from(is_q8),
-        DynamicLayoutKind::MoeGateUpSwiGluIndexed,
-        "hephaestus-moe-gate-up-swiglu",
-        |sg, f32sg| moe_gate_up_swiglu_shader::<T>(is_q8, is_f16, sg, f32sg),
-    );
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::MohRouterMlpWeights
+    } else {
+        DynamicLayoutKind::MoeGateUpSwiGluIndexed
+    };
+    let cfg_bits = u32::from(is_q8) | (u32::from(has_active_count) << 1);
+    let pipeline = if grouped {
+        pick_pipeline::<T>(
+            device,
+            TypeId::of::<MoeGateUpGroupedKernel>(),
+            cfg_bits,
+            layout_kind,
+            "hephaestus-moe-gate-up-swiglu-grouped",
+            |sg, f32sg| {
+                moe_gate_up_swiglu_grouped_shader::<T>(is_q8, is_f16, sg, f32sg, has_active_count)
+            },
+        )
+    } else {
+        pick_pipeline::<T>(
+            device,
+            TypeId::of::<MoeGateUpKernel>(),
+            cfg_bits,
+            layout_kind,
+            "hephaestus-moe-gate-up-swiglu",
+            |sg, f32sg| moe_gate_up_swiglu_shader::<T>(is_q8, is_f16, sg, f32sg, has_active_count),
+        )
+    };
     let meta = MoeQuantMeta {
         m: to_u32(m, label)?,
         n: to_u32(n, label)?,
@@ -251,50 +297,47 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
         n_heads: 0,
         d_head: 0,
     };
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wx,
-                wz,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
-    };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bg = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::MoeGateUpSwiGluIndexed,
-        "hephaestus-moe-gate-up-bg",
-        &[
-            (u_buf, u_size),
-            (a.raw(), None),
-            (expert_indices.raw(), None),
-            (gate_q.raw(), None),
-            (gate_sb.raw(), None),
-            (up_q.raw(), None),
-            (up_sb.raw(), None),
-            (out.raw(), None),
-        ],
-        cacheable,
-    );
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-        })
+    let bg = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-moe-gate-up-active-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (expert_indices.raw(), None),
+                (gate_q.raw(), None),
+                (gate_sb.raw(), None),
+                (up_q.raw(), None),
+                (up_sb.raw(), None),
+                (active_count.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
+        )
     } else {
-        device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups(wx, wy, wz);
-        })
-    }
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-moe-gate-up-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (expert_indices.raw(), None),
+                (gate_q.raw(), None),
+                (gate_sb.raw(), None),
+                (up_q.raw(), None),
+                (up_sb.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
+        )
+    };
+    device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[u_off]);
+        pass.dispatch_workgroups(wx, wy, wz);
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,31 +433,59 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
         }
         return Ok(());
     }
+    let has_active_count = indirect_active_count.is_some();
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("{label} active_count buffer must have len >= 1"),
+        });
+    }
+    let grouped = use_grouped_moe(m, num_experts, top_k);
     let wx = to_u32(n.div_ceil(4), label)?;
-    let wy = to_u32(m, label)?;
+    let wy = if grouped { 1 } else { to_u32(m, label)? };
     check_grid_3d(device, wx, wy, 1, label)?;
-    check_storage_limits(
-        device,
-        6,
-        &[
-            mlp_in.raw().size(),
-            expert_indices.raw().size(),
-            expert_weights.raw().size(),
-            down_q.raw().size(),
-            down_sb.raw().size(),
-            out.raw().size(),
-        ],
-        label,
-    )?;
+    let required_buffers = if has_active_count { 7 } else { 6 };
+    let mut sizes = vec![
+        mlp_in.raw().size(),
+        expert_indices.raw().size(),
+        expert_weights.raw().size(),
+        down_q.raw().size(),
+        down_sb.raw().size(),
+        out.raw().size(),
+    ];
+    if let Some(active_count) = indirect_active_count {
+        sizes.push(active_count.raw().size());
+    }
+    check_storage_limits(device, required_buffers, &sizes, label)?;
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let pipeline = pick_pipeline::<T>(
-        device,
-        TypeId::of::<MoeDownReduceKernel>(),
-        u32::from(is_q8),
-        DynamicLayoutKind::Q4GateUpSwiGlu,
-        "hephaestus-moe-down-reduce",
-        |sg, f32sg| moe_down_reduce_shader::<T>(is_q8, is_f16, sg, f32sg),
-    );
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::MoeGateUpSwiGluIndexed
+    } else {
+        DynamicLayoutKind::Q4GateUpSwiGlu
+    };
+    let cfg_bits = u32::from(is_q8) | (u32::from(has_active_count) << 1);
+    let pipeline = if grouped {
+        pick_pipeline::<T>(
+            device,
+            TypeId::of::<MoeDownReduceGroupedKernel>(),
+            cfg_bits,
+            layout_kind,
+            "hephaestus-moe-down-reduce-grouped",
+            |sg, f32sg| {
+                moe_down_reduce_grouped_shader::<T>(is_q8, is_f16, sg, f32sg, has_active_count)
+            },
+        )
+    } else {
+        pick_pipeline::<T>(
+            device,
+            TypeId::of::<MoeDownReduceKernel>(),
+            cfg_bits,
+            layout_kind,
+            "hephaestus-moe-down-reduce",
+            |sg, f32sg| moe_down_reduce_shader::<T>(is_q8, is_f16, sg, f32sg, has_active_count),
+        )
+    };
     let meta = MoeQuantMeta {
         m: to_u32(m, label)?,
         n: to_u32(n, label)?,
@@ -425,49 +496,45 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
         n_heads: 0,
         d_head: 0,
     };
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wx,
-                1,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
-    };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bg = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::Q4GateUpSwiGlu,
-        "hephaestus-moe-down-bg",
-        &[
-            (u_buf, u_size),
-            (mlp_in.raw(), None),
-            (expert_indices.raw(), None),
-            (expert_weights.raw(), None),
-            (down_q.raw(), None),
-            (down_sb.raw(), None),
-            (out.raw(), None),
-        ],
-        cacheable,
-    );
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-        })
+    let bg = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-moe-down-active-bg",
+            &[
+                (u_buf, u_size),
+                (mlp_in.raw(), None),
+                (expert_indices.raw(), None),
+                (expert_weights.raw(), None),
+                (down_q.raw(), None),
+                (down_sb.raw(), None),
+                (active_count.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
+        )
     } else {
-        device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        })
-    }
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-moe-down-bg",
+            &[
+                (u_buf, u_size),
+                (mlp_in.raw(), None),
+                (expert_indices.raw(), None),
+                (expert_weights.raw(), None),
+                (down_q.raw(), None),
+                (down_sb.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
+        )
+    };
+    device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[u_off]);
+        pass.dispatch_workgroups(wx, wy, 1);
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,30 +620,57 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
-    let wx = to_u32(n.div_ceil(4), label)?;
-    let wy = to_u32(m, label)?;
+    let has_active_count = indirect_active_count.is_some();
+    if let Some(active_count) = indirect_active_count
+        && active_count.is_empty()
+    {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: format!("{label} active_count buffer must have len >= 1"),
+        });
+    }
+    let m_tile: u32 = if m <= 1 { 1 } else { 4 };
+    let wx = to_u32(n.div_ceil(8), label)?;
+    let wy = to_u32(m.div_ceil(m_tile as usize), label)?;
     check_grid_3d(device, wx, wy, 1, label)?;
-    check_storage_limits(
-        device,
-        5,
-        &[
-            a.raw().size(),
-            q_weights.raw().size(),
-            scales_biases.raw().size(),
-            out.raw().size(),
-            head_weights.raw().size(),
-        ],
-        label,
-    )?;
+    let required_buffers = if has_active_count { 6 } else { 5 };
+    let mut sizes = vec![
+        a.raw().size(),
+        q_weights.raw().size(),
+        scales_biases.raw().size(),
+        out.raw().size(),
+        head_weights.raw().size(),
+    ];
+    if let Some(active_count) = indirect_active_count {
+        sizes.push(active_count.raw().size());
+    }
+    check_storage_limits(device, required_buffers, &sizes, label)?;
     let is_f16 = TypeId::of::<T>() == TypeId::of::<F16>();
-    let cfg_bits = u32::from(is_q8) | (u32::from(mask_output_heads) << 1);
+    let layout_kind = if has_active_count {
+        DynamicLayoutKind::Q4GateUpSwiGlu
+    } else {
+        DynamicLayoutKind::FlashDecodePaged
+    };
+    let cfg_bits = u32::from(is_q8)
+        | (u32::from(mask_output_heads) << 1)
+        | (u32::from(has_active_count) << 2)
+        | (m_tile << 3);
     let pipeline = pick_pipeline::<T>(
         device,
         TypeId::of::<QuantMatmulHeadMaskedKernel>(),
         cfg_bits,
-        DynamicLayoutKind::FlashDecodePaged,
+        layout_kind,
         "hephaestus-quant-matmul-head-masked",
-        |sg, f32sg| matmul_head_masked_shader::<T>(is_q8, is_f16, mask_output_heads, sg, f32sg),
+        |sg, f32sg| {
+            matmul_head_masked_shader::<T>(
+                is_q8,
+                is_f16,
+                mask_output_heads,
+                sg,
+                f32sg,
+                m_tile,
+                has_active_count,
+            )
+        },
     );
     let meta = MoeQuantMeta {
         m: to_u32(m, label)?,
@@ -588,46 +682,41 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
         n_heads: to_u32(n_heads, label)?,
         d_head: to_u32(d_head, label)?,
     };
-    let indirect_grid = if let Some(active_count) = indirect_active_count {
-        Some(
-            crate::application::sparse_depth_loop_seam::prepare_indirect_grid(
-                device,
-                active_count,
-                wx,
-                1,
-                m,
-                true,
-            )?,
-        )
-    } else {
-        None
-    };
     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bg = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::FlashDecodePaged,
-        "hephaestus-quant-matmul-hm-bg",
-        &[
-            (u_buf, u_size),
-            (a.raw(), None),
-            (q_weights.raw(), None),
-            (scales_biases.raw(), None),
-            (out.raw(), None),
-            (head_weights.raw(), None),
-        ],
-        cacheable,
-    );
-    if let Some((grid_buf, grid_off)) = indirect_grid {
-        device.submit_indirect_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
-        })
+    let bg = if let Some(active_count) = indirect_active_count {
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-quant-matmul-hm-active-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (q_weights.raw(), None),
+                (scales_biases.raw(), None),
+                (head_weights.raw(), None),
+                (active_count.raw(), None),
+                (out.raw(), None),
+            ],
+            cacheable,
+        )
     } else {
-        device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups(wx, wy, 1);
-        })
-    }
+        device.cached_dynamic_bind_group(
+            layout_kind,
+            "hephaestus-quant-matmul-hm-bg",
+            &[
+                (u_buf, u_size),
+                (a.raw(), None),
+                (q_weights.raw(), None),
+                (scales_biases.raw(), None),
+                (out.raw(), None),
+                (head_weights.raw(), None),
+            ],
+            cacheable,
+        )
+    };
+    device.submit_pass_or_batch_retained(label, u_binding.into_retained(), |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[u_off]);
+        pass.dispatch_workgroups(wx, wy, 1);
+    })
 }

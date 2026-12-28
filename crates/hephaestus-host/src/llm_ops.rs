@@ -5,7 +5,8 @@
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
-    FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig, HephaestusError,
+    DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig,
+    HephaestusError,
     LinearAttentionOps, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
     QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, Result, RmsNormOps,
     RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
@@ -1353,6 +1354,74 @@ macro_rules! impl_host_llm_ops {
                         v_cache,
                         cfg,
                     )
+                }
+
+                fn q_norm_rope_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    q_norm_weight: &HostBuffer<$ty>,
+                    cos: &HostBuffer<$ty>,
+                    sin: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    batch: usize,
+                    n_q: usize,
+                    seq_len: usize,
+                    d_head: usize,
+                    pos_offset: usize,
+                    eps: f32,
+                    apply_q_norm: bool,
+                ) -> Result<()> {
+                    validate_rope_shape(q.len(), cos.len(), sin.len(), out.len(), batch, n_q, seq_len, d_head, pos_offset)?;
+                    if !eps.is_finite() || eps < 0.0 {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: format!("q_norm_rope_into eps must be finite and >= 0, got {eps}"),
+                        });
+                    }
+                    if apply_q_norm && q_norm_weight.len() != d_head {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: format!(
+                                "q_norm_rope_into q_norm_weight len ({}) != d_head ({d_head})",
+                                q_norm_weight.len()
+                            ),
+                        });
+                    }
+                    if batch == 0 || n_q == 0 || seq_len == 0 || d_head == 0 {
+                        return Ok(());
+                    }
+                    let qv: Vec<f32> = q.read().iter().map(|v| v.to_f32_val()).collect();
+                    let nw: Vec<f32> = q_norm_weight.read().iter().map(|v| v.to_f32_val()).collect();
+                    let cv: Vec<f32> = cos.read().iter().map(|v| v.to_f32_val()).collect();
+                    let sv: Vec<f32> = sin.read().iter().map(|v| v.to_f32_val()).collect();
+                    let half = d_head / 2;
+                    let mut out_v = out.write();
+                    for b in 0..batch {
+                        for h in 0..n_q {
+                            for s in 0..seq_len {
+                                let base = ((b * n_q + h) * seq_len + s) * d_head;
+                                let inv_rms = if apply_q_norm {
+                                    let mut sq = 0.0_f64;
+                                    for d in 0..d_head {
+                                        let v = f64::from(qv[base + d]);
+                                        sq += v * v;
+                                    }
+                                    (1.0 / (sq / (d_head as f64) + f64::from(eps)).sqrt()) as f32
+                                } else {
+                                    1.0
+                                };
+                                let t_base = (pos_offset + s) * half;
+                                for d in 0..half {
+                                    let x0 = if apply_q_norm { qv[base + d] * inv_rms * nw[d] } else { qv[base + d] };
+                                    let x1 = if apply_q_norm { qv[base + d + half] * inv_rms * nw[d + half] } else { qv[base + d + half] };
+                                    let c = cv[t_base + d];
+                                    let sn = sv[t_base + d];
+                                    out_v[base + d] = <$ty as HostLlmFloat>::from_f32_val(x0 * c - x1 * sn);
+                                    out_v[base + d + half] = <$ty as HostLlmFloat>::from_f32_val(x1 * c + x0 * sn);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
                 }
             }
 

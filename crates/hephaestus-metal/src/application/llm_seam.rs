@@ -212,6 +212,39 @@ macro_rules! impl_metal_llm_ops {
                         cfg,
                     )
                 }
+
+                fn q_norm_rope_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    q_norm_weight: &MetalBuffer<$ty>,
+                    cos: &MetalBuffer<$ty>,
+                    sin: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    batch: usize,
+                    n_q: usize,
+                    seq_len: usize,
+                    d_head: usize,
+                    pos_offset: usize,
+                    eps: f32,
+                    apply_q_norm: bool,
+                ) -> Result<()> {
+                    self.inner.q_norm_rope_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &q_norm_weight.inner,
+                        &cos.inner,
+                        &sin.inner,
+                        &out.inner,
+                        batch,
+                        n_q,
+                        seq_len,
+                        d_head,
+                        pos_offset,
+                        eps,
+                        apply_q_norm,
+                    )
+                }
             }
 
             impl QuantizedMatmulOps<MetalDevice, $ty> for MetalQuantizedMatmulOps {
@@ -931,6 +964,56 @@ macro_rules! impl_metal_llm_ops {
                         &dst.inner,
                         max_rows,
                         hidden,
+                    )
+                }
+
+                fn init_mol_state_into(
+                    &self,
+                    device: &MetalDevice,
+                    remain: &MetalBuffer<f32>,
+                    cum_halt: &MetalBuffer<f32>,
+                    active_mask: &MetalBuffer<u32>,
+                    active_rows: &MetalBuffer<u32>,
+                    active_count: &MetalBuffer<u32>,
+                    batch: usize,
+                ) -> Result<()> {
+                    <hephaestus_wgpu::WgpuSparseDepthLoopOps as SparseDepthLoopOps<
+                        hephaestus_wgpu::WgpuDevice,
+                        $ty,
+                    >>::init_mol_state_into(
+                        &self.inner,
+                        device.wgpu_device(),
+                        &remain.inner,
+                        &cum_halt.inner,
+                        &active_mask.inner,
+                        &active_rows.inner,
+                        &active_count.inner,
+                        batch,
+                    )
+                }
+
+                fn scatter_add_weighted_scaled_rows_into(
+                    &self,
+                    device: &MetalDevice,
+                    src_delta: &MetalBuffer<$ty>,
+                    row_ids: &MetalBuffer<u32>,
+                    row_weights: &MetalBuffer<f32>,
+                    active_count: &MetalBuffer<u32>,
+                    dst: &MetalBuffer<$ty>,
+                    max_rows: usize,
+                    hidden: usize,
+                    scale: f32,
+                ) -> Result<()> {
+                    self.inner.scatter_add_weighted_scaled_rows_into(
+                        device.wgpu_device(),
+                        &src_delta.inner,
+                        &row_ids.inner,
+                        &row_weights.inner,
+                        &active_count.inner,
+                        &dst.inner,
+                        max_rows,
+                        hidden,
+                        scale,
                     )
                 }
             }
