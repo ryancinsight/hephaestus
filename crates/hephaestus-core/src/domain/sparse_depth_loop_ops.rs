@@ -155,6 +155,81 @@ pub trait SparseDepthLoopOps<D: ComputeDevice, T: Pod> {
         max_rows: usize,
         hidden: usize,
     ) -> Result<()>;
+
+    /// Initialize MoL halting state buffers (`remain = 1.0`, `cum_halt = 0.0`,
+    /// `active_mask = 1`, `active_rows = 0..batch`, `active_count = [batch, 1, 1, 0]`)
+    /// directly on device with zero host allocations or mid-step readbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on shape/aliasing errors or
+    /// [`HephaestusError::Unsupported`] if the backend does not override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn init_mol_state_into(
+        &self,
+        _device: &D,
+        _remain: &D::Buffer<f32>,
+        _cum_halt: &D::Buffer<f32>,
+        _active_mask: &D::Buffer<u32>,
+        _active_rows: &D::Buffer<u32>,
+        _active_count: &D::Buffer<u32>,
+        _batch: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement init_mol_state_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Scatter-add `(row_weights[i] * scale) * src_delta[i]` into `dst[row_ids[i]]`
+    /// for `i < active_count[0]`, fusing a constant residual multiplier (`scale`).
+    ///
+    /// Callers must ensure `row_ids[0..min(active_count[0], max_rows)]` contains unique indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on non-finite `scale`, shape, or
+    /// aliasing errors; returns [`HephaestusError::Unsupported`] if the backend does not
+    /// override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_add_weighted_scaled_rows_into(
+        &self,
+        device: &D,
+        src_delta: &D::Buffer<T>,
+        row_ids: &D::Buffer<u32>,
+        row_weights: &D::Buffer<f32>,
+        active_count: &D::Buffer<u32>,
+        dst: &D::Buffer<T>,
+        max_rows: usize,
+        hidden: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if !scale.is_finite() {
+            return Err(cfg_err(format!(
+                "scatter_add_weighted_scaled_rows_into scale must be finite, got {scale}"
+            )));
+        }
+        if (scale - 1.0).abs() == 0.0 {
+            return self.scatter_add_weighted_rows_into(
+                device,
+                src_delta,
+                row_ids,
+                row_weights,
+                active_count,
+                dst,
+                max_rows,
+                hidden,
+            );
+        }
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement scatter_add_weighted_scaled_rows_into for scale={scale}",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Companion seam for indirectly-dispatched row-indexed Flash-Decode and quantized

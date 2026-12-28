@@ -17,8 +17,8 @@ use hephaestus_core::{
 
 use self::shaders::{
     flash_decode_row_indexed_shader, flash_decode_row_indexed_vec4_shader, gather_rows_shader,
-    mod_route_tokens_shader, mol_halt_step_shader, scatter_add_weighted_rows_shader,
-    write_indirect_grid_shader,
+    init_mol_state_shader, mod_route_tokens_shader, mol_halt_step_shader,
+    scatter_add_weighted_rows_shader,
 };
 use crate::application::flash_decode_seam::supports_fixed_32_subgroups;
 use crate::application::moe_quant_seam::{
@@ -43,7 +43,7 @@ pub struct WgpuSparseDepthLoopOps;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WgpuRowIndexedDecodeOps;
 
-struct IndirectGridKernel;
+struct InitMolStateKernel;
 struct MolHaltStepKernel;
 struct ModRouteKernel;
 struct GatherRowsKernel;
@@ -52,12 +52,8 @@ struct FlashDecodeRowIndexedKernel;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GridMeta {
-    wx: u32,
-    wz: u32,
-    max_rows: u32,
-    slot_idx: u32,
-    y_is_active: u32,
+struct InitMolMeta {
+    batch: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
@@ -102,7 +98,7 @@ struct ModMeta {
 struct RowMeta {
     max_rows: u32,
     hidden: u32,
-    _pad0: u32,
+    scale: f32,
     _pad1: u32,
 }
 
@@ -146,60 +142,6 @@ fn check_storage_count(device: &WgpuDevice, need: u32, label: &str) -> Result<()
         });
     }
     Ok(())
-}
-
-/// Allocate a disjoint 16-byte indirect-dispatch slot `(buf, byte_offset)` and
-/// populate `[wx, min(n_active, max_rows), wz, 0]` (or `[wx, 1, n_active, 0]` when
-/// `y_is_active == false`), setting `[0, 0, 0, 0]` when `n_active == 0`.
-pub(crate) fn prepare_indirect_grid(
-    device: &WgpuDevice,
-    active_count: &WgpuBuffer<u32>,
-    wx: u32,
-    wz: u32,
-    max_rows: usize,
-    y_is_active: bool,
-) -> Result<(wgpu::Buffer, u64)> {
-    let (grid_buf, slot_idx, grid_cacheable) = device.next_indirect_grid_slot()?;
-    let meta = GridMeta {
-        wx,
-        wz,
-        max_rows: to_u32(max_rows, "indirect max_rows")?,
-        slot_idx,
-        y_is_active: u32::from(y_is_active),
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    };
-    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
-    let pipeline = cached_pipeline_with_layout(
-        device,
-        (TypeId::of::<IndirectGridKernel>(), TypeId::of::<u32>(), 0),
-        "hephaestus-write-indirect-grid",
-        bgl,
-        write_indirect_grid_shader,
-    );
-    let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
-    let bg = device.cached_dynamic_bind_group(
-        DynamicLayoutKind::FlashDecodeMerge,
-        "hephaestus-write-indirect-grid-bg",
-        &[
-            (u_buf, u_size),
-            (active_count.raw(), None),
-            (&grid_buf, None),
-        ],
-        cacheable && grid_cacheable,
-    );
-    device.submit_indirect_pass_or_batch_retained(
-        "hephaestus-write-indirect-grid",
-        u_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bg, &[u_off]);
-            pass.dispatch_workgroups(1, 1, 1);
-        },
-    )?;
-    Ok((grid_buf, u64::from(slot_idx) * 16))
 }
 
 macro_rules! impl_wgpu_sparse_depth_loop {
@@ -442,13 +384,10 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                             message: "gather_rows dst must not alias inputs".to_owned(),
                         });
                     }
-                    let (grid_buf, grid_off) = prepare_indirect_grid(
-                        device, active_count, 1, 1, max_rows, true,
-                    )?;
                     let meta = RowMeta {
                         max_rows: to_u32(max_rows, "gather max_rows")?,
                         hidden: to_u32(hidden, "gather hidden")?,
-                        _pad0: 0,
+                        scale: 1.0,
                         _pad1: 0,
                     };
                     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::Q4Matmul);
@@ -473,13 +412,20 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         ],
                         cacheable,
                     );
-                    device.submit_indirect_pass_or_batch_retained(
+                    let wy = to_u32(max_rows, "gather wy")?;
+                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    if wy > max_wg {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: format!("gather_rows wy ({wy}) exceeds limit ({max_wg})"),
+                        });
+                    }
+                    device.submit_pass_or_batch_retained(
                         "hephaestus-gather-rows",
                         u_binding.into_retained(),
                         |pass| {
                             pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &bg, &[u_off]);
-                            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+                            pass.dispatch_workgroups(1, wy, 1);
                         },
                     )
                 }
@@ -495,11 +441,114 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     max_rows: usize,
                     hidden: usize,
                 ) -> Result<()> {
-                    ensure_f16::<$ty>(device, "scatter_add_weighted_rows")?;
+                    self.scatter_add_weighted_scaled_rows_into(
+                        device,
+                        src_delta,
+                        row_ids,
+                        row_weights,
+                        active_count,
+                        dst,
+                        max_rows,
+                        hidden,
+                        1.0,
+                    )
+                }
+
+                fn init_mol_state_into(
+                    &self,
+                    device: &WgpuDevice,
+                    remain: &WgpuBuffer<f32>,
+                    cum_halt: &WgpuBuffer<f32>,
+                    active_mask: &WgpuBuffer<u32>,
+                    active_rows: &WgpuBuffer<u32>,
+                    active_count: &WgpuBuffer<u32>,
+                    batch: usize,
+                ) -> Result<()> {
+                    if remain.len() != batch
+                        || cum_halt.len() != batch
+                        || active_mask.len() != batch
+                        || active_rows.len() != batch
+                        || active_count.len() < 4
+                    {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "init_mol_state buffer length mismatch".to_owned(),
+                        });
+                    }
+                    let bufs = [
+                        remain.raw(), cum_halt.raw(), active_mask.raw(),
+                        active_rows.raw(), active_count.raw(),
+                    ];
+                    for i in 0..bufs.len() {
+                        for j in (i + 1)..bufs.len() {
+                            if bufs[i] == bufs[j] {
+                                return Err(HephaestusError::InvalidConfiguration {
+                                    message: "init_mol_state buffers must not alias".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    let meta = InitMolMeta {
+                        batch: to_u32(batch, "init_mol batch")?,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    };
+                    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::InitMolState);
+                    let pipeline = cached_pipeline_with_layout(
+                        device,
+                        (TypeId::of::<InitMolStateKernel>(), TypeId::of::<u32>(), 0),
+                        "hephaestus-init-mol-state",
+                        bgl,
+                        init_mol_state_shader,
+                    );
+                    let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+                    let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
+                    let bg = device.cached_dynamic_bind_group(
+                        DynamicLayoutKind::InitMolState,
+                        "hephaestus-init-mol-state-bg",
+                        &[
+                            (u_buf, u_size),
+                            (remain.raw(), None),
+                            (cum_halt.raw(), None),
+                            (active_mask.raw(), None),
+                            (active_rows.raw(), None),
+                            (active_count.raw(), None),
+                        ],
+                        cacheable,
+                    );
+                    device.submit_pass_or_batch_retained(
+                        "hephaestus-init-mol-state",
+                        u_binding.into_retained(),
+                        |pass| {
+                            pass.set_pipeline(&pipeline);
+                            pass.set_bind_group(0, &bg, &[u_off]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        },
+                    )
+                }
+
+                fn scatter_add_weighted_scaled_rows_into(
+                    &self,
+                    device: &WgpuDevice,
+                    src_delta: &WgpuBuffer<$ty>,
+                    row_ids: &WgpuBuffer<u32>,
+                    row_weights: &WgpuBuffer<f32>,
+                    active_count: &WgpuBuffer<u32>,
+                    dst: &WgpuBuffer<$ty>,
+                    max_rows: usize,
+                    hidden: usize,
+                    scale: f32,
+                ) -> Result<()> {
+                    if !scale.is_finite() {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: format!("scatter_add_weighted_scaled_rows scale must be finite, got {scale}"),
+                        });
+                    }
+                    ensure_f16::<$ty>(device, "scatter_add_weighted_scaled_rows")?;
                     validate_gather_scatter_rows(
                         src_delta.len(), row_ids.len(), Some(row_weights.len()),
                         active_count.len(), dst.len(), max_rows, hidden,
-                        "scatter_add_weighted_rows",
+                        "scatter_add_weighted_scaled_rows",
                     )?;
                     if max_rows == 0 || hidden == 0 {
                         return Ok(());
@@ -510,16 +559,13 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         || dst.raw() == active_count.raw()
                     {
                         return Err(HephaestusError::InvalidConfiguration {
-                            message: "scatter_add_weighted_rows dst must not alias inputs".to_owned(),
+                            message: "scatter_add_weighted_scaled_rows dst must not alias inputs".to_owned(),
                         });
                     }
-                    let (grid_buf, grid_off) = prepare_indirect_grid(
-                        device, active_count, 1, 1, max_rows, true,
-                    )?;
                     let meta = RowMeta {
                         max_rows: to_u32(max_rows, "scatter max_rows")?,
                         hidden: to_u32(hidden, "scatter hidden")?,
-                        _pad0: 0,
+                        scale,
                         _pad1: 0,
                     };
                     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::MohRouterWeights);
@@ -545,13 +591,20 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         ],
                         cacheable,
                     );
-                    device.submit_indirect_pass_or_batch_retained(
+                    let wy = to_u32(max_rows, "scatter wy")?;
+                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    if wy > max_wg {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: format!("scatter_add_weighted_scaled_rows wy ({wy}) exceeds limit ({max_wg})"),
+                        });
+                    }
+                    device.submit_pass_or_batch_retained(
                         "hephaestus-scatter-add-weighted-rows",
                         u_binding.into_retained(),
                         |pass| {
                             pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &bg, &[u_off]);
-                            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+                            pass.dispatch_workgroups(1, wy, 1);
                         },
                     )
                 }
@@ -573,10 +626,22 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     head_masked: bool,
                 ) -> Result<()> {
                     ensure_f16::<$ty>(device, "flash_decode_row_indexed")?;
+                    check_storage_count(device, 7, "flash_decode_row_indexed")?;
                     validate_flash_decode_row_indexed(
                         q.len(), k_cache.len(), v_cache.len(), head_weights.len(),
                         row_ids.len(), active_count.len(), out.len(), max_rows, hm_cfg, head_masked,
                     )?;
+                    if out.aliases(q)
+                        || out.aliases(k_cache)
+                        || out.aliases(v_cache)
+                        || out.aliases(head_weights)
+                        || out.raw() == row_ids.raw()
+                        || out.raw() == active_count.raw()
+                    {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "flash_decode_row_indexed out must not alias inputs".to_string(),
+                        });
+                    }
                     if max_rows == 0 {
                         return Ok(());
                     }
@@ -609,10 +674,17 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         num_shared_kv_heads: to_u32(hm_cfg.num_shared_kv_heads, "fd sh_kv")?,
                         scale: cfg.scale,
                     };
-                    let (grid_buf, grid_off) = prepare_indirect_grid(
-                        device, active_count, to_u32(cfg.n_q, "fd n_q")?, 1, max_rows, false,
-                    )?;
-                    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeTwoTier);
+                    let wx = to_u32(cfg.n_q, "fd n_q")?;
+                    let wz = to_u32(max_rows, "fd max_rows")?;
+                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    if wx > max_wg || wz > max_wg {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: format!(
+                                "flash_decode_row_indexed grid ({wx}, 1, {wz}) exceeds limit ({max_wg})"
+                            ),
+                        });
+                    }
+                    let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePagedTwoTier);
                     let vec4_bytes = 4 * core::mem::size_of::<$ty>() as u64;
                     let use_vec4 = cfg.d_head > 0
                         && cfg.d_head <= 128
@@ -651,7 +723,7 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
                     let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
                     let bg = device.cached_dynamic_bind_group(
-                        DynamicLayoutKind::FlashDecodeTwoTier,
+                        DynamicLayoutKind::FlashDecodePagedTwoTier,
                         "hephaestus-flash-decode-row-indexed-bg",
                         &[
                             (u_buf, u_size),
@@ -661,16 +733,17 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                             (head_weights.raw(), None),
                             (row_ids.raw(), None),
                             (out.raw(), None),
+                            (active_count.raw(), None),
                         ],
                         cacheable,
                     );
-                    device.submit_indirect_pass_or_batch_retained(
+                    device.submit_pass_or_batch_retained(
                         "hephaestus-flash-decode-row-indexed",
                         u_binding.into_retained(),
                         |pass| {
                             pass.set_pipeline(&pipeline);
                             pass.set_bind_group(0, &bg, &[u_off]);
-                            pass.dispatch_workgroups_indirect(&grid_buf, grid_off);
+                            pass.dispatch_workgroups(wx, 1, wz);
                         },
                     )
                 }
@@ -848,7 +921,7 @@ mod shader_compile_tests {
         else {
             return;
         };
-        let bgl = dev.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeTwoTier);
+        let bgl = dev.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePagedTwoTier);
         let has_f16 = dev.supports_device_feature(DeviceFeature::ShaderF16);
         try_cached_pipeline_with_layout(
             &dev,

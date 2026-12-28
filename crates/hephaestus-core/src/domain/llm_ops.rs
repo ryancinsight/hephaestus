@@ -554,6 +554,41 @@ pub trait RotaryEmbeddingOps<D: ComputeDevice, T: Pod> {
             ),
         })
     }
+
+    /// Fused per-head Q-RMSNorm + NeoX half-rotated RoPE for read-only Shared-KV
+    /// loops (`q`, `out`: `[batch, n_q, seq_len, d_head]`, or `[batch, seq_len=1, n_q, d_head]`).
+    ///
+    /// Supports both in-place (`q` aliasing `out`) and out-of-place execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes, odd `d_head`,
+    /// or negative/non-finite `eps`; returns [`HephaestusError::Unsupported`] if the backend
+    /// does not override this method.
+    #[allow(clippy::too_many_arguments)]
+    fn q_norm_rope_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _q_norm_weight: &D::Buffer<T>,
+        _cos: &D::Buffer<T>,
+        _sin: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _batch: usize,
+        _n_q: usize,
+        _seq_len: usize,
+        _d_head: usize,
+        _pos_offset: usize,
+        _eps: f32,
+        _apply_q_norm: bool,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement q_norm_rope_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Number of weights sharing a single `(scale, bias)` half-precision pair in

@@ -1,44 +1,37 @@
 //! WGSL shaders for zero-D2H SparseMoL halting, SparseMoD token routing,
-//! indirect grid generation, row gather/scatter-add, and row-indexed Flash-Decode.
+//! device-side MoL state initialization, row gather/scatter-add, and row-indexed Flash-Decode.
 
 use hephaestus_core::{DialectScalar, Wgsl};
 
-pub(super) fn write_indirect_grid_shader() -> String {
+pub(super) fn init_mol_state_shader() -> String {
     r"
-struct GridMeta {
-    wx: u32,
-    wz: u32,
-    max_rows: u32,
-    slot_idx: u32,
-    y_is_active: u32,
+struct InitMolMeta {
+    batch: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
 }
-@group(0) @binding(0) var<uniform> params: GridMeta;
-@group(0) @binding(1) var<storage, read> active_count: array<u32>;
-@group(0) @binding(2) var<storage, read_write> indirect_out: array<u32>;
+@group(0) @binding(0) var<uniform> params: InitMolMeta;
+@group(0) @binding(1) var<storage, read_write> remain: array<f32>;
+@group(0) @binding(2) var<storage, read_write> cum_halt: array<f32>;
+@group(0) @binding(3) var<storage, read_write> active_mask: array<u32>;
+@group(0) @binding(4) var<storage, read_write> active_rows: array<u32>;
+@group(0) @binding(5) var<storage, read_write> active_count: array<u32>;
 
-@compute @workgroup_size(1)
-fn main() {
-    let n = min(active_count[0], params.max_rows);
-    let base = params.slot_idx * 4u;
-    if (n == 0u) {
-        indirect_out[base] = 0u;
-        indirect_out[base + 1u] = 0u;
-        indirect_out[base + 2u] = 0u;
-        indirect_out[base + 3u] = 0u;
-    } else if (params.y_is_active != 0u) {
-        indirect_out[base] = params.wx;
-        indirect_out[base + 1u] = n;
-        indirect_out[base + 2u] = params.wz;
-        indirect_out[base + 3u] = 0u;
-    } else {
-        // Flash-Decode row-indexed: [n_q, 1, n_active].
-        indirect_out[base] = params.wx;
-        indirect_out[base + 1u] = 1u;
-        indirect_out[base + 2u] = n;
-        indirect_out[base + 3u] = 0u;
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lid.x;
+    for (var r: u32 = i; r < params.batch; r = r + 64u) {
+        remain[r] = 1.0;
+        cum_halt[r] = 0.0;
+        active_mask[r] = 1u;
+        active_rows[r] = r;
+    }
+    if (i == 0u) {
+        active_count[0] = params.batch;
+        active_count[1] = 1u;
+        active_count[2] = 1u;
+        active_count[3] = 0u;
     }
 }
 "
@@ -75,6 +68,10 @@ struct MolMeta {{
 @group(0) @binding(8) var<storage, read_write> out_active_rows: array<u32>;
 @group(0) @binding(9) var<storage, read_write> out_active_count: array<u32>;
 
+var<workgroup> smem_sq: array<f32, 256>;
+var<workgroup> smem_dot: array<f32, 256>;
+var<workgroup> smem_wr: f32;
+
 fn sigmoid_stable(x: f32) -> f32 {{
     if (x >= 0.0) {{
         return 1.0 / (1.0 + exp(-x));
@@ -83,82 +80,103 @@ fn sigmoid_stable(x: f32) -> f32 {{
     return e / (1.0 + e);
 }}
 
-@compute @workgroup_size(1)
-fn main() {{
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
+    let tid = lid.x;
     var n_active: u32 = 0u;
     let h_dim = params.hidden;
     let inv_h = 1.0 / f32(h_dim);
     for (var row: u32 = 0u; row < params.rows; row = row + 1u) {{
         let rbase = row * h_dim;
-        var w_r: f32 = 0.0;
-        if (params.is_last_loop != 0u) {{
-            if (active_mask[row] != 0u || params.is_first_accum != 0u) {{
-                w_r = remain[row];
-                remain[row] = 0.0;
-                active_mask[row] = 0u;
-            }}
-        }} else if (params.hard_exit != 0u && active_mask[row] == 0u && params.is_first_accum == 0u) {{
-            w_r = 0.0;
-        }} else {{
-            var sq_sum: f32 = 0.0;
-            for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
+        let need_score = (params.is_last_loop == 0u)
+            && !(params.hard_exit != 0u && active_mask[row] == 0u && params.is_first_accum == 0u);
+        var sq_part: f32 = 0.0;
+        var dot_part: f32 = 0.0;
+        if (need_score) {{
+            for (var c: u32 = tid; c < h_dim; c = c + 256u) {{
                 let v = f32(h_in[rbase + c]);
-                sq_sum = sq_sum + v * v;
+                sq_part = sq_part + v * v;
             }}
-            let rms = sqrt(sq_sum * inv_h + params.norm_eps);
-            let inv_rms = select(0.0, 1.0 / rms, rms > 0.0);
-            var logit = params.gate_b;
-            for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
+        }}
+        smem_sq[tid] = sq_part;
+        workgroupBarrier();
+        for (var s: u32 = 128u; s > 0u; s = s >> 1u) {{
+            if (tid < s) {{ smem_sq[tid] = smem_sq[tid] + smem_sq[tid + s]; }}
+            workgroupBarrier();
+        }}
+        let rms = sqrt(smem_sq[0] * inv_h + params.norm_eps);
+        let inv_rms = select(0.0, 1.0 / rms, rms > 0.0);
+        if (need_score) {{
+            for (var c: u32 = tid; c < h_dim; c = c + 256u) {{
                 let xv = f32(h_in[rbase + c]);
-                var nv = xv;
-                if (params.has_pre_norm != 0u) {{
-                    nv = xv * inv_rms * f32(pre_norm_w[c]);
-                }}
-                logit = logit + nv * gate_w[c];
+                let nv = select(xv, xv * inv_rms * f32(pre_norm_w[c]), params.has_pre_norm != 0u);
+                dot_part = dot_part + nv * gate_w[c];
             }}
-            if (params.norm_feature_weight != 0.0) {{
-                logit = logit + params.norm_feature_weight * log(rms + params.norm_eps);
-            }}
-            let p = sigmoid_stable(logit);
-            let r_cur = remain[row];
-            if (params.hard_exit != 0u) {{
-                let next_cum = cum_halt[row] + r_cur * p;
-                cum_halt[row] = next_cum;
-                if (params.allow_exit != 0u && next_cum >= params.exit_threshold) {{
-                    w_r = r_cur;
+        }}
+        smem_dot[tid] = dot_part;
+        workgroupBarrier();
+        for (var s: u32 = 128u; s > 0u; s = s >> 1u) {{
+            if (tid < s) {{ smem_dot[tid] = smem_dot[tid] + smem_dot[tid + s]; }}
+            workgroupBarrier();
+        }}
+        if (tid == 0u) {{
+            var w_r: f32 = 0.0;
+            if (params.is_last_loop != 0u) {{
+                if (active_mask[row] != 0u || params.is_first_accum != 0u) {{
+                    w_r = remain[row];
                     remain[row] = 0.0;
                     active_mask[row] = 0u;
+                }}
+            }} else if (need_score) {{
+                var logit = params.gate_b + smem_dot[0];
+                if (params.norm_feature_weight != 0.0) {{
+                    logit = logit + params.norm_feature_weight * log(rms + params.norm_eps);
+                }}
+                let p = sigmoid_stable(logit);
+                let r_cur = remain[row];
+                if (params.hard_exit != 0u) {{
+                    let next_cum = cum_halt[row] + r_cur * p;
+                    cum_halt[row] = next_cum;
+                    if (params.allow_exit != 0u && next_cum >= params.exit_threshold) {{
+                        w_r = r_cur;
+                        remain[row] = 0.0;
+                        active_mask[row] = 0u;
+                    }} else {{
+                        w_r = r_cur * p;
+                        remain[row] = r_cur * (1.0 - p);
+                        active_mask[row] = 1u;
+                    }}
                 }} else {{
                     w_r = r_cur * p;
                     remain[row] = r_cur * (1.0 - p);
                     active_mask[row] = 1u;
                 }}
-            }} else {{
-                w_r = r_cur * p;
-                remain[row] = r_cur * (1.0 - p);
-                active_mask[row] = 1u;
+            }}
+            smem_wr = w_r;
+            if (active_mask[row] != 0u) {{
+                out_active_rows[n_active] = row;
+                n_active = n_active + 1u;
             }}
         }}
-
+        workgroupBarrier();
+        let w_r = smem_wr;
         if (params.is_first_accum != 0u) {{
-            for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
+            for (var c: u32 = tid; c < h_dim; c = c + 256u) {{
                 mol_weighted[rbase + c] = {ty}(w_r * f32(h_in[rbase + c]));
             }}
         }} else if (w_r != 0.0) {{
-            for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
+            for (var c: u32 = tid; c < h_dim; c = c + 256u) {{
                 mol_weighted[rbase + c] = {ty}(f32(mol_weighted[rbase + c]) + w_r * f32(h_in[rbase + c]));
             }}
         }}
-
-        if (active_mask[row] != 0u) {{
-            out_active_rows[n_active] = row;
-            n_active = n_active + 1u;
-        }}
+        workgroupBarrier();
     }}
-    out_active_count[0] = n_active;
-    out_active_count[1] = 1u;
-    out_active_count[2] = 1u;
-    out_active_count[3] = 0u;
+    if (tid == 0u) {{
+        out_active_count[0] = n_active;
+        out_active_count[1] = 1u;
+        out_active_count[2] = 1u;
+        out_active_count[3] = 0u;
+    }}
 }}
 "
     )
@@ -193,7 +211,10 @@ struct ModMeta {{
 @group(0) @binding(7) var<storage, read_write> out_count: array<u32>;
 
 const MAX_SEQ_PICK: u32 = 512u;
-var<private> picked_flags: array<u32, 512>;
+var<workgroup> smem_sq: array<f32, 256>;
+var<workgroup> smem_dot: array<f32, 256>;
+var<workgroup> smem_picked: array<u32, 512>;
+var<workgroup> smem_scores: array<f32, 512>;
 
 fn sigmoid_stable(x: f32) -> f32 {{
     if (x >= 0.0) {{
@@ -203,44 +224,57 @@ fn sigmoid_stable(x: f32) -> f32 {{
     return e / (1.0 + e);
 }}
 
-fn score_row(row: u32) -> f32 {{
+fn score_row_parallel(row: u32, tid: u32, do_score: bool) -> f32 {{
     let h_dim = params.hidden;
     let rbase = row * h_dim;
-    var sq_sum: f32 = 0.0;
-    for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
-        let v = f32(x_in[rbase + c]);
-        sq_sum = sq_sum + v * v;
-    }}
-    let rms = sqrt(sq_sum / f32(h_dim) + params.norm_eps);
-    let inv_rms = select(0.0, 1.0 / rms, rms > 0.0);
-    var logit = params.router_b;
-    for (var c: u32 = 0u; c < h_dim; c = c + 1u) {{
-        let xv = f32(x_in[rbase + c]);
-        var nv = xv;
-        if (params.has_pre_norm != 0u) {{
-            nv = xv * inv_rms * f32(pre_norm_w[c]);
+    var sq_part: f32 = 0.0;
+    if (do_score) {{
+        for (var c: u32 = tid; c < h_dim; c = c + 256u) {{
+            let v = f32(x_in[rbase + c]);
+            sq_part = sq_part + v * v;
         }}
-        logit = logit + nv * router_w[c];
     }}
+    smem_sq[tid] = sq_part;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {{
+        if (tid < s) {{ smem_sq[tid] = smem_sq[tid] + smem_sq[tid + s]; }}
+        workgroupBarrier();
+    }}
+    let rms = sqrt(smem_sq[0] * (1.0 / f32(h_dim)) + params.norm_eps);
+    let inv_rms = select(0.0, 1.0 / rms, rms > 0.0);
+    var dot_part: f32 = 0.0;
+    if (do_score) {{
+        for (var c: u32 = tid; c < h_dim; c = c + 256u) {{
+            let xv = f32(x_in[rbase + c]);
+            let nv = select(xv, xv * inv_rms * f32(pre_norm_w[c]), params.has_pre_norm != 0u);
+            dot_part = dot_part + nv * router_w[c];
+        }}
+    }}
+    smem_dot[tid] = dot_part;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {{
+        if (tid < s) {{ smem_dot[tid] = smem_dot[tid] + smem_dot[tid + s]; }}
+        workgroupBarrier();
+    }}
+    var logit = params.router_b + smem_dot[0];
     if (params.norm_feature_weight != 0.0) {{
         logit = logit + params.norm_feature_weight * log(rms + params.norm_eps);
     }}
     return sigmoid_stable(logit);
 }}
 
-@compute @workgroup_size(1)
-fn main() {{
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {{
+    let tid = lid.x;
     var n_active: u32 = 0u;
     for (var b: u32 = 0u; b < params.batch; b = b + 1u) {{
         let base = b * params.seq_len;
         if (params.use_threshold != 0u) {{
             for (var s: u32 = 0u; s < params.seq_len; s = s + 1u) {{
                 let row = base + s;
-                if (params.has_parent_active != 0u && parent_active[row] == 0u) {{
-                    continue;
-                }}
-                let p = score_row(row);
-                if (p >= params.threshold) {{
+                let do_score = !(params.has_parent_active != 0u && parent_active[row] == 0u);
+                let p = score_row_parallel(row, tid, do_score);
+                if (do_score && tid == 0u && p >= params.threshold) {{
                     out_rows[n_active] = row;
                     out_weights[n_active] = p;
                     n_active = n_active + 1u;
@@ -249,41 +283,51 @@ fn main() {{
         }} else {{
             let seq = min(params.seq_len, MAX_SEQ_PICK);
             for (var s: u32 = 0u; s < seq; s = s + 1u) {{
-                picked_flags[s] = 0u;
-            }}
-            for (var k_i: u32 = 0u; k_i < params.capacity; k_i = k_i + 1u) {{
-                var best_s: u32 = 0u;
-                var best_p: f32 = -1e38;
-                var found: bool = false;
-                for (var s: u32 = 0u; s < seq; s = s + 1u) {{
-                    if (picked_flags[s] != 0u) {{
-                        continue;
-                    }}
-                    let row = base + s;
-                    if (params.has_parent_active != 0u && parent_active[row] == 0u) {{
-                        continue;
-                    }}
-                    let p = score_row(row);
-                    if (!found || p > best_p) {{
-                        best_p = p;
-                        best_s = s;
-                        found = true;
-                    }}
+                let row = base + s;
+                let skip = (params.has_parent_active != 0u && parent_active[row] == 0u);
+                if (tid == 0u) {{
+                    smem_picked[s] = select(0u, 1u, skip);
                 }}
-                if (!found) {{
-                    break;
+                let p = score_row_parallel(row, tid, !skip);
+                if (!skip && tid == 0u) {{
+                    smem_scores[s] = p;
                 }}
-                picked_flags[best_s] = 1u;
-                out_rows[n_active] = base + best_s;
-                out_weights[n_active] = best_p;
-                n_active = n_active + 1u;
             }}
+            workgroupBarrier();
+            if (tid == 0u) {{
+                for (var k_i: u32 = 0u; k_i < params.capacity; k_i = k_i + 1u) {{
+                    var best_s: u32 = 0u;
+                    var best_p: f32 = -1e38;
+                    var found: bool = false;
+                    for (var s: u32 = 0u; s < seq; s = s + 1u) {{
+                        if (smem_picked[s] != 0u) {{
+                            continue;
+                        }}
+                        let p = smem_scores[s];
+                        if (!found || p > best_p) {{
+                            best_p = p;
+                            best_s = s;
+                            found = true;
+                        }}
+                    }}
+                    if (!found) {{
+                        break;
+                    }}
+                    smem_picked[best_s] = 1u;
+                    out_rows[n_active] = base + best_s;
+                    out_weights[n_active] = best_p;
+                    n_active = n_active + 1u;
+                }}
+            }}
+            workgroupBarrier();
         }}
     }}
-    out_count[0] = n_active;
-    out_count[1] = 1u;
-    out_count[2] = 1u;
-    out_count[3] = 0u;
+    if (tid == 0u) {{
+        out_count[0] = n_active;
+        out_count[1] = 1u;
+        out_count[2] = 1u;
+        out_count[3] = 0u;
+    }}
 }}
 "
     )
@@ -335,7 +379,7 @@ pub(super) fn scatter_add_weighted_rows_shader<T: DialectScalar<Wgsl>>() -> Stri
 struct RowMeta {{
     max_rows: u32,
     hidden: u32,
-    _pad0: u32,
+    scale: f32,
     _pad1: u32,
 }}
 @group(0) @binding(0) var<uniform> params: RowMeta;
@@ -356,7 +400,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     if (dst_row >= params.max_rows) {{
         return;
     }}
-    let w = row_weights[idx];
+    let w = row_weights[idx] * params.scale;
     let sb = idx * params.hidden;
     let db = dst_row * params.hidden;
     for (var c: u32 = lid.x; c < params.hidden; c = c + 256u) {{
@@ -397,6 +441,7 @@ struct FdRowMeta {{
 @group(0) @binding(4) var<storage, read> head_weights: array<{ty}>;
 @group(0) @binding(5) var<storage, read> row_ids: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out_buf: array<vec4<{ty}>>;
+@group(0) @binding(7) var<storage, read> active_count: array<u32>;
 
 var<workgroup> smem_m: array<f32, 8>;
 var<workgroup> smem_l: array<f32, 8>;
@@ -410,7 +455,8 @@ fn main(
 ) {{
     let h = wid.x;
     let i = wid.z;
-    if (h >= params.n_q || i >= params.max_rows) {{
+    let n_eff = min(active_count[0], params.max_rows);
+    if (h >= params.n_q || i >= n_eff) {{
         return;
     }}
     let b = row_ids[i];
@@ -543,6 +589,7 @@ struct FdRowMeta {{
 @group(0) @binding(4) var<storage, read> head_weights: array<{ty}>;
 @group(0) @binding(5) var<storage, read> row_ids: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out_buf: array<{ty}>;
+@group(0) @binding(7) var<storage, read> active_count: array<u32>;
 
 var<workgroup> smem_dot: array<f32, 64>;
 
@@ -559,7 +606,8 @@ fn is_visible(ki: u32, kv_len: u32, has_win: u32, win: u32, sink: u32) -> bool {
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
     let h = wid.x;
     let i = wid.z;
-    if (h >= params.n_q || i >= params.max_rows) {{
+    let n_eff = min(active_count[0], params.max_rows);
+    if (h >= params.n_q || i >= n_eff) {{
         return;
     }}
     let b = row_ids[i];

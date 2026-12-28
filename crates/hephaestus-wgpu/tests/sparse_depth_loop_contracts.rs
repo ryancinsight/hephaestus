@@ -9,15 +9,17 @@
 use eunomia::{F16, Pod};
 use hephaestus_core::{
     ComputeDevice, DeviceBuffer, DeviceFeature, FlashDecodeConfig, HeadMaskedFlashDecodeConfig,
-    ModRouteConfig, MohHeadExpandConfig, MolHaltStepConfig, RowIndexedDecodeOps,
-    SparseDepthLoopOps, SparseRouterConfig, SparseRouterMlpConfig, SparseRouterMlpOps,
-    SparseRouterScoreKind, quantize_q4_group64_f32, quantize_q8_group64_f32,
+    ModRouteConfig, MohHeadExpandConfig, MolHaltStepConfig, RotaryEmbeddingOps,
+    RowIndexedDecodeOps, SparseDepthLoopOps, SparseRouterConfig, SparseRouterMlpConfig,
+    SparseRouterMlpOps, SparseRouterScoreKind, quantize_q4_group64_f32, quantize_q8_group64_f32,
 };
 use hephaestus_host::{
-    HostDevice, HostRowIndexedDecodeOps, HostSparseDepthLoopOps, HostSparseRouterMlpOps,
+    HostDevice, HostRotaryEmbeddingOps, HostRowIndexedDecodeOps, HostSparseDepthLoopOps,
+    HostSparseRouterMlpOps,
 };
 use hephaestus_wgpu::{
-    WgpuDevice, WgpuRowIndexedDecodeOps, WgpuSparseDepthLoopOps, WgpuSparseRouterMlpOps,
+    WgpuDevice, WgpuRotaryEmbeddingOps, WgpuRowIndexedDecodeOps, WgpuSparseDepthLoopOps,
+    WgpuSparseRouterMlpOps,
 };
 
 fn dl<D: ComputeDevice, T: Pod>(dev: &D, buf: &D::Buffer<T>) -> Vec<T> {
@@ -1508,5 +1510,787 @@ fn bench_mlp_router_and_row_indexed_fd_m4_max() {
         println!(
             "FLASH_DECODE_ROW_INDEXED_F16 (B=8, n_q=16, n_kv=8, d=128, kv=256): {us:.2} us/dispatch"
         );
+    }
+}
+
+#[test]
+fn init_mol_state_scatter_scaled_and_q_norm_rope_parity() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
+
+    // 1. init_mol_state_into across batch sizes (including > workgroup size 64).
+    for batch in [1usize, 8, 70] {
+        let g_rem = gpu.upload(&vec![-1.0_f32; batch]).unwrap();
+        let g_cum = gpu.upload(&vec![9.0_f32; batch]).unwrap();
+        let g_mask = gpu.upload(&vec![0_u32; batch]).unwrap();
+        let g_rows = gpu.upload(&vec![99_u32; batch]).unwrap();
+        let g_cnt = gpu.upload(&[0_u32, 9, 9, 9]).unwrap();
+        <WgpuSparseDepthLoopOps as SparseDepthLoopOps<WgpuDevice, f32>>::init_mol_state_into(
+            &WgpuSparseDepthLoopOps,
+            &gpu,
+            &g_rem,
+            &g_cum,
+            &g_mask,
+            &g_rows,
+            &g_cnt,
+            batch,
+        )
+        .unwrap();
+        assert_eq!(dl(&gpu, &g_rem), vec![1.0_f32; batch]);
+        assert_eq!(dl(&gpu, &g_cum), vec![0.0_f32; batch]);
+        assert_eq!(dl(&gpu, &g_mask), vec![1_u32; batch]);
+        assert_eq!(dl(&gpu, &g_rows), (0..batch as u32).collect::<Vec<_>>());
+        assert_eq!(dl(&gpu, &g_cnt), vec![batch as u32, 1, 1, 0]);
+    }
+
+    // 2. scatter_add_weighted_scaled_rows_into with non-unit scale and n_act in {0, 3, 8}.
+    let max_rows = 8usize;
+    let hidden = 64usize;
+    let src = det_vec(max_rows * hidden, 2.3, 0.7);
+    let dst_init = det_vec(max_rows * hidden, 4.1, 0.5);
+    let row_ids = vec![7_u32, 2, 5, 0, 4, 1, 6, 3];
+    let row_w = vec![0.9_f32, 0.4, 0.7, 0.2, 0.5, 0.8, 0.3, 0.6];
+    let scale = 0.25_f32;
+    for n_act in [0usize, 3, 8] {
+        let ac = [n_act as u32, 1, 1, 0];
+        let h_src = host.upload(&src).unwrap();
+        let h_dst = host.upload(&dst_init).unwrap();
+        let h_ids = host.upload(&row_ids).unwrap();
+        let h_w = host.upload(&row_w).unwrap();
+        let h_ac = host.upload(&ac).unwrap();
+        HostSparseDepthLoopOps
+            .scatter_add_weighted_scaled_rows_into(
+                &host, &h_src, &h_ids, &h_w, &h_ac, &h_dst, max_rows, hidden, scale,
+            )
+            .unwrap();
+        let exp = dl(&host, &h_dst);
+
+        let g_src = gpu.upload(&src).unwrap();
+        let g_dst = gpu.upload(&dst_init).unwrap();
+        let g_ids = gpu.upload(&row_ids).unwrap();
+        let g_w = gpu.upload(&row_w).unwrap();
+        let g_ac = gpu.upload(&ac).unwrap();
+        WgpuSparseDepthLoopOps
+            .scatter_add_weighted_scaled_rows_into(
+                &gpu, &g_src, &g_ids, &g_w, &g_ac, &g_dst, max_rows, hidden, scale,
+            )
+            .unwrap();
+        assert_close(
+            &dl(&gpu, &g_dst),
+            &exp,
+            1e-5,
+            &format!("scatter_scaled_f32_n{n_act}"),
+        );
+
+        if has_f16 {
+            let g_src16 = gpu.upload(&f16_vec(&src)).unwrap();
+            let g_dst16 = gpu.upload(&f16_vec(&dst_init)).unwrap();
+            WgpuSparseDepthLoopOps
+                .scatter_add_weighted_scaled_rows_into(
+                    &gpu, &g_src16, &g_ids, &g_w, &g_ac, &g_dst16, max_rows, hidden, scale,
+                )
+                .unwrap();
+            assert_close(
+                &f32_from_f16(&dl(&gpu, &g_dst16)),
+                &exp,
+                5e-3,
+                &format!("scatter_scaled_f16_n{n_act}"),
+            );
+        }
+    }
+
+    // 3. q_norm_rope_into (in-place and out-of-place, apply_q_norm true/false, d_head 64/128).
+    for d_head in [64usize, 128] {
+        let batch = 3usize;
+        let n_q = 4usize;
+        let seq_len = 2usize;
+        let pos_offset = 5usize;
+        let q = det_vec(batch * n_q * seq_len * d_head, 1.7, 0.6);
+        let nw: Vec<f32> = (0..d_head)
+            .map(|i| 0.7 + 0.5 * (i as f32 * 0.23).sin())
+            .collect();
+        let cos = det_vec((pos_offset + seq_len) * (d_head / 2), 3.1, 0.9);
+        let sin = det_vec((pos_offset + seq_len) * (d_head / 2), 5.3, 0.9);
+        for apply_norm in [false, true] {
+            for in_place in [false, true] {
+                let h_q = host.upload(&q).unwrap();
+                let h_nw = host.upload(&nw).unwrap();
+                let h_c = host.upload(&cos).unwrap();
+                let h_s = host.upload(&sin).unwrap();
+                let h_out = if in_place {
+                    h_q.clone()
+                } else {
+                    host.alloc_zeroed::<f32>(q.len()).unwrap()
+                };
+                HostRotaryEmbeddingOps
+                    .q_norm_rope_into(
+                        &host, &h_q, &h_nw, &h_c, &h_s, &h_out, batch, n_q, seq_len, d_head,
+                        pos_offset, 1e-5, apply_norm,
+                    )
+                    .unwrap();
+                let exp = dl(&host, &h_out);
+
+                let g_q = gpu.upload(&q).unwrap();
+                let g_nw = gpu.upload(&nw).unwrap();
+                let g_c = gpu.upload(&cos).unwrap();
+                let g_s = gpu.upload(&sin).unwrap();
+                let g_out = if in_place {
+                    g_q.clone()
+                } else {
+                    gpu.alloc_zeroed::<f32>(q.len()).unwrap()
+                };
+                WgpuRotaryEmbeddingOps
+                    .q_norm_rope_into(
+                        &gpu, &g_q, &g_nw, &g_c, &g_s, &g_out, batch, n_q, seq_len, d_head,
+                        pos_offset, 1e-5, apply_norm,
+                    )
+                    .unwrap();
+                assert_close(
+                    &dl(&gpu, &g_out),
+                    &exp,
+                    1e-4,
+                    &format!("qnr_f32_d{d_head}_n{apply_norm}_ip{in_place}"),
+                );
+
+                if has_f16 {
+                    let g_q16 = gpu.upload(&f16_vec(&q)).unwrap();
+                    let g_nw16 = gpu.upload(&f16_vec(&nw)).unwrap();
+                    let g_c16 = gpu.upload(&f16_vec(&cos)).unwrap();
+                    let g_s16 = gpu.upload(&f16_vec(&sin)).unwrap();
+                    let g_out16 = if in_place {
+                        g_q16.clone()
+                    } else {
+                        gpu.alloc_zeroed::<F16>(q.len()).unwrap()
+                    };
+                    WgpuRotaryEmbeddingOps
+                        .q_norm_rope_into(
+                            &gpu, &g_q16, &g_nw16, &g_c16, &g_s16, &g_out16, batch, n_q, seq_len,
+                            d_head, pos_offset, 1e-5, apply_norm,
+                        )
+                        .unwrap();
+                    assert_close(
+                        &f32_from_f16(&dl(&gpu, &g_out16)),
+                        &exp,
+                        5e-3,
+                        &format!("qnr_f16_d{d_head}_n{apply_norm}_ip{in_place}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_active_row_q4_q8_moh_tile_and_sentinel_parity() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let n = 128usize;
+    let k = 128usize;
+    let n_heads = 2usize;
+    let d_head = 64usize;
+    let w = det_vec(n * k, 1.1, 0.2);
+    let wg = det_vec(n * k, 2.2, 0.2);
+    let wu = det_vec(n * k, 3.3, 0.2);
+
+    for is_q8 in [false, true] {
+        let (q, sb) = quant_pair(&w, n, k, is_q8);
+        let (gq_w, gsb_w) = quant_pair(&wg, n, k, is_q8);
+        let (uq_w, usb_w) = quant_pair(&wu, n, k, is_q8);
+        let h_q = host.upload(&q).unwrap();
+        let h_sb = host.upload(&sb).unwrap();
+        let h_gqw = host.upload(&gq_w).unwrap();
+        let h_gsbw = host.upload(&gsb_w).unwrap();
+        let h_uqw = host.upload(&uq_w).unwrap();
+        let h_usbw = host.upload(&usb_w).unwrap();
+        let g_q = gpu.upload(&q).unwrap();
+        let g_sb = gpu.upload(&sb).unwrap();
+        let g_gqw = gpu.upload(&gq_w).unwrap();
+        let g_gsbw = gpu.upload(&gsb_w).unwrap();
+        let g_uqw = gpu.upload(&uq_w).unwrap();
+        let g_usbw = gpu.upload(&usb_w).unwrap();
+
+        for m in [1usize, 2, 3, 4, 5, 7, 8] {
+            let a = det_vec(m * k, 4.4, 0.5);
+            let hw: Vec<f32> = (0..m * n_heads)
+                .map(|i| if i % 3 == 0 { 0.0 } else { 0.75 })
+                .collect();
+            let h_a = host.upload(&a).unwrap();
+            let h_hw = host.upload(&hw).unwrap();
+            let g_a = gpu.upload(&a).unwrap();
+            let g_hw = gpu.upload(&hw).unwrap();
+
+            for n_act in [0usize, 1, 2, 3, 4, 5, 8] {
+                if n_act > m {
+                    continue;
+                }
+                let sentinel = vec![-9.0_f32; m * n];
+                let ac = [n_act as u32, 1, 1, 0];
+                let h_ac = host.upload(&ac).unwrap();
+                let g_ac = gpu.upload(&ac).unwrap();
+
+                // Matmul
+                let h_out = host.upload(&sentinel).unwrap();
+                let g_out = gpu.upload(&sentinel).unwrap();
+                HostRowIndexedDecodeOps
+                    .quant_matmul_active_rows_into(
+                        &host, &h_a, &h_q, &h_sb, &h_ac, &h_out, m, n, k, is_q8,
+                    )
+                    .unwrap();
+                WgpuRowIndexedDecodeOps
+                    .quant_matmul_active_rows_into(
+                        &gpu, &g_a, &g_q, &g_sb, &g_ac, &g_out, m, n, k, is_q8,
+                    )
+                    .unwrap();
+                let exp = dl(&host, &h_out);
+                let got = dl(&gpu, &g_out);
+                assert_close(&got, &exp, 1e-3, &format!("mm_q8{is_q8}_m{m}_n{n_act}"));
+                assert!(got[n_act * n..].iter().all(|&v| v == -9.0));
+
+                // Gate+Up+SwiGLU
+                let h_sg = host.upload(&sentinel).unwrap();
+                let g_sg = gpu.upload(&sentinel).unwrap();
+                HostRowIndexedDecodeOps
+                    .quant_gate_up_swiglu_active_rows_into(
+                        &host, &h_a, &h_gqw, &h_gsbw, &h_uqw, &h_usbw, &h_ac, &h_sg, m, n, k, is_q8,
+                    )
+                    .unwrap();
+                WgpuRowIndexedDecodeOps
+                    .quant_gate_up_swiglu_active_rows_into(
+                        &gpu, &g_a, &g_gqw, &g_gsbw, &g_uqw, &g_usbw, &g_ac, &g_sg, m, n, k, is_q8,
+                    )
+                    .unwrap();
+                let exp_sg = dl(&host, &h_sg);
+                let got_sg = dl(&gpu, &g_sg);
+                assert_close(
+                    &got_sg,
+                    &exp_sg,
+                    1e-3,
+                    &format!("sg_q8{is_q8}_m{m}_n{n_act}"),
+                );
+                assert!(got_sg[n_act * n..].iter().all(|&v| v == -9.0));
+
+                // Head-masked MoH (both mask_output_heads = false and true)
+                for mask_out in [false, true] {
+                    let h_hm = host.upload(&sentinel).unwrap();
+                    let g_hm = gpu.upload(&sentinel).unwrap();
+                    HostRowIndexedDecodeOps
+                        .quant_matmul_head_masked_active_rows_into(
+                            &host, &h_a, &h_q, &h_sb, &h_hw, &h_ac, &h_hm, m, n, k, n_heads,
+                            d_head, mask_out, is_q8,
+                        )
+                        .unwrap();
+                    WgpuRowIndexedDecodeOps
+                        .quant_matmul_head_masked_active_rows_into(
+                            &gpu, &g_a, &g_q, &g_sb, &g_hw, &g_ac, &g_hm, m, n, k, n_heads, d_head,
+                            mask_out, is_q8,
+                        )
+                        .unwrap();
+                    let exp_hm = dl(&host, &h_hm);
+                    let got_hm = dl(&gpu, &g_hm);
+                    assert_close(
+                        &got_hm,
+                        &exp_hm,
+                        1e-3,
+                        &format!("hm_q8{is_q8}_m{m}_n{n_act}_out{mask_out}"),
+                    );
+                    assert!(got_hm[n_act * n..].iter().all(|&v| v == -9.0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let has_f16 = gpu.supports_device_feature(DeviceFeature::ShaderF16);
+    let n = 64usize;
+    let k = 64usize;
+
+    for &(m, num_experts, top_k) in &[
+        (1usize, 4usize, 2usize), // general fallback (m == 1)
+        (4, 8, 1),                // grouped, many unused experts, top_k == 1
+        (8, 4, 2),                // grouped, full batch, top_k == 2
+        (9, 4, 2),                // general fallback (m > 8)
+    ] {
+        for is_q8 in [false, true] {
+            let mut gq_parts = Vec::new();
+            let mut gsb_parts = Vec::new();
+            let mut uq_parts = Vec::new();
+            let mut usb_parts = Vec::new();
+            let mut dq_parts = Vec::new();
+            let mut dsb_parts = Vec::new();
+            for e in 0..num_experts {
+                let (gq, gsb) = quant_pair(&det_vec(n * k, 1.0 + e as f32, 0.15), n, k, is_q8);
+                let (uq, usb) = quant_pair(&det_vec(n * k, 5.0 + e as f32, 0.15), n, k, is_q8);
+                let (dq, dsb) = quant_pair(&det_vec(n * k, 9.0 + e as f32, 0.15), n, k, is_q8);
+                gq_parts.push(gq);
+                gsb_parts.push(gsb);
+                uq_parts.push(uq);
+                usb_parts.push(usb);
+                dq_parts.push(dq);
+                dsb_parts.push(dsb);
+            }
+            let a = det_vec(m * k, 3.7, 0.5);
+            // Force experts 2.. to be unused in some cases and zero some weights.
+            let eidx: Vec<u32> = (0..m * top_k)
+                .map(|i| ((i * 2) % (num_experts.min(3))) as u32)
+                .collect();
+            let ewts: Vec<f32> = (0..m * top_k)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        0.0
+                    } else {
+                        0.35 + 0.1 * (i % 4) as f32
+                    }
+                })
+                .collect();
+            let out_init = det_vec(m * n, 7.1, 0.4);
+
+            let h_gq = host.upload(&pack_slab(&gq_parts)).unwrap();
+            let h_gsb = host.upload(&pack_slab(&gsb_parts)).unwrap();
+            let h_uq = host.upload(&pack_slab(&uq_parts)).unwrap();
+            let h_usb = host.upload(&pack_slab(&usb_parts)).unwrap();
+            let h_dq = host.upload(&pack_slab(&dq_parts)).unwrap();
+            let h_dsb = host.upload(&pack_slab(&dsb_parts)).unwrap();
+            let h_a = host.upload(&a).unwrap();
+            let h_eidx = host.upload(&eidx).unwrap();
+            let h_ewts = host.upload(&ewts).unwrap();
+
+            let g_gq = gpu.upload(&pack_slab(&gq_parts)).unwrap();
+            let g_gsb = gpu.upload(&pack_slab(&gsb_parts)).unwrap();
+            let g_uq = gpu.upload(&pack_slab(&uq_parts)).unwrap();
+            let g_usb = gpu.upload(&pack_slab(&usb_parts)).unwrap();
+            let g_dq = gpu.upload(&pack_slab(&dq_parts)).unwrap();
+            let g_dsb = gpu.upload(&pack_slab(&dsb_parts)).unwrap();
+            let g_a = gpu.upload(&a).unwrap();
+            let g_eidx = gpu.upload(&eidx).unwrap();
+            let g_ewts = gpu.upload(&ewts).unwrap();
+
+            let n_acts: &[usize] = if m == 8 { &[0, 3, 8] } else { &[m] };
+            for &n_act in n_acts {
+                let ac = [n_act as u32, 1, 1, 0];
+                let h_ac = host.upload(&ac).unwrap();
+                let g_ac = gpu.upload(&ac).unwrap();
+                let sentinel_mid = vec![-9.0_f32; m * top_k * n];
+                let h_mid = host.upload(&sentinel_mid).unwrap();
+                let g_mid = gpu.upload(&sentinel_mid).unwrap();
+                HostRowIndexedDecodeOps
+                    .quant_moe_gate_up_swiglu_active_rows_into(
+                        &host,
+                        &h_a,
+                        &h_eidx,
+                        &h_gq,
+                        &h_gsb,
+                        &h_uq,
+                        &h_usb,
+                        &h_ac,
+                        &h_mid,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                        is_q8,
+                    )
+                    .unwrap();
+                WgpuRowIndexedDecodeOps
+                    .quant_moe_gate_up_swiglu_active_rows_into(
+                        &gpu,
+                        &g_a,
+                        &g_eidx,
+                        &g_gq,
+                        &g_gsb,
+                        &g_uq,
+                        &g_usb,
+                        &g_ac,
+                        &g_mid,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                        is_q8,
+                    )
+                    .unwrap();
+                let exp_mid = dl(&host, &h_mid);
+                let got_mid = dl(&gpu, &g_mid);
+                assert_close(
+                    &got_mid,
+                    &exp_mid,
+                    1e-3,
+                    &format!("moe_gu_m{m}_e{num_experts}_k{top_k}_q8{is_q8}_n{n_act}"),
+                );
+                assert!(got_mid[n_act * top_k * n..].iter().all(|&v| v == -9.0));
+
+                for accumulate in [false, true] {
+                    let h_out = host.upload(&out_init).unwrap();
+                    let g_out = gpu.upload(&out_init).unwrap();
+                    HostRowIndexedDecodeOps
+                        .quant_moe_down_reduce_active_rows_into(
+                            &host,
+                            &h_mid,
+                            &h_eidx,
+                            &h_ewts,
+                            &h_dq,
+                            &h_dsb,
+                            &h_ac,
+                            &h_out,
+                            m,
+                            num_experts,
+                            top_k,
+                            n,
+                            k,
+                            accumulate,
+                            is_q8,
+                        )
+                        .unwrap();
+                    WgpuRowIndexedDecodeOps
+                        .quant_moe_down_reduce_active_rows_into(
+                            &gpu,
+                            &g_mid,
+                            &g_eidx,
+                            &g_ewts,
+                            &g_dq,
+                            &g_dsb,
+                            &g_ac,
+                            &g_out,
+                            m,
+                            num_experts,
+                            top_k,
+                            n,
+                            k,
+                            accumulate,
+                            is_q8,
+                        )
+                        .unwrap();
+                    let exp_out = dl(&host, &h_out);
+                    let got_out = dl(&gpu, &g_out);
+                    assert_close(
+                        &got_out,
+                        &exp_out,
+                        1e-3,
+                        &format!(
+                            "moe_dn_m{m}_e{num_experts}_k{top_k}_q8{is_q8}_n{n_act}_acc{accumulate}"
+                        ),
+                    );
+                    assert_close(
+                        &got_out[n_act * n..],
+                        &out_init[n_act * n..],
+                        0.0,
+                        "moe_dn_sentinel",
+                    );
+
+                    if has_f16 && m == 8 && n_act == 3 && !is_q8 {
+                        let g_a16 = gpu.upload(&f16_vec(&a)).unwrap();
+                        let g_mid16 = gpu.upload(&f16_vec(&sentinel_mid)).unwrap();
+                        let g_out16 = gpu.upload(&f16_vec(&out_init)).unwrap();
+                        WgpuRowIndexedDecodeOps
+                            .quant_moe_gate_up_swiglu_active_rows_into(
+                                &gpu,
+                                &g_a16,
+                                &g_eidx,
+                                &g_gq,
+                                &g_gsb,
+                                &g_uq,
+                                &g_usb,
+                                &g_ac,
+                                &g_mid16,
+                                m,
+                                num_experts,
+                                top_k,
+                                n,
+                                k,
+                                false,
+                            )
+                            .unwrap();
+                        WgpuRowIndexedDecodeOps
+                            .quant_moe_down_reduce_active_rows_into(
+                                &gpu,
+                                &g_mid16,
+                                &g_eidx,
+                                &g_ewts,
+                                &g_dq,
+                                &g_dsb,
+                                &g_ac,
+                                &g_out16,
+                                m,
+                                num_experts,
+                                top_k,
+                                n,
+                                k,
+                                accumulate,
+                                false,
+                            )
+                            .unwrap();
+                        assert_close(
+                            &f32_from_f16(&dl(&gpu, &g_out16))[..n_act * n],
+                            &exp_out[..n_act * n],
+                            2e-2,
+                            "moe_grouped_f16_active",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn topk_zero_active_rows_preserves_sentinel_and_guards_aliasing() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let max_rows = 4usize;
+    let n = 64usize;
+    let k = 64usize;
+    let (dq, dsb) = quant_pair(&det_vec(2 * n * k, 1.0, 0.1), 2 * n, k, false);
+    let g_dq = gpu.upload(&dq).unwrap();
+    let g_dsb = gpu.upload(&dsb).unwrap();
+    let g_mid = gpu.alloc_zeroed::<f32>(1).unwrap();
+    let g_eidx = gpu.alloc_zeroed::<u32>(1).unwrap();
+    let g_ewts = gpu.alloc_zeroed::<f32>(1).unwrap();
+    let g_ac = gpu.upload(&[2_u32, 1, 1, 0]).unwrap();
+    let g_out = gpu.upload(&vec![-9.0_f32; max_rows * n]).unwrap();
+    WgpuRowIndexedDecodeOps
+        .quant_moe_down_reduce_active_rows_into(
+            &gpu, &g_mid, &g_eidx, &g_ewts, &g_dq, &g_dsb, &g_ac, &g_out, max_rows, 2, 0, n, k,
+            false, false,
+        )
+        .unwrap();
+    let got = dl(&gpu, &g_out);
+    assert!(got[..2 * n].iter().all(|&v| v == 0.0));
+    assert!(got[2 * n..].iter().all(|&v| v == -9.0));
+
+    // Host init_mol_state aliasing guard.
+    let h_a = host.upload(&[1.0_f32; 4]).unwrap();
+    let h_m = host.upload(&[1_u32; 4]).unwrap();
+    let h_r = host.upload(&[0_u32; 4]).unwrap();
+    let h_ac = host.upload(&[0_u32; 4]).unwrap();
+    assert!(
+        <HostSparseDepthLoopOps as SparseDepthLoopOps<HostDevice, f32>>::init_mol_state_into(
+            &HostSparseDepthLoopOps,
+            &host,
+            &h_a,
+            &h_a,
+            &h_m,
+            &h_r,
+            &h_ac,
+            4,
+        )
+        .is_err()
+    );
+    // Distinct empty buffers with batch == 0 must NOT trigger false-positive aliasing.
+    let h_e0 = host.alloc_zeroed::<f32>(0).unwrap();
+    let h_e1 = host.alloc_zeroed::<f32>(0).unwrap();
+    let h_u0 = host.alloc_zeroed::<u32>(0).unwrap();
+    let h_u1 = host.alloc_zeroed::<u32>(0).unwrap();
+    assert!(
+        <HostSparseDepthLoopOps as SparseDepthLoopOps<HostDevice, f32>>::init_mol_state_into(
+            &HostSparseDepthLoopOps,
+            &host,
+            &h_e0,
+            &h_e1,
+            &h_u0,
+            &h_u1,
+            &h_ac,
+            0,
+        )
+        .is_ok()
+    );
+    // GPU active_count len < 4 rejected.
+    let g_ac_short = gpu.upload(&[1_u32]).unwrap();
+    assert!(
+        WgpuRowIndexedDecodeOps
+            .quant_matmul_active_rows_into(
+                &gpu,
+                &g_out,
+                &g_dq,
+                &g_dsb,
+                &g_ac_short,
+                &g_mid,
+                1,
+                n,
+                k,
+                false,
+            )
+            .is_err()
+    );
+    // GPU q_norm_rope rejects empty q_norm_weight even when apply_q_norm == false.
+    let g_empty = gpu.alloc_zeroed::<f32>(0).unwrap();
+    let g_q = gpu.alloc_zeroed::<f32>(64).unwrap();
+    let g_c = gpu.alloc_zeroed::<f32>(32).unwrap();
+    let g_s = gpu.alloc_zeroed::<f32>(32).unwrap();
+    assert!(
+        WgpuRotaryEmbeddingOps
+            .q_norm_rope_into(
+                &gpu, &g_q, &g_empty, &g_c, &g_s, &g_q, 1, 1, 1, 64, 0, 1e-5, false,
+            )
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "Apple M4 Max hardware microbenchmark for Cycle 20 zero-pass-split 4D sparse active-row kernels"]
+fn bench_4d_sparse_active_rows_m4_max() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    if !gpu.supports_device_feature(DeviceFeature::ShaderF16) {
+        return;
+    }
+    let hidden = 1024usize;
+    let q_n = 2048usize;
+    let inter = 512usize;
+    let num_experts = 4usize;
+    let top_k = 2usize;
+    let n_heads = 16usize;
+    let d_head = 128usize;
+    let iters = 50usize;
+    let warmup = 8usize;
+
+    for is_q8 in [false, true] {
+        let (wq, wsb) = quant_pair(&det_vec(q_n * hidden, 1.1, 0.05), q_n, hidden, is_q8);
+        let (dq, dsb) = quant_pair(&det_vec(hidden * q_n, 1.3, 0.05), hidden, q_n, is_q8);
+        let mut gq_p = Vec::new();
+        let mut gsb_p = Vec::new();
+        let mut uq_p = Vec::new();
+        let mut usb_p = Vec::new();
+        let mut mdq_p = Vec::new();
+        let mut mdsb_p = Vec::new();
+        for e in 0..num_experts {
+            let (gq, gsb) = quant_pair(
+                &det_vec(inter * hidden, 2.0 + e as f32, 0.05),
+                inter,
+                hidden,
+                is_q8,
+            );
+            let (uq, usb) = quant_pair(
+                &det_vec(inter * hidden, 6.0 + e as f32, 0.05),
+                inter,
+                hidden,
+                is_q8,
+            );
+            let (mdq, mdsb) = quant_pair(
+                &det_vec(hidden * inter, 10.0 + e as f32, 0.05),
+                hidden,
+                inter,
+                is_q8,
+            );
+            gq_p.push(gq);
+            gsb_p.push(gsb);
+            uq_p.push(uq);
+            usb_p.push(usb);
+            mdq_p.push(mdq);
+            mdsb_p.push(mdsb);
+        }
+        let g_wq = gpu.upload(&wq).unwrap();
+        let g_wsb = gpu.upload(&wsb).unwrap();
+        let g_dq = gpu.upload(&dq).unwrap();
+        let g_dsb = gpu.upload(&dsb).unwrap();
+        let g_gq = gpu.upload(&pack_slab(&gq_p)).unwrap();
+        let g_gsb = gpu.upload(&pack_slab(&gsb_p)).unwrap();
+        let g_uq = gpu.upload(&pack_slab(&uq_p)).unwrap();
+        let g_usb = gpu.upload(&pack_slab(&usb_p)).unwrap();
+        let g_mdq = gpu.upload(&pack_slab(&mdq_p)).unwrap();
+        let g_mdsb = gpu.upload(&pack_slab(&mdsb_p)).unwrap();
+
+        for b in [1usize, 4, 8] {
+            let g_x = gpu
+                .upload(&f16_vec(&det_vec(b * hidden, 2.1, 0.4)))
+                .unwrap();
+            let g_qout = gpu.alloc_zeroed::<F16>(b * q_n).unwrap();
+            let g_oout = gpu.alloc_zeroed::<F16>(b * hidden).unwrap();
+            let g_hw = gpu
+                .upload(&f16_vec(
+                    &(0..b * n_heads)
+                        .map(|i| if i % 4 == 0 { 0.0 } else { 0.5 })
+                        .collect::<Vec<_>>(),
+                ))
+                .unwrap();
+            let g_eidx = gpu
+                .upload(
+                    &(0..b * top_k)
+                        .map(|i| (i % num_experts) as u32)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let g_ewts = gpu.upload(&vec![0.5_f32; b * top_k]).unwrap();
+            let g_mid = gpu.alloc_zeroed::<F16>(b * top_k * inter).unwrap();
+            let g_ac = gpu.upload(&[b as u32, 1, 1, 0]).unwrap();
+
+            let run_one = |d: &WgpuDevice| -> hephaestus_core::Result<()> {
+                WgpuRowIndexedDecodeOps.quant_matmul_head_masked_active_rows_into(
+                    d, &g_x, &g_wq, &g_wsb, &g_hw, &g_ac, &g_qout, b, q_n, hidden, n_heads, d_head,
+                    true, is_q8,
+                )?;
+                WgpuRowIndexedDecodeOps.quant_matmul_head_masked_active_rows_into(
+                    d, &g_qout, &g_dq, &g_dsb, &g_hw, &g_ac, &g_oout, b, hidden, q_n, n_heads,
+                    d_head, false, is_q8,
+                )?;
+                WgpuRowIndexedDecodeOps.quant_moe_gate_up_swiglu_active_rows_into(
+                    d,
+                    &g_x,
+                    &g_eidx,
+                    &g_gq,
+                    &g_gsb,
+                    &g_uq,
+                    &g_usb,
+                    &g_ac,
+                    &g_mid,
+                    b,
+                    num_experts,
+                    top_k,
+                    inter,
+                    hidden,
+                    is_q8,
+                )?;
+                WgpuRowIndexedDecodeOps.quant_moe_down_reduce_active_rows_into(
+                    d,
+                    &g_mid,
+                    &g_eidx,
+                    &g_ewts,
+                    &g_mdq,
+                    &g_mdsb,
+                    &g_ac,
+                    &g_oout,
+                    b,
+                    num_experts,
+                    top_k,
+                    hidden,
+                    inter,
+                    false,
+                    is_q8,
+                )
+            };
+            for _ in 0..warmup {
+                gpu.with_batch(run_one).unwrap();
+            }
+            gpu.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            gpu.with_batch(|d| {
+                for _ in 0..iters {
+                    run_one(d)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            gpu.synchronize().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!(
+                "4D_SPARSE_ACTIVE_{} B={b}: {us:.2} us/layer ({:.2} us/tok-layer)",
+                if is_q8 { "Q8" } else { "Q4" },
+                us / b as f64
+            );
+        }
     }
 }
