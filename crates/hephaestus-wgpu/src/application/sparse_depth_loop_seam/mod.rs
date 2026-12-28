@@ -144,8 +144,6 @@ fn check_storage_count(device: &WgpuDevice, need: u32, label: &str) -> Result<()
     Ok(())
 }
 
-/// Dispatch device-side initialization of SparseMoL buffers without host roundtrips.
-
 macro_rules! impl_wgpu_sparse_depth_loop {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -415,6 +413,12 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         cacheable,
                     );
                     let wy = to_u32(max_rows, "gather wy")?;
+                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    if wy > max_wg {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: format!("gather_rows wy ({wy}) exceeds limit ({max_wg})"),
+                        });
+                    }
                     device.submit_pass_or_batch_retained(
                         "hephaestus-gather-rows",
                         u_binding.into_retained(),
@@ -588,6 +592,12 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         cacheable,
                     );
                     let wy = to_u32(max_rows, "scatter wy")?;
+                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    if wy > max_wg {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: format!("scatter_add_weighted_scaled_rows wy ({wy}) exceeds limit ({max_wg})"),
+                        });
+                    }
                     device.submit_pass_or_batch_retained(
                         "hephaestus-scatter-add-weighted-rows",
                         u_binding.into_retained(),
@@ -616,10 +626,22 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     head_masked: bool,
                 ) -> Result<()> {
                     ensure_f16::<$ty>(device, "flash_decode_row_indexed")?;
+                    check_storage_count(device, 7, "flash_decode_row_indexed")?;
                     validate_flash_decode_row_indexed(
                         q.len(), k_cache.len(), v_cache.len(), head_weights.len(),
                         row_ids.len(), active_count.len(), out.len(), max_rows, hm_cfg, head_masked,
                     )?;
+                    if out.aliases(q)
+                        || out.aliases(k_cache)
+                        || out.aliases(v_cache)
+                        || out.aliases(head_weights)
+                        || out.raw() == row_ids.raw()
+                        || out.raw() == active_count.raw()
+                    {
+                        return Err(HephaestusError::InvalidConfiguration {
+                            message: "flash_decode_row_indexed out must not alias inputs".to_string(),
+                        });
+                    }
                     if max_rows == 0 {
                         return Ok(());
                     }
@@ -654,6 +676,14 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     };
                     let wx = to_u32(cfg.n_q, "fd n_q")?;
                     let wz = to_u32(max_rows, "fd max_rows")?;
+                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    if wx > max_wg || wz > max_wg {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: format!(
+                                "flash_decode_row_indexed grid ({wx}, 1, {wz}) exceeds limit ({max_wg})"
+                            ),
+                        });
+                    }
                     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePagedTwoTier);
                     let vec4_bytes = 4 * core::mem::size_of::<$ty>() as u64;
                     let use_vec4 = cfg.d_head > 0

@@ -1578,7 +1578,12 @@ fn init_mol_state_scatter_scaled_and_q_norm_rope_parity() {
                 &gpu, &g_src, &g_ids, &g_w, &g_ac, &g_dst, max_rows, hidden, scale,
             )
             .unwrap();
-        assert_close(&dl(&gpu, &g_dst), &exp, 1e-5, &format!("scatter_scaled_f32_n{n_act}"));
+        assert_close(
+            &dl(&gpu, &g_dst),
+            &exp,
+            1e-5,
+            &format!("scatter_scaled_f32_n{n_act}"),
+        );
 
         if has_f16 {
             let g_src16 = gpu.upload(&f16_vec(&src)).unwrap();
@@ -1604,7 +1609,9 @@ fn init_mol_state_scatter_scaled_and_q_norm_rope_parity() {
         let seq_len = 2usize;
         let pos_offset = 5usize;
         let q = det_vec(batch * n_q * seq_len * d_head, 1.7, 0.6);
-        let nw: Vec<f32> = (0..d_head).map(|i| 0.7 + 0.5 * (i as f32 * 0.23).sin()).collect();
+        let nw: Vec<f32> = (0..d_head)
+            .map(|i| 0.7 + 0.5 * (i as f32 * 0.23).sin())
+            .collect();
         let cos = det_vec((pos_offset + seq_len) * (d_head / 2), 3.1, 0.9);
         let sin = det_vec((pos_offset + seq_len) * (d_head / 2), 5.3, 0.9);
         for apply_norm in [false, true] {
@@ -1749,8 +1756,7 @@ fn direct_active_row_q4_q8_moh_tile_and_sentinel_parity() {
                 let g_sg = gpu.upload(&sentinel).unwrap();
                 HostRowIndexedDecodeOps
                     .quant_gate_up_swiglu_active_rows_into(
-                        &host, &h_a, &h_gqw, &h_gsbw, &h_uqw, &h_usbw, &h_ac, &h_sg, m, n, k,
-                        is_q8,
+                        &host, &h_a, &h_gqw, &h_gsbw, &h_uqw, &h_usbw, &h_ac, &h_sg, m, n, k, is_q8,
                     )
                     .unwrap();
                 WgpuRowIndexedDecodeOps
@@ -1760,7 +1766,12 @@ fn direct_active_row_q4_q8_moh_tile_and_sentinel_parity() {
                     .unwrap();
                 let exp_sg = dl(&host, &h_sg);
                 let got_sg = dl(&gpu, &g_sg);
-                assert_close(&got_sg, &exp_sg, 1e-3, &format!("sg_q8{is_q8}_m{m}_n{n_act}"));
+                assert_close(
+                    &got_sg,
+                    &exp_sg,
+                    1e-3,
+                    &format!("sg_q8{is_q8}_m{m}_n{n_act}"),
+                );
                 assert!(got_sg[n_act * n..].iter().all(|&v| v == -9.0));
 
                 // Head-masked MoH (both mask_output_heads = false and true)
@@ -1834,7 +1845,13 @@ fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
                 .map(|i| ((i * 2) % (num_experts.min(3))) as u32)
                 .collect();
             let ewts: Vec<f32> = (0..m * top_k)
-                .map(|i| if i % 5 == 0 { 0.0 } else { 0.35 + 0.1 * (i % 4) as f32 })
+                .map(|i| {
+                    if i % 5 == 0 {
+                        0.0
+                    } else {
+                        0.35 + 0.1 * (i % 4) as f32
+                    }
+                })
                 .collect();
             let out_init = det_vec(m * n, 7.1, 0.4);
 
@@ -1868,14 +1885,40 @@ fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
                 let g_mid = gpu.upload(&sentinel_mid).unwrap();
                 HostRowIndexedDecodeOps
                     .quant_moe_gate_up_swiglu_active_rows_into(
-                        &host, &h_a, &h_eidx, &h_gq, &h_gsb, &h_uq, &h_usb, &h_ac, &h_mid, m,
-                        num_experts, top_k, n, k, is_q8,
+                        &host,
+                        &h_a,
+                        &h_eidx,
+                        &h_gq,
+                        &h_gsb,
+                        &h_uq,
+                        &h_usb,
+                        &h_ac,
+                        &h_mid,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                        is_q8,
                     )
                     .unwrap();
                 WgpuRowIndexedDecodeOps
                     .quant_moe_gate_up_swiglu_active_rows_into(
-                        &gpu, &g_a, &g_eidx, &g_gq, &g_gsb, &g_uq, &g_usb, &g_ac, &g_mid, m,
-                        num_experts, top_k, n, k, is_q8,
+                        &gpu,
+                        &g_a,
+                        &g_eidx,
+                        &g_gq,
+                        &g_gsb,
+                        &g_uq,
+                        &g_usb,
+                        &g_ac,
+                        &g_mid,
+                        m,
+                        num_experts,
+                        top_k,
+                        n,
+                        k,
+                        is_q8,
                     )
                     .unwrap();
                 let exp_mid = dl(&host, &h_mid);
@@ -1893,14 +1936,40 @@ fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
                     let g_out = gpu.upload(&out_init).unwrap();
                     HostRowIndexedDecodeOps
                         .quant_moe_down_reduce_active_rows_into(
-                            &host, &h_mid, &h_eidx, &h_ewts, &h_dq, &h_dsb, &h_ac, &h_out, m,
-                            num_experts, top_k, n, k, accumulate, is_q8,
+                            &host,
+                            &h_mid,
+                            &h_eidx,
+                            &h_ewts,
+                            &h_dq,
+                            &h_dsb,
+                            &h_ac,
+                            &h_out,
+                            m,
+                            num_experts,
+                            top_k,
+                            n,
+                            k,
+                            accumulate,
+                            is_q8,
                         )
                         .unwrap();
                     WgpuRowIndexedDecodeOps
                         .quant_moe_down_reduce_active_rows_into(
-                            &gpu, &g_mid, &g_eidx, &g_ewts, &g_dq, &g_dsb, &g_ac, &g_out, m,
-                            num_experts, top_k, n, k, accumulate, is_q8,
+                            &gpu,
+                            &g_mid,
+                            &g_eidx,
+                            &g_ewts,
+                            &g_dq,
+                            &g_dsb,
+                            &g_ac,
+                            &g_out,
+                            m,
+                            num_experts,
+                            top_k,
+                            n,
+                            k,
+                            accumulate,
+                            is_q8,
                         )
                         .unwrap();
                     let exp_out = dl(&host, &h_out);
@@ -1909,7 +1978,9 @@ fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
                         &got_out,
                         &exp_out,
                         1e-3,
-                        &format!("moe_dn_m{m}_e{num_experts}_k{top_k}_q8{is_q8}_n{n_act}_acc{accumulate}"),
+                        &format!(
+                            "moe_dn_m{m}_e{num_experts}_k{top_k}_q8{is_q8}_n{n_act}_acc{accumulate}"
+                        ),
                     );
                     assert_close(
                         &got_out[n_act * n..],
@@ -1924,14 +1995,40 @@ fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
                         let g_out16 = gpu.upload(&f16_vec(&out_init)).unwrap();
                         WgpuRowIndexedDecodeOps
                             .quant_moe_gate_up_swiglu_active_rows_into(
-                                &gpu, &g_a16, &g_eidx, &g_gq, &g_gsb, &g_uq, &g_usb, &g_ac,
-                                &g_mid16, m, num_experts, top_k, n, k, false,
+                                &gpu,
+                                &g_a16,
+                                &g_eidx,
+                                &g_gq,
+                                &g_gsb,
+                                &g_uq,
+                                &g_usb,
+                                &g_ac,
+                                &g_mid16,
+                                m,
+                                num_experts,
+                                top_k,
+                                n,
+                                k,
+                                false,
                             )
                             .unwrap();
                         WgpuRowIndexedDecodeOps
                             .quant_moe_down_reduce_active_rows_into(
-                                &gpu, &g_mid16, &g_eidx, &g_ewts, &g_dq, &g_dsb, &g_ac, &g_out16,
-                                m, num_experts, top_k, n, k, accumulate, false,
+                                &gpu,
+                                &g_mid16,
+                                &g_eidx,
+                                &g_ewts,
+                                &g_dq,
+                                &g_dsb,
+                                &g_ac,
+                                &g_out16,
+                                m,
+                                num_experts,
+                                top_k,
+                                n,
+                                k,
+                                accumulate,
+                                false,
                             )
                             .unwrap();
                         assert_close(
@@ -1945,6 +2042,83 @@ fn grouped_moe_unused_experts_accumulate_and_fallback_parity() {
             }
         }
     }
+}
+
+#[test]
+fn topk_zero_active_rows_preserves_sentinel_and_guards_aliasing() {
+    let Some(gpu) = gpu_device() else {
+        return;
+    };
+    let host = HostDevice::new();
+    let max_rows = 4usize;
+    let n = 64usize;
+    let k = 64usize;
+    let (dq, dsb) = quant_pair(&det_vec(2 * n * k, 1.0, 0.1), 2 * n, k, false);
+    let g_dq = gpu.upload(&dq).unwrap();
+    let g_dsb = gpu.upload(&dsb).unwrap();
+    let g_mid = gpu.alloc_zeroed::<f32>(1).unwrap();
+    let g_eidx = gpu.alloc_zeroed::<u32>(1).unwrap();
+    let g_ewts = gpu.alloc_zeroed::<f32>(1).unwrap();
+    let g_ac = gpu.upload(&[2_u32, 1, 1, 0]).unwrap();
+    let g_out = gpu.upload(&vec![-9.0_f32; max_rows * n]).unwrap();
+    WgpuRowIndexedDecodeOps
+        .quant_moe_down_reduce_active_rows_into(
+            &gpu, &g_mid, &g_eidx, &g_ewts, &g_dq, &g_dsb, &g_ac, &g_out, max_rows, 2, 0, n, k,
+            false, false,
+        )
+        .unwrap();
+    let got = dl(&gpu, &g_out);
+    assert!(got[..2 * n].iter().all(|&v| v == 0.0));
+    assert!(got[2 * n..].iter().all(|&v| v == -9.0));
+
+    // Host init_mol_state aliasing guard.
+    let h_a = host.upload(&[1.0_f32; 4]).unwrap();
+    let h_m = host.upload(&[1_u32; 4]).unwrap();
+    let h_r = host.upload(&[0_u32; 4]).unwrap();
+    let h_ac = host.upload(&[0_u32; 4]).unwrap();
+    assert!(
+        <HostSparseDepthLoopOps as SparseDepthLoopOps<HostDevice, f32>>::init_mol_state_into(
+            &HostSparseDepthLoopOps,
+            &host,
+            &h_a,
+            &h_a,
+            &h_m,
+            &h_r,
+            &h_ac,
+            4,
+        )
+        .is_err()
+    );
+    // GPU active_count len < 4 rejected.
+    let g_ac_short = gpu.upload(&[1_u32]).unwrap();
+    assert!(
+        WgpuRowIndexedDecodeOps
+            .quant_matmul_active_rows_into(
+                &gpu,
+                &g_out,
+                &g_dq,
+                &g_dsb,
+                &g_ac_short,
+                &g_mid,
+                1,
+                n,
+                k,
+                false,
+            )
+            .is_err()
+    );
+    // GPU q_norm_rope rejects empty q_norm_weight even when apply_q_norm == false.
+    let g_empty = gpu.alloc_zeroed::<f32>(0).unwrap();
+    let g_q = gpu.alloc_zeroed::<f32>(64).unwrap();
+    let g_c = gpu.alloc_zeroed::<f32>(32).unwrap();
+    let g_s = gpu.alloc_zeroed::<f32>(32).unwrap();
+    assert!(
+        WgpuRotaryEmbeddingOps
+            .q_norm_rope_into(
+                &gpu, &g_q, &g_empty, &g_c, &g_s, &g_q, 1, 1, 1, 64, 0, 1e-5, false,
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -1976,12 +2150,30 @@ fn bench_4d_sparse_active_rows_m4_max() {
         let mut mdq_p = Vec::new();
         let mut mdsb_p = Vec::new();
         for e in 0..num_experts {
-            let (gq, gsb) = quant_pair(&det_vec(inter * hidden, 2.0 + e as f32, 0.05), inter, hidden, is_q8);
-            let (uq, usb) = quant_pair(&det_vec(inter * hidden, 6.0 + e as f32, 0.05), inter, hidden, is_q8);
-            let (mdq, mdsb) = quant_pair(&det_vec(hidden * inter, 10.0 + e as f32, 0.05), hidden, inter, is_q8);
-            gq_p.push(gq); gsb_p.push(gsb);
-            uq_p.push(uq); usb_p.push(usb);
-            mdq_p.push(mdq); mdsb_p.push(mdsb);
+            let (gq, gsb) = quant_pair(
+                &det_vec(inter * hidden, 2.0 + e as f32, 0.05),
+                inter,
+                hidden,
+                is_q8,
+            );
+            let (uq, usb) = quant_pair(
+                &det_vec(inter * hidden, 6.0 + e as f32, 0.05),
+                inter,
+                hidden,
+                is_q8,
+            );
+            let (mdq, mdsb) = quant_pair(
+                &det_vec(hidden * inter, 10.0 + e as f32, 0.05),
+                hidden,
+                inter,
+                is_q8,
+            );
+            gq_p.push(gq);
+            gsb_p.push(gsb);
+            uq_p.push(uq);
+            usb_p.push(usb);
+            mdq_p.push(mdq);
+            mdsb_p.push(mdsb);
         }
         let g_wq = gpu.upload(&wq).unwrap();
         let g_wsb = gpu.upload(&wsb).unwrap();
@@ -1995,7 +2187,9 @@ fn bench_4d_sparse_active_rows_m4_max() {
         let g_mdsb = gpu.upload(&pack_slab(&mdsb_p)).unwrap();
 
         for b in [1usize, 4, 8] {
-            let g_x = gpu.upload(&f16_vec(&det_vec(b * hidden, 2.1, 0.4))).unwrap();
+            let g_x = gpu
+                .upload(&f16_vec(&det_vec(b * hidden, 2.1, 0.4)))
+                .unwrap();
             let g_qout = gpu.alloc_zeroed::<F16>(b * q_n).unwrap();
             let g_oout = gpu.alloc_zeroed::<F16>(b * hidden).unwrap();
             let g_hw = gpu
@@ -2006,7 +2200,11 @@ fn bench_4d_sparse_active_rows_m4_max() {
                 ))
                 .unwrap();
             let g_eidx = gpu
-                .upload(&(0..b * top_k).map(|i| (i % num_experts) as u32).collect::<Vec<_>>())
+                .upload(
+                    &(0..b * top_k)
+                        .map(|i| (i % num_experts) as u32)
+                        .collect::<Vec<_>>(),
+                )
                 .unwrap();
             let g_ewts = gpu.upload(&vec![0.5_f32; b * top_k]).unwrap();
             let g_mid = gpu.alloc_zeroed::<F16>(b * top_k * inter).unwrap();
@@ -2014,20 +2212,46 @@ fn bench_4d_sparse_active_rows_m4_max() {
 
             let run_one = |d: &WgpuDevice| -> hephaestus_core::Result<()> {
                 WgpuRowIndexedDecodeOps.quant_matmul_head_masked_active_rows_into(
-                    d, &g_x, &g_wq, &g_wsb, &g_hw, &g_ac, &g_qout, b, q_n, hidden, n_heads,
-                    d_head, true, is_q8,
+                    d, &g_x, &g_wq, &g_wsb, &g_hw, &g_ac, &g_qout, b, q_n, hidden, n_heads, d_head,
+                    true, is_q8,
                 )?;
                 WgpuRowIndexedDecodeOps.quant_matmul_head_masked_active_rows_into(
                     d, &g_qout, &g_dq, &g_dsb, &g_hw, &g_ac, &g_oout, b, hidden, q_n, n_heads,
                     d_head, false, is_q8,
                 )?;
                 WgpuRowIndexedDecodeOps.quant_moe_gate_up_swiglu_active_rows_into(
-                    d, &g_x, &g_eidx, &g_gq, &g_gsb, &g_uq, &g_usb, &g_ac, &g_mid, b, num_experts,
-                    top_k, inter, hidden, is_q8,
+                    d,
+                    &g_x,
+                    &g_eidx,
+                    &g_gq,
+                    &g_gsb,
+                    &g_uq,
+                    &g_usb,
+                    &g_ac,
+                    &g_mid,
+                    b,
+                    num_experts,
+                    top_k,
+                    inter,
+                    hidden,
+                    is_q8,
                 )?;
                 WgpuRowIndexedDecodeOps.quant_moe_down_reduce_active_rows_into(
-                    d, &g_mid, &g_eidx, &g_ewts, &g_mdq, &g_mdsb, &g_ac, &g_oout, b, num_experts,
-                    top_k, hidden, inter, false, is_q8,
+                    d,
+                    &g_mid,
+                    &g_eidx,
+                    &g_ewts,
+                    &g_mdq,
+                    &g_mdsb,
+                    &g_ac,
+                    &g_oout,
+                    b,
+                    num_experts,
+                    top_k,
+                    hidden,
+                    inter,
+                    false,
+                    is_q8,
                 )
             };
             for _ in 0..warmup {

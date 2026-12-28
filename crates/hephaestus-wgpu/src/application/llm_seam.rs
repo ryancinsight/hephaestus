@@ -1140,24 +1140,8 @@ fn dispatch_rms_norm_residual<T: DialectScalar<Wgsl> + Pod>(
 fn qk_norm_rope_kv_write_shader<T: DialectScalar<Wgsl>>(use_subgroups: bool) -> String {
     let (sg_builtins, reduce_body) = if use_subgroups {
         (
-            "\n    @builtin(subgroup_size) sg_size: u32,",
-            r"        let sg_sum = subgroupAdd(sum_sq);
-        var total_sq: f32 = 0.0;
-        if (sg_size == 32u) {
-            total_sq = sg_sum;
-        } else {
-            red[tid] = sum_sq;
-            workgroupBarrier();
-            if (tid < 16u) { red[tid] = red[tid] + red[tid + 16u]; }
-            workgroupBarrier();
-            if (tid < 8u) { red[tid] = red[tid] + red[tid + 8u]; }
-            workgroupBarrier();
-            if (tid < 4u) { red[tid] = red[tid] + red[tid + 4u]; }
-            workgroupBarrier();
-            if (tid < 2u) { red[tid] = red[tid] + red[tid + 2u]; }
-            workgroupBarrier();
-            total_sq = red[0] + red[1];
-        }
+            "",
+            r"        let total_sq = subgroupAdd(sum_sq);
         let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
         )
     } else {
@@ -1474,24 +1458,8 @@ fn q_norm_rope_shader<T: DialectScalar<Wgsl>>(use_subgroups: bool, in_place: boo
     };
     let (sg_builtins, reduce_body) = if use_subgroups {
         (
-            "\n    @builtin(subgroup_size) sg_size: u32,",
-            r"        let sg_sum = subgroupAdd(sum_sq);
-        var total_sq: f32 = 0.0;
-        if (sg_size == 32u) {
-            total_sq = sg_sum;
-        } else {
-            red[tid] = sum_sq;
-            workgroupBarrier();
-            if (tid < 16u) { red[tid] = red[tid] + red[tid + 16u]; }
-            workgroupBarrier();
-            if (tid < 8u) { red[tid] = red[tid] + red[tid + 8u]; }
-            workgroupBarrier();
-            if (tid < 4u) { red[tid] = red[tid] + red[tid + 4u]; }
-            workgroupBarrier();
-            if (tid < 2u) { red[tid] = red[tid] + red[tid + 2u]; }
-            workgroupBarrier();
-            total_sq = red[0] + red[1];
-        }
+            "",
+            r"        let total_sq = subgroupAdd(sum_sq);
         let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
         )
     } else {
@@ -1612,10 +1580,10 @@ fn dispatch_q_norm_rope<T: DialectScalar<Wgsl> + Pod>(
             message: format!("q_norm_rope eps must be finite and >= 0, got {eps}"),
         });
     }
-    if apply_q_norm && q_norm_weight.len() != d_head {
+    if q_norm_weight.is_empty() || (apply_q_norm && q_norm_weight.len() != d_head) {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
-                "q_norm_rope q_norm_weight len ({}) != d_head ({d_head})",
+                "q_norm_rope q_norm_weight len ({}) invalid for d_head ({d_head}), apply_q_norm={apply_q_norm}",
                 q_norm_weight.len()
             ),
         });
@@ -1667,13 +1635,17 @@ fn dispatch_q_norm_rope<T: DialectScalar<Wgsl> + Pod>(
         TypeId::of::<QNormRopeKernel>()
     };
     let bgl = device.dynamic_bind_group_layout(layout_kind);
-    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
+    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups)
+        && device.has_fixed_32_subgroups()
+    {
         let sg_key = (marker, TypeId::of::<T>(), 1);
-        if let Ok(p) =
-            try_cached_pipeline_with_layout(device, sg_key, "hephaestus-q-norm-rope-sg", bgl, || {
-                q_norm_rope_shader::<T>(true, in_place)
-            })
-        {
+        if let Ok(p) = try_cached_pipeline_with_layout(
+            device,
+            sg_key,
+            "hephaestus-q-norm-rope-sg",
+            bgl,
+            || q_norm_rope_shader::<T>(true, in_place),
+        ) {
             p
         } else {
             let fb_key = (marker, TypeId::of::<T>(), 0);
@@ -1931,12 +1903,9 @@ mod tests {
                 if use_sg {
                     caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
                 }
-                wgpu::naga::valid::Validator::new(
-                    wgpu::naga::valid::ValidationFlags::all(),
-                    caps,
-                )
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("q_norm_rope validate failed: {e:?}\n{src}"));
+                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps)
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("q_norm_rope validate failed: {e:?}\n{src}"));
             }
         }
     }

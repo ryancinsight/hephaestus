@@ -679,7 +679,9 @@ pub(super) fn matmul_head_masked_shader<T: DialectScalar<Wgsl>>(
             }
         }
         body.push_str("    if (any_c_0 || any_c_1) {\n");
-        body.push_str("        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {\n");
+        body.push_str(
+            "        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {\n",
+        );
         for c in 0..n_per_sg {
             let _ = write!(
                 body,
@@ -710,13 +712,19 @@ pub(super) fn matmul_head_masked_shader<T: DialectScalar<Wgsl>>(
         }
     } else {
         for r in 0..m_tile {
-            let _ = writeln!(body, "    let hw_base_{r} = r_clamped_{r} * params.n_heads;");
+            let _ = writeln!(
+                body,
+                "    let hw_base_{r} = r_clamped_{r} * params.n_heads;"
+            );
         }
         body.push_str("    if (col_base < params.n) {\n");
-        body.push_str("        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {\n");
-        body.push_str(&format!(
-            "            let h = (chunk * {elems_per_chunk}u) / params.d_head;\n"
-        ));
+        body.push_str(
+            "        for (var chunk: u32 = tid; chunk < k_chunks; chunk = chunk + 32u) {\n",
+        );
+        let _ = writeln!(
+            body,
+            "            let h = (chunk * {elems_per_chunk}u) / params.d_head;"
+        );
         let mut any_terms = Vec::new();
         for r in 0..m_tile {
             let _ = writeln!(
@@ -725,7 +733,11 @@ pub(super) fn matmul_head_masked_shader<T: DialectScalar<Wgsl>>(
             );
             any_terms.push(format!("hw_{r}"));
         }
-        let _ = writeln!(body, "            if (!({})) {{ continue; }}", any_terms.join(" || "));
+        let _ = writeln!(
+            body,
+            "            if (!({})) {{ continue; }}",
+            any_terms.join(" || ")
+        );
         for c in 0..n_per_sg {
             let _ = write!(
                 body,
@@ -786,6 +798,40 @@ fn main(
     )
 }
 
+pub(super) fn zero_active_rows_shader<T: DialectScalar<Wgsl>>() -> String {
+    let ty = T::TYPE_TOKEN;
+    let prelude = T::PRELUDE;
+    format!(
+        r#"{prelude}
+struct ZeroRowsMeta {{
+    max_rows: u32,
+    n: u32,
+    _pad0: u32,
+    _pad1: u32,
+}}
+@group(0) @binding(0) var<uniform> params: ZeroRowsMeta;
+@group(0) @binding(1) var<storage, read> active_count: array<u32>;
+@group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {{
+    let m_eff = min(active_count[0], params.max_rows);
+    let row = wid.y;
+    if (row >= m_eff) {{
+        return;
+    }}
+    let col = wid.x * 64u + lid.x;
+    if (col < params.n) {{
+        out[row * params.n + col] = {ty}(0.0);
+    }}
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,12 +862,16 @@ mod tests {
             for has_active in [false, true] {
                 for (use_sg, fixed_32) in [(false, false), (true, false), (true, true)] {
                     validate_wgsl(
-                        &moe_gate_up_swiglu_shader::<f32>(is_q8, false, use_sg, fixed_32, has_active),
+                        &moe_gate_up_swiglu_shader::<f32>(
+                            is_q8, false, use_sg, fixed_32, has_active,
+                        ),
                         "moe_gate_up_f32",
                         use_sg,
                     );
                     validate_wgsl(
-                        &moe_gate_up_swiglu_grouped_shader::<F16>(is_q8, true, use_sg, fixed_32, has_active),
+                        &moe_gate_up_swiglu_grouped_shader::<F16>(
+                            is_q8, true, use_sg, fixed_32, has_active,
+                        ),
                         "moe_gate_up_grouped_f16",
                         use_sg,
                     );
@@ -831,7 +881,9 @@ mod tests {
                         use_sg,
                     );
                     validate_wgsl(
-                        &moe_down_reduce_grouped_shader::<F16>(is_q8, true, use_sg, fixed_32, has_active),
+                        &moe_down_reduce_grouped_shader::<F16>(
+                            is_q8, true, use_sg, fixed_32, has_active,
+                        ),
                         "moe_down_grouped_f16",
                         use_sg,
                     );

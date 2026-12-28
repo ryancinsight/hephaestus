@@ -62,6 +62,7 @@ fn a_load_snippet(is_f16: bool, row_expr: &str, wi: u32) -> String {
     }
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
     m_tile: u32,
@@ -307,9 +308,9 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
         ""
     };
     let m_eff_expr = if has_active_count {
-        "let m_eff = min(active_count[0], params.m);"
+        "min(active_count[0], params.m)"
     } else {
-        "let m_eff = params.m;"
+        "params.m"
     };
     let cols_per_wg = wg_y_threads * n_per_sg;
     format!(
@@ -332,7 +333,7 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
 ) {{
-    let m_eff = {m_eff_placeholder};
+    let m_eff = {m_eff_expr};
     let wg_col_base = wid.x * {cols_per_wg}u;
     let row_base = wid.y * {m_tile}u;
     if (wg_col_base >= params.n || row_base >= m_eff) {{
@@ -354,15 +355,10 @@ fn main(
 "#,
         prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
-        m_eff_placeholder = if has_active_count {
-            "min(active_count[0], params.m)"
-        } else {
-            let _ = m_eff_expr;
-            "params.m"
-        },
     )
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
     m_tile: u32,
@@ -753,9 +749,10 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         n,
         k,
     )?;
-    if a.aliases(out) {
+    if a.aliases(out) || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw()) {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q4_matmul output buffer must not alias activation buffer".to_string(),
+            message: "q4_matmul output buffer must not alias activation or active_count buffer"
+                .to_string(),
         });
     }
     if m == 0 || n == 0 || k == 0 {
@@ -764,10 +761,10 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     let (m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
     let has_active_count = indirect_active_count.is_some();
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q4_matmul active_count buffer must have len >= 1".to_string(),
+            message: "q4_matmul active_count buffer must have len >= 4".to_string(),
         });
     }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
@@ -789,7 +786,8 @@ pub(crate) fn dispatch_q4_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits =
+        (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -934,9 +932,11 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         n,
         k,
     )?;
-    if a.aliases(out) {
+    if a.aliases(out) || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw()) {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q4_gate_up_swiglu output buffer must not alias activation buffer".to_string(),
+            message:
+                "q4_gate_up_swiglu output buffer must not alias activation or active_count buffer"
+                    .to_string(),
         });
     }
     if m == 0 || n == 0 || k == 0 {
@@ -953,10 +953,10 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         });
     }
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q4_gate_up_swiglu active_count buffer must have len >= 1".to_string(),
+            message: "q4_gate_up_swiglu active_count buffer must have len >= 4".to_string(),
         });
     }
     let (m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
@@ -982,7 +982,8 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits =
+        (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -1118,6 +1119,7 @@ fn q8_a_load_pair_snippet(is_f16: bool, row_expr: &str, half_idx: u32) -> String
     }
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
     m_tile: u32,
@@ -1411,6 +1413,7 @@ fn main(
     )
 }
 
+#[allow(clippy::fn_params_excessive_bools)]
 fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
     m_tile: u32,
@@ -1768,9 +1771,10 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
         n,
         k,
     )?;
-    if a.aliases(out) {
+    if a.aliases(out) || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw()) {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q8_matmul output buffer must not alias activation buffer".to_string(),
+            message: "q8_matmul output buffer must not alias activation or active_count buffer"
+                .to_string(),
         });
     }
     if m == 0 || n == 0 || k == 0 {
@@ -1779,10 +1783,10 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     let (m_tile, n_per_sg, wg_y_threads) = select_matmul_tiling(m);
     let has_active_count = indirect_active_count.is_some();
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q8_matmul active_count buffer must have len >= 1".to_string(),
+            message: "q8_matmul active_count buffer must have len >= 4".to_string(),
         });
     }
     let cols_per_wg = (n_per_sg * wg_y_threads) as usize;
@@ -1804,7 +1808,8 @@ pub(crate) fn dispatch_q8_matmul_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits =
+        (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (
@@ -1949,9 +1954,11 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         n,
         k,
     )?;
-    if a.aliases(out) {
+    if a.aliases(out) || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw()) {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q8_gate_up_swiglu output buffer must not alias activation buffer".to_string(),
+            message:
+                "q8_gate_up_swiglu output buffer must not alias activation or active_count buffer"
+                    .to_string(),
         });
     }
     if m == 0 || n == 0 || k == 0 {
@@ -1968,10 +1975,10 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
         });
     }
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: "q8_gate_up_swiglu active_count buffer must have len >= 1".to_string(),
+            message: "q8_gate_up_swiglu active_count buffer must have len >= 4".to_string(),
         });
     }
     let (m_tile, n_per_sg, wg_y_threads) = select_swiglu_tiling(m);
@@ -1997,7 +2004,8 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     };
     let bgl = device.dynamic_bind_group_layout(layout_kind);
     let fixed_32_sg = device.has_fixed_32_subgroups();
-    let cfg_bits = (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
+    let cfg_bits =
+        (u32::from(has_active_count) << 12) | (m_tile << 8) | (n_per_sg << 5) | (wg_y_threads << 2);
     let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_mode = if fixed_32_sg { 2 } else { 1 };
         let sg_key = (

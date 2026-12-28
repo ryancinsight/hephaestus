@@ -43,6 +43,16 @@ struct MoeGateUpGroupedKernel;
 struct MoeDownReduceKernel;
 struct MoeDownReduceGroupedKernel;
 struct QuantMatmulHeadMaskedKernel;
+struct ZeroActiveRowsKernel;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ZeroRowsMeta {
+    max_rows: u32,
+    n: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
 
 const GROUPED_MAX_M: usize = 8;
 const GROUPED_MAX_EXPERTS: usize = 32;
@@ -69,7 +79,7 @@ fn ensure_f16<T: 'static>(device: &WgpuDevice, op: &str) -> Result<()> {
 mod shaders;
 use shaders::{
     matmul_head_masked_shader, moe_down_reduce_grouped_shader, moe_down_reduce_shader,
-    moe_gate_up_swiglu_grouped_shader, moe_gate_up_swiglu_shader,
+    moe_gate_up_swiglu_grouped_shader, moe_gate_up_swiglu_shader, zero_active_rows_shader,
 };
 fn pick_pipeline<T: DialectScalar<Wgsl>>(
     device: &WgpuDevice,
@@ -221,6 +231,7 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
         || out.raw() == gate_sb.raw()
         || out.raw() == up_q.raw()
         || out.raw() == up_sb.raw()
+        || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw())
     {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!("{label} output must not alias inputs"),
@@ -231,10 +242,10 @@ pub(crate) fn dispatch_moe_gate_up_swiglu_indexed_opt<T: DialectScalar<Wgsl> + P
     }
     let has_active_count = indirect_active_count.is_some();
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: format!("{label} active_count buffer must have len >= 1"),
+            message: format!("{label} active_count buffer must have len >= 4"),
         });
     }
     let grouped = use_grouped_moe(m, num_experts, top_k);
@@ -419,6 +430,7 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
         || out.raw() == expert_weights.raw()
         || out.raw() == down_q.raw()
         || out.raw() == down_sb.raw()
+        || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw())
     {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!("{label} output must not alias inputs"),
@@ -427,21 +439,61 @@ pub(crate) fn dispatch_moe_down_reduce_indexed_opt<T: DialectScalar<Wgsl> + Pod>
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
-    if top_k == 0 {
-        if !accumulate {
-            return device.clear_buffer_zero(out);
-        }
-        return Ok(());
-    }
     let has_active_count = indirect_active_count.is_some();
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: format!("{label} active_count buffer must have len >= 1"),
+            message: format!("{label} active_count buffer must have len >= 4"),
         });
     }
-    let grouped = use_grouped_moe(m, num_experts, top_k);
+    if top_k == 0 {
+        if accumulate {
+            return Ok(());
+        }
+        if let Some(active_count) = indirect_active_count {
+            let wx = to_u32(n.div_ceil(64), label)?;
+            let wy = to_u32(m, label)?;
+            check_grid_3d(device, wx, wy, 1, label)?;
+            let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeMerge);
+            let pipeline = cached_pipeline_with_layout(
+                device,
+                (TypeId::of::<ZeroActiveRowsKernel>(), TypeId::of::<T>(), 0),
+                "hephaestus-moe-zero-active-rows",
+                bgl,
+                zero_active_rows_shader::<T>,
+            );
+            let meta = ZeroRowsMeta {
+                max_rows: wy,
+                n: to_u32(n, label)?,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let u_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
+            let (u_buf, u_size, u_off, cacheable) = u_binding.dynamic_binding();
+            let bg = device.cached_dynamic_bind_group(
+                DynamicLayoutKind::FlashDecodeMerge,
+                "hephaestus-moe-zero-active-rows-bg",
+                &[
+                    (u_buf, u_size),
+                    (active_count.raw(), None),
+                    (out.raw(), None),
+                ],
+                cacheable,
+            );
+            return device.submit_pass_or_batch_retained(
+                "hephaestus-moe-zero-active-rows",
+                u_binding.into_retained(),
+                |pass| {
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bg, &[u_off]);
+                    pass.dispatch_workgroups(wx, wy, 1);
+                },
+            );
+        }
+        return device.clear_buffer_zero(out);
+    }
+    let grouped = top_k > 0 && use_grouped_moe(m, num_experts, top_k);
     let wx = to_u32(n.div_ceil(4), label)?;
     let wy = if grouped { 1 } else { to_u32(m, label)? };
     check_grid_3d(device, wx, wy, 1, label)?;
@@ -612,6 +664,7 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
         || out.aliases(head_weights)
         || out.raw() == q_weights.raw()
         || out.raw() == scales_biases.raw()
+        || indirect_active_count.is_some_and(|ac| out.raw() == ac.raw())
     {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!("{label} output must not alias inputs"),
@@ -622,10 +675,10 @@ pub(crate) fn dispatch_matmul_head_masked_opt<T: DialectScalar<Wgsl> + Pod>(
     }
     let has_active_count = indirect_active_count.is_some();
     if let Some(active_count) = indirect_active_count
-        && active_count.is_empty()
+        && active_count.len() < 4
     {
         return Err(HephaestusError::InvalidConfiguration {
-            message: format!("{label} active_count buffer must have len >= 1"),
+            message: format!("{label} active_count buffer must have len >= 4"),
         });
     }
     let m_tile: u32 = if m <= 1 { 1 } else { 4 };

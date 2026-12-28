@@ -427,6 +427,8 @@ macro_rules! impl_host_sparse_depth_loop {
                     active_count: &HostBuffer<u32>,
                     batch: usize,
                 ) -> Result<()> {
+                    let batch_u32 = u32::try_from(batch)
+                        .map_err(|_| idx_err("init_mol_state batch exceeds u32::MAX"))?;
                     if remain.read().len() != batch
                         || cum_halt.read().len() != batch
                         || active_mask.read().len() != batch
@@ -434,6 +436,20 @@ macro_rules! impl_host_sparse_depth_loop {
                         || active_count.read().len() < 4
                     {
                         return Err(idx_err("init_mol_state buffer length mismatch"));
+                    }
+                    let ptrs = [
+                        remain.read().as_ptr() as usize,
+                        cum_halt.read().as_ptr() as usize,
+                        active_mask.read().as_ptr() as usize,
+                        active_rows.read().as_ptr() as usize,
+                        active_count.read().as_ptr() as usize,
+                    ];
+                    for i in 0..ptrs.len() {
+                        for j in (i + 1)..ptrs.len() {
+                            if ptrs[i] == ptrs[j] {
+                                return Err(idx_err("init_mol_state buffers must not alias"));
+                            }
+                        }
                     }
                     remain.write().fill(1.0);
                     cum_halt.write().fill(0.0);
@@ -448,10 +464,7 @@ macro_rules! impl_host_sparse_depth_loop {
                         }
                     }
                     let mut ac = active_count.write();
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        ac[0] = batch as u32;
-                    }
+                    ac[0] = batch_u32;
                     ac[1] = 1;
                     ac[2] = 1;
                     ac[3] = 0;
