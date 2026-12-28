@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.52.0] - 2026-12-28
+
+`hephaestus-core` 0.52.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.50.0, `hephaestus-host` 0.49.0.
+
+### Added
+
+- [minor] core, host, wgpu, metal: `FlashAttentionDecodeOps::{flash_decode_multi_query_bidirectional_into, flash_decode_multi_query_head_masked_bidirectional_into}` for semi-autoregressive / block-diffusion multi-query intra-block bidirectional attention (`1 <= seq_q <= 8`, every query `qi in 0..seq_q` attends over `0..kv_len` including committed causal prefix + full active block, honoring sliding windows, sinks, and SparseMoH zero-weight early exit).
+  - Reuses `_pad1` inside `FlashDecodeMultiQueryMeta` (stays 48 bytes) and extends `MohFlashDecodeMeta` `64 -> 80` bytes with `bidirectional_block: u32` across both subgroup vec4 and scalar WGSL shaders.
+  - `hephaestus-cuda` and `hephaestus-rocm` cleanly inherit default `HephaestusError::Unsupported`.
+
 ## [0.51.0] - 2026-12-27
 
 `hephaestus-core` 0.51.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.49.0, `hephaestus-host` 0.48.0.

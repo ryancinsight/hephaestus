@@ -529,84 +529,156 @@ fn flash_decode_mq_head_masked_bidirectional_matches_host_and_zeroes_masked_head
         return;
     }
     let host = HostDevice::new();
-    let (batch, n_q, n_kv, d_head, seq_q, kv_len, kv_stride) =
-        (2usize, 4usize, 2usize, 64usize, 6usize, 18usize, 22usize);
-    let q16: Vec<F16> = (0..batch * n_q * seq_q * d_head)
-        .map(|i| F16::from_f32(((i as f32) * 0.13).sin() * 0.4))
-        .collect();
-    let k16: Vec<F16> = (0..batch * n_kv * kv_stride * d_head)
-        .map(|i| F16::from_f32(((i as f32) * 0.19).cos() * 0.4))
-        .collect();
-    let v16: Vec<F16> = (0..batch * n_kv * kv_stride * d_head)
-        .map(|i| F16::from_f32(((i as f32) * 0.27).sin() * 0.6))
-        .collect();
-    let mut hw16 = vec![F16::from_f32(0.75); batch * seq_q * n_q];
-    // Zero out selected heads to verify early-exit zeroing.
-    for b in 0..batch {
-        for qi in 0..seq_q {
-            hw16[(b * seq_q + qi) * n_q + 1] = F16::from_f32(0.0);
-        }
-    }
-    let cfg = HeadMaskedFlashDecodeConfig {
-        base: FlashDecodeConfig {
-            batch,
-            n_q,
-            n_kv,
-            d_head,
-            kv_stride,
-            kv_len,
-            scale: 1.0 / (d_head as f32).sqrt(),
-            window_size: None,
-            num_sink_tokens: 0,
-        },
-        num_shared_kv_heads: 1,
-        routed_window_size: Some(8),
-        routed_sink_tokens: 2,
-    };
-    let hq = host.upload(&q16).expect("hq");
-    let hk = host.upload(&k16).expect("hk");
-    let hv = host.upload(&v16).expect("hv");
-    let hhw = host.upload(&hw16).expect("hhw");
-    let ho_bi = host.alloc_zeroed::<F16>(q16.len()).expect("ho_bi");
-    let ho_ca = host.alloc_zeroed::<F16>(q16.len()).expect("ho_ca");
-    HostFlashAttentionDecodeOps
-        .flash_decode_multi_query_head_masked_bidirectional_into(
-            &host, &hq, &hk, &hv, &hhw, &ho_bi, cfg, seq_q,
-        )
-        .expect("host mq bi");
-    HostFlashAttentionDecodeOps
-        .flash_decode_multi_query_head_masked_into(&host, &hq, &hk, &hv, &hhw, &ho_ca, cfg, seq_q)
-        .expect("host mq ca");
-    let exp_bi = f32_from_f16(&host.download_owned(&ho_bi).expect("dl exp_bi"));
-    let exp_ca = f32_from_f16(&host.download_owned(&ho_ca).expect("dl exp_ca"));
-    // Unmasked head 0, qi=0 must differ between bidirectional and causal.
-    let diff: f32 = exp_bi[..d_head]
-        .iter()
-        .zip(exp_ca[..d_head].iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max);
-    assert!(
-        diff > 1e-3,
-        "head-masked bi qi=0 must differ from causal: {diff}"
+    type Case = (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        Option<usize>,
+        usize,
     );
+    let cases: &[Case] = &[
+        (2, 4, 2, 64, 6, 18, 22, Some(8), 2),
+        (1, 2, 1, 160, 4, 4, 8, None, 0),
+    ];
+    for &(batch, n_q, n_kv, d_head, seq_q, kv_len, kv_stride, routed_win, routed_sink) in cases {
+        let q: Vec<f32> = (0..batch * n_q * seq_q * d_head)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+            .collect();
+        let k: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+            .map(|i| ((i as f32) * 0.19).cos() * 0.4)
+            .collect();
+        let v: Vec<f32> = (0..batch * n_kv * kv_stride * d_head)
+            .map(|i| ((i as f32) * 0.27).sin() * 0.6)
+            .collect();
+        let mut hw = vec![0.75_f32; batch * seq_q * n_q];
+        for b in 0..batch {
+            for qi in 0..seq_q {
+                hw[(b * seq_q + qi) * n_q + 1] = 0.0;
+            }
+        }
+        let cfg = HeadMaskedFlashDecodeConfig {
+            base: FlashDecodeConfig {
+                batch,
+                n_q,
+                n_kv,
+                d_head,
+                kv_stride,
+                kv_len,
+                scale: 1.0 / (d_head as f32).sqrt(),
+                window_size: None,
+                num_sink_tokens: 0,
+            },
+            num_shared_kv_heads: 1,
+            routed_window_size: routed_win,
+            routed_sink_tokens: routed_sink,
+        };
 
-    let gq = gpu.upload(&q16).expect("gq");
-    let gk = gpu.upload(&k16).expect("gk");
-    let gv = gpu.upload(&v16).expect("gv");
-    let ghw = gpu.upload(&hw16).expect("ghw");
-    let go = gpu.alloc_zeroed::<F16>(q16.len()).expect("go");
-    WgpuFlashAttentionDecodeOps
-        .flash_decode_multi_query_head_masked_bidirectional_into(
-            &gpu, &gq, &gk, &gv, &ghw, &go, cfg, seq_q,
-        )
-        .expect("gpu mq bi");
-    let got = f32_from_f16(&gpu.download_owned(&go).expect("dl"));
-    assert_close(&got, &exp_bi, 5e-3, "mq_head_masked_bi");
-    // Masked head 1 must be exact zeros.
-    for b in 0..batch {
-        for qi in 0..seq_q {
-            let base = ((b * n_q + 1) * seq_q + qi) * d_head;
-            assert!(got[base..base + d_head].iter().all(|&v| v == 0.0));
+        // F32 check (exercises scalar shader path & non-zero sentinel buffer for masked heads).
+        let hqf = host.upload(&q).expect("hqf");
+        let hkf = host.upload(&k).expect("hkf");
+        let hvf = host.upload(&v).expect("hvf");
+        let hhwf = host.upload(&hw).expect("hhwf");
+        let hof_bi = host.alloc_zeroed::<f32>(q.len()).expect("hof_bi");
+        let hof_ca = host.alloc_zeroed::<f32>(q.len()).expect("hof_ca");
+        HostFlashAttentionDecodeOps
+            .flash_decode_multi_query_head_masked_bidirectional_into(
+                &host, &hqf, &hkf, &hvf, &hhwf, &hof_bi, cfg, seq_q,
+            )
+            .expect("host mq bi f32");
+        HostFlashAttentionDecodeOps
+            .flash_decode_multi_query_head_masked_into(
+                &host, &hqf, &hkf, &hvf, &hhwf, &hof_ca, cfg, seq_q,
+            )
+            .expect("host mq ca f32");
+        let exp_bi_f = host.download_owned(&hof_bi).expect("dl exp_bi_f");
+        let exp_ca_f = host.download_owned(&hof_ca).expect("dl exp_ca_f");
+        let diff: f32 = exp_bi_f[..d_head]
+            .iter()
+            .zip(exp_ca_f[..d_head].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            diff > 1e-3,
+            "head-masked bi qi=0 must differ from causal: {diff}"
+        );
+
+        let gqf = gpu.upload(&q).expect("gqf");
+        let gkf = gpu.upload(&k).expect("gkf");
+        let gvf = gpu.upload(&v).expect("gvf");
+        let ghwf = gpu.upload(&hw).expect("ghwf");
+        let gof_ca = gpu.upload(&vec![99.0_f32; q.len()]).expect("gof_ca");
+        let gof_bi = gpu.upload(&vec![99.0_f32; q.len()]).expect("gof_bi");
+        // Run causal & bidirectional back-to-back inside the same batch to verify dynamic flag isolation.
+        gpu.with_batch(|dev| {
+            WgpuFlashAttentionDecodeOps.flash_decode_multi_query_head_masked_into(
+                dev, &gqf, &gkf, &gvf, &ghwf, &gof_ca, cfg, seq_q,
+            )?;
+            WgpuFlashAttentionDecodeOps.flash_decode_multi_query_head_masked_bidirectional_into(
+                dev, &gqf, &gkf, &gvf, &ghwf, &gof_bi, cfg, seq_q,
+            )
+        })
+        .expect("gpu mq ca+bi f32");
+        let got_ca_f = gpu.download_owned(&gof_ca).expect("dl ca f32");
+        let got_bi_f = gpu.download_owned(&gof_bi).expect("dl bi f32");
+        assert_close(
+            &got_ca_f,
+            &exp_ca_f,
+            1e-4,
+            &format!("mq_hm_ca_f32_d{d_head}"),
+        );
+        assert_close(
+            &got_bi_f,
+            &exp_bi_f,
+            1e-4,
+            &format!("mq_hm_bi_f32_d{d_head}"),
+        );
+        for b in 0..batch {
+            for qi in 0..seq_q {
+                let base = ((b * n_q + 1) * seq_q + qi) * d_head;
+                assert!(got_bi_f[base..base + d_head].iter().all(|&v| v == 0.0));
+            }
+        }
+
+        // F16 check with non-zero sentinel buffer.
+        let q16: Vec<F16> = q.iter().map(|&x| F16::from_f32(x)).collect();
+        let k16: Vec<F16> = k.iter().map(|&x| F16::from_f32(x)).collect();
+        let v16: Vec<F16> = v.iter().map(|&x| F16::from_f32(x)).collect();
+        let hw16: Vec<F16> = hw.iter().map(|&x| F16::from_f32(x)).collect();
+        let hq = host.upload(&q16).expect("hq");
+        let hk = host.upload(&k16).expect("hk");
+        let hv = host.upload(&v16).expect("hv");
+        let hhw = host.upload(&hw16).expect("hhw");
+        let ho_bi = host.alloc_zeroed::<F16>(q16.len()).expect("ho_bi");
+        HostFlashAttentionDecodeOps
+            .flash_decode_multi_query_head_masked_bidirectional_into(
+                &host, &hq, &hk, &hv, &hhw, &ho_bi, cfg, seq_q,
+            )
+            .expect("host mq bi f16");
+        let exp_bi = f32_from_f16(&host.download_owned(&ho_bi).expect("dl exp_bi"));
+
+        let gq = gpu.upload(&q16).expect("gq");
+        let gk = gpu.upload(&k16).expect("gk");
+        let gv = gpu.upload(&v16).expect("gv");
+        let ghw = gpu.upload(&hw16).expect("ghw");
+        let go = gpu
+            .upload(&vec![F16::from_f32(99.0); q16.len()])
+            .expect("go");
+        WgpuFlashAttentionDecodeOps
+            .flash_decode_multi_query_head_masked_bidirectional_into(
+                &gpu, &gq, &gk, &gv, &ghw, &go, cfg, seq_q,
+            )
+            .expect("gpu mq bi f16");
+        let got = f32_from_f16(&gpu.download_owned(&go).expect("dl"));
+        assert_close(&got, &exp_bi, 5e-3, &format!("mq_hm_bi_f16_d{d_head}"));
+        for b in 0..batch {
+            for qi in 0..seq_q {
+                let base = ((b * n_q + 1) * seq_q + qi) * d_head;
+                assert!(got[base..base + d_head].iter().all(|&v| v == 0.0));
+            }
         }
     }
 }
