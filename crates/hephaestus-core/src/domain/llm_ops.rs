@@ -460,6 +460,71 @@ pub trait FlashAttentionDecodeOps<D: ComputeDevice, T: Pod> {
             ),
         })
     }
+
+    /// Multi-query **bidirectional intra-block** Flash-Decode for block-diffusion /
+    /// semi-autoregressive masked refinement (`1 <= seq_q <= 8`).
+    ///
+    /// Identical buffer shapes and validation as [`Self::flash_decode_multi_query_into`],
+    /// except every query `qi in 0..seq_q` attends over **all** `0..cfg.kv_len` positions
+    /// (all committed causal prefix tokens `0..(cfg.kv_len - seq_q)` plus all `seq_q`
+    /// tokens in the active block, honoring `cfg.window_size` and `cfg.num_sink_tokens`
+    /// relative to `end_pos = cfg.kv_len`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] when `seq_q > 8`,
+    /// `cfg.kv_len < seq_q`, buffer lengths disagree, or output aliases inputs;
+    /// returns [`HephaestusError::Unsupported`] when a backend does not override
+    /// this method.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_multi_query_bidirectional_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _k: &D::Buffer<T>,
+        _v: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _cfg: FlashDecodeConfig,
+        _seq_q: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_multi_query_bidirectional_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
+
+    /// Multi-query **bidirectional intra-block** head-masked SparseMoH Flash-Decode
+    /// (`1 <= seq_q <= 8`).
+    ///
+    /// Same zero-weight workgroup early exit, active-head output scaling, and head-tiered
+    /// KV windows as [`Self::flash_decode_multi_query_head_masked_into`], except every
+    /// query `qi in 0..seq_q` attends over `0..cfg.base.kv_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes or aliasing,
+    /// or [`HephaestusError::Unsupported`] when not overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_decode_multi_query_head_masked_bidirectional_into(
+        &self,
+        _device: &D,
+        _q: &D::Buffer<T>,
+        _k: &D::Buffer<T>,
+        _v: &D::Buffer<T>,
+        _head_weights: &D::Buffer<T>,
+        _out: &D::Buffer<T>,
+        _cfg: HeadMaskedFlashDecodeConfig,
+        _seq_q: usize,
+    ) -> Result<()> {
+        Err(HephaestusError::Unsupported {
+            message: format!(
+                "{} does not implement flash_decode_multi_query_head_masked_bidirectional_into",
+                core::any::type_name::<Self>()
+            ),
+        })
+    }
 }
 
 /// Configuration for fused QK-Norm + NeoX RoPE + KV-cache tail write from a

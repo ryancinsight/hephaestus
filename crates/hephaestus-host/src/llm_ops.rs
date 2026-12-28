@@ -577,6 +577,7 @@ fn flash_decode_multi_query_host<T: HostLlmFloat>(
     out: &HostBuffer<T>,
     cfg: FlashDecodeConfig,
     seq_q: usize,
+    bidirectional_block: bool,
 ) -> Result<()> {
     let q_vals: Vec<f64> = q.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
     let k_vals: Vec<f64> = k.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
@@ -605,7 +606,11 @@ fn flash_decode_multi_query_host<T: HostLlmFloat>(
             let kv_base = (b * cfg.n_kv + kvh) * cfg.kv_stride * cfg.d_head;
             for qi in 0..seq_q {
                 let qo_base = ((b * cfg.n_q + qh) * seq_q + qi) * cfg.d_head;
-                let end_pos = cfg.kv_len - seq_q + 1 + qi;
+                let end_pos = if bidirectional_block {
+                    cfg.kv_len
+                } else {
+                    cfg.kv_len - seq_q + 1 + qi
+                };
                 let (sink_end, win_start) = match cfg.window_size {
                     None => (0, 0),
                     Some(window_size) => {
@@ -1792,7 +1797,20 @@ macro_rules! impl_host_llm_ops {
                     cfg: FlashDecodeConfig,
                     seq_q: usize,
                 ) -> Result<()> {
-                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q)
+                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q, false)
+                }
+
+                fn flash_decode_multi_query_bidirectional_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q, true)
                 }
 
                 fn flash_decode_head_masked_into(
@@ -1806,7 +1824,7 @@ macro_rules! impl_host_llm_ops {
                     cfg: HeadMaskedFlashDecodeConfig,
                 ) -> Result<()> {
                     crate::sparse_routing_ops::flash_decode_head_masked_host(
-                        q, k, v, head_weights, out, cfg, 1, false,
+                        q, k, v, head_weights, out, cfg, 1, false, false,
                     )
                 }
 
@@ -1822,7 +1840,23 @@ macro_rules! impl_host_llm_ops {
                     seq_q: usize,
                 ) -> Result<()> {
                     crate::sparse_routing_ops::flash_decode_head_masked_host(
-                        q, k, v, head_weights, out, cfg, seq_q, true,
+                        q, k, v, head_weights, out, cfg, seq_q, true, false,
+                    )
+                }
+
+                fn flash_decode_multi_query_head_masked_bidirectional_into(
+                    &self,
+                    _device: &HostDevice,
+                    q: &HostBuffer<$ty>,
+                    k: &HostBuffer<$ty>,
+                    v: &HostBuffer<$ty>,
+                    head_weights: &HostBuffer<$ty>,
+                    out: &HostBuffer<$ty>,
+                    cfg: HeadMaskedFlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    crate::sparse_routing_ops::flash_decode_head_masked_host(
+                        q, k, v, head_weights, out, cfg, seq_q, true, true,
                     )
                 }
             }

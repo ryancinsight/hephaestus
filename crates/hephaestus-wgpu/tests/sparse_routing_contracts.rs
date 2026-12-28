@@ -8,6 +8,7 @@ use hephaestus_core::{
     SparseRouterConfig, SparseRouterOps, SparseRouterScoreKind, dequantize_q4_group64_f32,
     dequantize_q8_group64_f32, quantize_q4_group64_f32, quantize_q8_group64_f32,
 };
+use hephaestus_host::{HostDevice, HostFlashAttentionDecodeOps};
 use hephaestus_wgpu::{
     WgpuDevice, WgpuFlashAttentionDecodeOps, WgpuQuantizedMatmulOps, WgpuSparseRouterOps,
 };
@@ -519,6 +520,95 @@ fn flash_decode_head_masked_short_splitk_and_multi_query_match_ref() {
         true,
     );
     assert_close(&got, &exp, 5e-3, "mq_head_masked");
+}
+
+#[test]
+fn flash_decode_mq_head_masked_bidirectional_matches_host_and_zeroes_masked_heads() {
+    let Some(gpu) = gpu_device() else { return };
+    if !gpu.supports_device_feature(DeviceFeature::ShaderF16) {
+        return;
+    }
+    let host = HostDevice::new();
+    let (batch, n_q, n_kv, d_head, seq_q, kv_len, kv_stride) =
+        (2usize, 4usize, 2usize, 64usize, 6usize, 18usize, 22usize);
+    let q16: Vec<F16> = (0..batch * n_q * seq_q * d_head)
+        .map(|i| F16::from_f32(((i as f32) * 0.13).sin() * 0.4))
+        .collect();
+    let k16: Vec<F16> = (0..batch * n_kv * kv_stride * d_head)
+        .map(|i| F16::from_f32(((i as f32) * 0.19).cos() * 0.4))
+        .collect();
+    let v16: Vec<F16> = (0..batch * n_kv * kv_stride * d_head)
+        .map(|i| F16::from_f32(((i as f32) * 0.27).sin() * 0.6))
+        .collect();
+    let mut hw16 = vec![F16::from_f32(0.75); batch * seq_q * n_q];
+    // Zero out selected heads to verify early-exit zeroing.
+    for b in 0..batch {
+        for qi in 0..seq_q {
+            hw16[(b * seq_q + qi) * n_q + 1] = F16::from_f32(0.0);
+        }
+    }
+    let cfg = HeadMaskedFlashDecodeConfig {
+        base: FlashDecodeConfig {
+            batch,
+            n_q,
+            n_kv,
+            d_head,
+            kv_stride,
+            kv_len,
+            scale: 1.0 / (d_head as f32).sqrt(),
+            window_size: None,
+            num_sink_tokens: 0,
+        },
+        num_shared_kv_heads: 1,
+        routed_window_size: Some(8),
+        routed_sink_tokens: 2,
+    };
+    let hq = host.upload(&q16).expect("hq");
+    let hk = host.upload(&k16).expect("hk");
+    let hv = host.upload(&v16).expect("hv");
+    let hhw = host.upload(&hw16).expect("hhw");
+    let ho_bi = host.alloc_zeroed::<F16>(q16.len()).expect("ho_bi");
+    let ho_ca = host.alloc_zeroed::<F16>(q16.len()).expect("ho_ca");
+    HostFlashAttentionDecodeOps
+        .flash_decode_multi_query_head_masked_bidirectional_into(
+            &host, &hq, &hk, &hv, &hhw, &ho_bi, cfg, seq_q,
+        )
+        .expect("host mq bi");
+    HostFlashAttentionDecodeOps
+        .flash_decode_multi_query_head_masked_into(&host, &hq, &hk, &hv, &hhw, &ho_ca, cfg, seq_q)
+        .expect("host mq ca");
+    let exp_bi = f32_from_f16(&host.download_owned(&ho_bi).expect("dl exp_bi"));
+    let exp_ca = f32_from_f16(&host.download_owned(&ho_ca).expect("dl exp_ca"));
+    // Unmasked head 0, qi=0 must differ between bidirectional and causal.
+    let diff: f32 = exp_bi[..d_head]
+        .iter()
+        .zip(exp_ca[..d_head].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(
+        diff > 1e-3,
+        "head-masked bi qi=0 must differ from causal: {diff}"
+    );
+
+    let gq = gpu.upload(&q16).expect("gq");
+    let gk = gpu.upload(&k16).expect("gk");
+    let gv = gpu.upload(&v16).expect("gv");
+    let ghw = gpu.upload(&hw16).expect("ghw");
+    let go = gpu.alloc_zeroed::<F16>(q16.len()).expect("go");
+    WgpuFlashAttentionDecodeOps
+        .flash_decode_multi_query_head_masked_bidirectional_into(
+            &gpu, &gq, &gk, &gv, &ghw, &go, cfg, seq_q,
+        )
+        .expect("gpu mq bi");
+    let got = f32_from_f16(&gpu.download_owned(&go).expect("dl"));
+    assert_close(&got, &exp_bi, 5e-3, "mq_head_masked_bi");
+    // Masked head 1 must be exact zeros.
+    for b in 0..batch {
+        for qi in 0..seq_q {
+            let base = ((b * n_q + 1) * seq_q + qi) * d_head;
+            assert!(got[base..base + d_head].iter().all(|&v| v == 0.0));
+        }
+    }
 }
 
 #[test]

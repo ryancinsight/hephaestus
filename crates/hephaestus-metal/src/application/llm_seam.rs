@@ -754,6 +754,51 @@ macro_rules! impl_metal_llm_ops {
                         seq_q,
                     )
                 }
+
+                fn flash_decode_multi_query_bidirectional_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k: &MetalBuffer<$ty>,
+                    v: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    cfg: FlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    self.inner.flash_decode_multi_query_bidirectional_into(
+                        device.wgpu_device(),
+                        &q.inner,
+                        &k.inner,
+                        &v.inner,
+                        &out.inner,
+                        cfg,
+                        seq_q,
+                    )
+                }
+
+                fn flash_decode_multi_query_head_masked_bidirectional_into(
+                    &self,
+                    device: &MetalDevice,
+                    q: &MetalBuffer<$ty>,
+                    k: &MetalBuffer<$ty>,
+                    v: &MetalBuffer<$ty>,
+                    head_weights: &MetalBuffer<$ty>,
+                    out: &MetalBuffer<$ty>,
+                    cfg: HeadMaskedFlashDecodeConfig,
+                    seq_q: usize,
+                ) -> Result<()> {
+                    self.inner
+                        .flash_decode_multi_query_head_masked_bidirectional_into(
+                            device.wgpu_device(),
+                            &q.inner,
+                            &k.inner,
+                            &v.inner,
+                            &head_weights.inner,
+                            &out.inner,
+                            cfg,
+                            seq_q,
+                        )
+                }
             }
 
             impl SparseRouterOps<MetalDevice, $ty> for MetalSparseRouterOps {
