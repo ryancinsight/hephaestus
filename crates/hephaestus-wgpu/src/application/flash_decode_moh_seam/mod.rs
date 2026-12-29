@@ -43,13 +43,9 @@ struct MohFlashDecodeMeta {
     num_splits: u32,
     split_len: u32,
     scale: f32,
-    bidirectional_block: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<MohFlashDecodeMeta>() == 80);
+const _: () = assert!(core::mem::size_of::<MohFlashDecodeMeta>() == 64);
 
 mod shaders;
 use shaders::{
@@ -80,7 +76,6 @@ fn build_meta(
     seq_q: usize,
     num_splits: usize,
     split_len: usize,
-    bidirectional_block: bool,
 ) -> Result<MohFlashDecodeMeta> {
     let (routed_win, routed_sink) = if cfg.routed_window_size.is_some() {
         (cfg.routed_window_size, cfg.routed_sink_tokens)
@@ -104,10 +99,6 @@ fn build_meta(
         num_splits: to_u32(num_splits, "moh_fd num_splits")?,
         split_len: to_u32(split_len, "moh_fd split_len")?,
         scale: cfg.base.scale,
-        bidirectional_block: u32::from(bidirectional_block),
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
     })
 }
 
@@ -191,7 +182,7 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
             ),
         });
     }
-    let meta = build_meta(cfg, 1, num_splits, split_len, false)?;
+    let meta = build_meta(cfg, 1, num_splits, split_len)?;
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePaged);
     let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
     let use_vec4 = cfg.base.d_head <= 128
@@ -383,7 +374,6 @@ pub(crate) fn dispatch_flash_decode_multi_query_head_masked<T: DialectScalar<Wgs
     out: &WgpuBuffer<T>,
     cfg: HeadMaskedFlashDecodeConfig,
     seq_q: usize,
-    bidirectional_block: bool,
 ) -> Result<()> {
     ensure_f16::<T>(device, "flash_decode_multi_query_head_masked")?;
     validate_head_masked_flash_decode_multi_query_config(
@@ -444,7 +434,7 @@ pub(crate) fn dispatch_flash_decode_multi_query_head_masked<T: DialectScalar<Wgs
             ),
         });
     }
-    let meta = build_meta(cfg, seq_q, 1, 0, bidirectional_block)?;
+    let meta = build_meta(cfg, seq_q, 1, 0)?;
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodePaged);
     let vec4_bytes = 4 * core::mem::size_of::<T>() as u64;
     let use_vec4 = cfg.base.d_head <= 128

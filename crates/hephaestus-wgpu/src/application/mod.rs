@@ -100,10 +100,6 @@ pub mod sort_seam;
 #[cfg(feature = "sparse")]
 /// GPU Compressed Sparse Row (CSR) sparse matrix operations.
 pub mod sparse;
-/// Device-neutral zero-D2H SparseMoL halting, SparseMoD token routing, and indirect row-indexed decode seam.
-pub mod sparse_depth_loop_seam;
-/// Device-neutral bottleneck-MLP sparse router and MoH head-weight seam.
-pub mod sparse_router_mlp_seam;
 /// Device-neutral fused GPU sparse router and MoH head-weight seam implementation.
 pub mod sparse_router_seam;
 /// Device-neutral n-D splitting seam implementation.

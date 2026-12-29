@@ -76,21 +76,6 @@ struct QkNormRopeKvWriteMeta {
 
 const _: () = assert!(core::mem::size_of::<QkNormRopeKvWriteMeta>() == 48);
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct QNormRopeMeta {
-    batch: u32,
-    n_q: u32,
-    seq_len: u32,
-    d_head: u32,
-    pos_offset: u32,
-    eps: f32,
-    apply_q_norm: u32,
-    _pad0: u32,
-}
-
-const _: () = assert!(core::mem::size_of::<QNormRopeMeta>() == 32);
-
 struct RmsNormScalarKernel;
 struct RmsNormVec4Kernel;
 struct RmsNormInPlaceScalarKernel;
@@ -102,8 +87,6 @@ struct RmsNormResidualInPlaceVec4Kernel;
 struct RopeKernel;
 struct RopeInPlaceKernel;
 struct QkNormRopeKvWriteKernel;
-struct QNormRopeKernel;
-struct QNormRopeInPlaceKernel;
 struct SwiGluScalarKernel;
 struct SwiGluVec4Kernel;
 struct SwiGluInPlaceGateScalarKernel;
@@ -1140,8 +1123,24 @@ fn dispatch_rms_norm_residual<T: DialectScalar<Wgsl> + Pod>(
 fn qk_norm_rope_kv_write_shader<T: DialectScalar<Wgsl>>(use_subgroups: bool) -> String {
     let (sg_builtins, reduce_body) = if use_subgroups {
         (
-            "",
-            r"        let total_sq = subgroupAdd(sum_sq);
+            "\n    @builtin(subgroup_size) sg_size: u32,",
+            r"        let sg_sum = subgroupAdd(sum_sq);
+        var total_sq: f32 = 0.0;
+        if (sg_size == 32u) {
+            total_sq = sg_sum;
+        } else {
+            red[tid] = sum_sq;
+            workgroupBarrier();
+            if (tid < 16u) { red[tid] = red[tid] + red[tid + 16u]; }
+            workgroupBarrier();
+            if (tid < 8u) { red[tid] = red[tid] + red[tid + 8u]; }
+            workgroupBarrier();
+            if (tid < 4u) { red[tid] = red[tid] + red[tid + 4u]; }
+            workgroupBarrier();
+            if (tid < 2u) { red[tid] = red[tid] + red[tid + 2u]; }
+            workgroupBarrier();
+            total_sq = red[0] + red[1];
+        }
         let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
         )
     } else {
@@ -1341,9 +1340,7 @@ fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::QkNormRopeKvWrite);
-    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups)
-        && device.has_fixed_32_subgroups()
-    {
+    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups) {
         let sg_key = (
             TypeId::of::<QkNormRopeKvWriteKernel>(),
             TypeId::of::<T>(),
@@ -1420,289 +1417,6 @@ fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
     );
     device.submit_pass_or_batch_retained(
         "hephaestus-qk-norm-rope-kv-write",
-        meta_binding.into_retained(),
-        |pass| {
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[u_off]);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        },
-    )
-}
-
-fn q_norm_rope_shader<T: DialectScalar<Wgsl>>(use_subgroups: bool, in_place: bool) -> String {
-    let (bindings, src_name, dst_name) = if in_place {
-        (
-            format!(
-                "@group(0) @binding(0) var<uniform> params: QNormRopeMeta;\n\
-                 @group(0) @binding(1) var<storage, read_write> data: array<{ty}>;\n\
-                 @group(0) @binding(2) var<storage, read> q_norm_w: array<{ty}>;\n\
-                 @group(0) @binding(3) var<storage, read> cos_tbl: array<{ty}>;\n\
-                 @group(0) @binding(4) var<storage, read> sin_tbl: array<{ty}>;",
-                ty = T::TYPE_TOKEN
-            ),
-            "data",
-            "data",
-        )
-    } else {
-        (
-            format!(
-                "@group(0) @binding(0) var<uniform> params: QNormRopeMeta;\n\
-                 @group(0) @binding(1) var<storage, read> q_in: array<{ty}>;\n\
-                 @group(0) @binding(2) var<storage, read> q_norm_w: array<{ty}>;\n\
-                 @group(0) @binding(3) var<storage, read> cos_tbl: array<{ty}>;\n\
-                 @group(0) @binding(4) var<storage, read> sin_tbl: array<{ty}>;\n\
-                 @group(0) @binding(5) var<storage, read_write> q_out: array<{ty}>;",
-                ty = T::TYPE_TOKEN
-            ),
-            "q_in",
-            "q_out",
-        )
-    };
-    let (sg_builtins, reduce_body) = if use_subgroups {
-        (
-            "",
-            r"        let total_sq = subgroupAdd(sum_sq);
-        let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
-        )
-    } else {
-        (
-            "",
-            r"        red[tid] = sum_sq;
-        workgroupBarrier();
-        if (tid < 16u) { red[tid] = red[tid] + red[tid + 16u]; }
-        workgroupBarrier();
-        if (tid < 8u) { red[tid] = red[tid] + red[tid + 8u]; }
-        workgroupBarrier();
-        if (tid < 4u) { red[tid] = red[tid] + red[tid + 4u]; }
-        workgroupBarrier();
-        if (tid < 2u) { red[tid] = red[tid] + red[tid + 2u]; }
-        workgroupBarrier();
-        let total_sq = red[0] + red[1];
-        let scale = inverseSqrt(total_sq / f32(d_head) + params.eps);",
-        )
-    };
-    format!(
-        r#"{prelude}
-struct QNormRopeMeta {{
-    batch: u32,
-    n_q: u32,
-    seq_len: u32,
-    d_head: u32,
-    pos_offset: u32,
-    eps: f32,
-    apply_q_norm: u32,
-    _pad0: u32,
-}}
-
-{bindings}
-
-var<workgroup> head_buf: array<f32, 256>;
-var<workgroup> red: array<f32, 32>;
-
-@compute @workgroup_size(32)
-fn main(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,{sg_builtins}
-) {{
-    let h = wid.x;
-    let s = wid.y;
-    let b = wid.z;
-    let tid = lid.x;
-    if (h >= params.n_q || s >= params.seq_len || b >= params.batch) {{
-        return;
-    }}
-    let d_head = params.d_head;
-    let half_dim = d_head >> 1u;
-    let base = ((b * params.n_q + h) * params.seq_len + s) * d_head;
-    var sum_sq: f32 = 0.0;
-    for (var d: u32 = tid; d < d_head; d = d + 32u) {{
-        let v = f32({src_name}[base + d]);
-        head_buf[d] = v;
-        sum_sq = sum_sq + v * v;
-    }}
-    if (params.apply_q_norm != 0u) {{
-{reduce_body}
-        for (var d: u32 = tid; d < d_head; d = d + 32u) {{
-            head_buf[d] = head_buf[d] * scale * f32(q_norm_w[d]);
-        }}
-    }}
-    workgroupBarrier();
-    let rope_row = (params.pos_offset + s) * half_dim;
-    for (var d: u32 = tid; d < half_dim; d = d + 32u) {{
-        let x0 = head_buf[d];
-        let x1 = head_buf[d + half_dim];
-        let c = f32(cos_tbl[rope_row + d]);
-        let sn = f32(sin_tbl[rope_row + d]);
-        {dst_name}[base + d] = {ty}(x0 * c - x1 * sn);
-        {dst_name}[base + d + half_dim] = {ty}(x1 * c + x0 * sn);
-    }}
-}}
-"#,
-        prelude = T::PRELUDE,
-        ty = T::TYPE_TOKEN,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_q_norm_rope<T: DialectScalar<Wgsl> + Pod>(
-    device: &WgpuDevice,
-    q: &WgpuBuffer<T>,
-    q_norm_weight: &WgpuBuffer<T>,
-    cos: &WgpuBuffer<T>,
-    sin: &WgpuBuffer<T>,
-    out: &WgpuBuffer<T>,
-    batch: usize,
-    n_q: usize,
-    seq_len: usize,
-    d_head: usize,
-    pos_offset: usize,
-    eps: f32,
-    apply_q_norm: bool,
-) -> Result<()> {
-    if TypeId::of::<T>() == TypeId::of::<F16>()
-        && !device.supports_device_feature(DeviceFeature::ShaderF16)
-    {
-        return Err(HephaestusError::Unsupported {
-            message: "F16 q_norm_rope requires DeviceFeature::ShaderF16".to_string(),
-        });
-    }
-    validate_rope_shape(
-        q.len(),
-        cos.len(),
-        sin.len(),
-        out.len(),
-        batch,
-        n_q,
-        seq_len,
-        d_head,
-        pos_offset,
-    )?;
-    if !eps.is_finite() || eps < 0.0 {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!("q_norm_rope eps must be finite and >= 0, got {eps}"),
-        });
-    }
-    if q_norm_weight.is_empty() || (apply_q_norm && q_norm_weight.len() != d_head) {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: format!(
-                "q_norm_rope q_norm_weight len ({}) invalid for d_head ({d_head}), apply_q_norm={apply_q_norm}",
-                q_norm_weight.len()
-            ),
-        });
-    }
-    if d_head > 256 {
-        return Err(HephaestusError::Unsupported {
-            message: format!("q_norm_rope supports d_head <= 256, got {d_head}"),
-        });
-    }
-    if out.aliases(q_norm_weight) || out.aliases(cos) || out.aliases(sin) {
-        return Err(HephaestusError::InvalidConfiguration {
-            message: "q_norm_rope out must not alias q_norm_weight, cos, or sin".to_string(),
-        });
-    }
-    if batch == 0 || n_q == 0 || seq_len == 0 || d_head == 0 {
-        return Ok(());
-    }
-    let in_place = out.aliases(q);
-    let required_storage = if in_place { 4 } else { 5 };
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
-    if max_storage < required_storage {
-        return Err(HephaestusError::Unsupported {
-            message: format!(
-                "q_norm_rope requires max_storage_buffers_per_shader_stage >= {required_storage}, device has {max_storage}"
-            ),
-        });
-    }
-    let wg_x = to_u32(n_q, "q_norm_rope workgroups_x")?;
-    let wg_y = to_u32(seq_len, "q_norm_rope workgroups_y")?;
-    let wg_z = to_u32(batch, "q_norm_rope workgroups_z")?;
-    if wg_x > MAX_WORKGROUPS_PER_DIM
-        || wg_y > MAX_WORKGROUPS_PER_DIM
-        || wg_z > MAX_WORKGROUPS_PER_DIM
-    {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!(
-                "q_norm_rope grid ({wg_x}, {wg_y}, {wg_z}) exceeds per-dimension limit ({MAX_WORKGROUPS_PER_DIM})"
-            ),
-        });
-    }
-    let layout_kind = if in_place {
-        DynamicLayoutKind::QNormRopeInPlace
-    } else {
-        DynamicLayoutKind::MohRouterWeights
-    };
-    let marker = if in_place {
-        TypeId::of::<QNormRopeInPlaceKernel>()
-    } else {
-        TypeId::of::<QNormRopeKernel>()
-    };
-    let bgl = device.dynamic_bind_group_layout(layout_kind);
-    let pipeline = if device.supports_device_feature(DeviceFeature::Subgroups)
-        && device.has_fixed_32_subgroups()
-    {
-        let sg_key = (marker, TypeId::of::<T>(), 1);
-        if let Ok(p) = try_cached_pipeline_with_layout(
-            device,
-            sg_key,
-            "hephaestus-q-norm-rope-sg",
-            bgl,
-            || q_norm_rope_shader::<T>(true, in_place),
-        ) {
-            p
-        } else {
-            let fb_key = (marker, TypeId::of::<T>(), 0);
-            cached_pipeline_with_layout(device, fb_key, "hephaestus-q-norm-rope", bgl, || {
-                q_norm_rope_shader::<T>(false, in_place)
-            })
-        }
-    } else {
-        let fb_key = (marker, TypeId::of::<T>(), 0);
-        cached_pipeline_with_layout(device, fb_key, "hephaestus-q-norm-rope", bgl, || {
-            q_norm_rope_shader::<T>(false, in_place)
-        })
-    };
-    let meta = QNormRopeMeta {
-        batch: wg_z,
-        n_q: wg_x,
-        seq_len: wg_y,
-        d_head: to_u32(d_head, "q_norm_rope d_head")?,
-        pos_offset: to_u32(pos_offset, "q_norm_rope pos_offset")?,
-        eps,
-        apply_q_norm: u32::from(apply_q_norm),
-        _pad0: 0,
-    };
-    let meta_binding = device.stage_uniform(eunomia::layout::bytes_of(&meta))?;
-    let (u_buf, u_size, u_off, cacheable) = meta_binding.dynamic_binding();
-    let bind_group = if in_place {
-        device.cached_dynamic_bind_group(
-            layout_kind,
-            "hephaestus-q-norm-rope-ip-bg",
-            &[
-                (u_buf, u_size),
-                (&out.buffer, None),
-                (&q_norm_weight.buffer, None),
-                (&cos.buffer, None),
-                (&sin.buffer, None),
-            ],
-            cacheable,
-        )
-    } else {
-        device.cached_dynamic_bind_group(
-            layout_kind,
-            "hephaestus-q-norm-rope-bg",
-            &[
-                (u_buf, u_size),
-                (&q.buffer, None),
-                (&q_norm_weight.buffer, None),
-                (&cos.buffer, None),
-                (&sin.buffer, None),
-                (&out.buffer, None),
-            ],
-            cacheable,
-        )
-    };
-    device.submit_pass_or_batch_retained(
-        "hephaestus-q-norm-rope",
         meta_binding.into_retained(),
         |pass| {
             pass.set_pipeline(&pipeline);
@@ -1816,39 +1530,6 @@ macro_rules! impl_wgpu_llm_ops {
                         cfg,
                     )
                 }
-
-                fn q_norm_rope_into(
-                    &self,
-                    device: &WgpuDevice,
-                    q: &WgpuBuffer<$ty>,
-                    q_norm_weight: &WgpuBuffer<$ty>,
-                    cos: &WgpuBuffer<$ty>,
-                    sin: &WgpuBuffer<$ty>,
-                    out: &WgpuBuffer<$ty>,
-                    batch: usize,
-                    n_q: usize,
-                    seq_len: usize,
-                    d_head: usize,
-                    pos_offset: usize,
-                    eps: f32,
-                    apply_q_norm: bool,
-                ) -> Result<()> {
-                    dispatch_q_norm_rope(
-                        device,
-                        q,
-                        q_norm_weight,
-                        cos,
-                        sin,
-                        out,
-                        batch,
-                        n_q,
-                        seq_len,
-                        d_head,
-                        pos_offset,
-                        eps,
-                        apply_q_norm,
-                    )
-                }
             }
 
             impl SwiGluOps<WgpuDevice, $ty> for WgpuSwiGluOps {
@@ -1895,20 +1576,5 @@ mod tests {
         let swiglu = swiglu_shader::<F16>(BlockWidth::DEFAULT, true, SwiGluAlias::None);
         assert!(swiglu.starts_with("enable f16;"), "{swiglu}");
         assert!(swiglu.contains("exp(-abs(g))"), "{swiglu}");
-
-        for in_place in [false, true] {
-            for use_sg in [false, true] {
-                let src = q_norm_rope_shader::<F16>(use_sg, in_place);
-                let module = wgpu::naga::front::wgsl::parse_str(&src)
-                    .unwrap_or_else(|e| panic!("q_norm_rope parse failed: {e}\n{src}"));
-                let mut caps = wgpu::naga::valid::Capabilities::SHADER_FLOAT16;
-                if use_sg {
-                    caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
-                }
-                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps)
-                    .validate(&module)
-                    .unwrap_or_else(|e| panic!("q_norm_rope validate failed: {e:?}\n{src}"));
-            }
-        }
     }
 }

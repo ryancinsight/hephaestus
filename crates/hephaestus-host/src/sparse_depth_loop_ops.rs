@@ -2,11 +2,11 @@
 //! [`hephaestus_core::RowIndexedDecodeOps`].
 
 use hephaestus_core::{
-    HeadMaskedFlashDecodeConfig, HephaestusError, ModRouteConfig, MolHaltStepConfig, Q4_GROUP_SIZE,
-    Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, Result, RowIndexedDecodeOps,
-    SparseDepthLoopOps, validate_flash_decode_row_indexed, validate_gather_scatter_rows,
-    validate_mod_route_tokens, validate_moe_down_active_rows, validate_moe_gate_up_active_rows,
-    validate_mol_halt_step, validate_quant_gate_up_active_rows,
+    HeadMaskedFlashDecodeConfig, HephaestusError, ModRouteConfig, MolHaltStepConfig,
+    Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, Result,
+    RowIndexedDecodeOps, SparseDepthLoopOps, validate_flash_decode_row_indexed,
+    validate_gather_scatter_rows, validate_mod_route_tokens, validate_moe_down_active_rows,
+    validate_moe_gate_up_active_rows, validate_mol_halt_step,
     validate_quant_head_masked_active_rows, validate_quant_matmul_active_rows,
 };
 
@@ -92,7 +92,12 @@ fn dot_quant_row<T: HostLlmFloat>(
     }
 }
 
-fn key_visible(ki: usize, kv_len: usize, win: Option<usize>, sink: usize) -> bool {
+fn key_visible(
+    ki: usize,
+    kv_len: usize,
+    win: Option<usize>,
+    sink: usize,
+) -> bool {
     match win {
         None => true,
         Some(w) => {
@@ -395,84 +400,6 @@ macro_rules! impl_host_sparse_depth_loop {
 
                 fn scatter_add_weighted_rows_into(
                     &self,
-                    device: &HostDevice,
-                    src_delta: &HostBuffer<$ty>,
-                    row_ids: &HostBuffer<u32>,
-                    row_weights: &HostBuffer<f32>,
-                    active_count: &HostBuffer<u32>,
-                    dst: &HostBuffer<$ty>,
-                    max_rows: usize,
-                    hidden: usize,
-                ) -> Result<()> {
-                    self.scatter_add_weighted_scaled_rows_into(
-                        device,
-                        src_delta,
-                        row_ids,
-                        row_weights,
-                        active_count,
-                        dst,
-                        max_rows,
-                        hidden,
-                        1.0,
-                    )
-                }
-
-                fn init_mol_state_into(
-                    &self,
-                    _device: &HostDevice,
-                    remain: &HostBuffer<f32>,
-                    cum_halt: &HostBuffer<f32>,
-                    active_mask: &HostBuffer<u32>,
-                    active_rows: &HostBuffer<u32>,
-                    active_count: &HostBuffer<u32>,
-                    batch: usize,
-                ) -> Result<()> {
-                    let batch_u32 = u32::try_from(batch)
-                        .map_err(|_| idx_err("init_mol_state batch exceeds u32::MAX"))?;
-                    if remain.read().len() != batch
-                        || cum_halt.read().len() != batch
-                        || active_mask.read().len() != batch
-                        || active_rows.read().len() != batch
-                        || active_count.read().len() < 4
-                    {
-                        return Err(idx_err("init_mol_state buffer length mismatch"));
-                    }
-                    let ids = [
-                        remain.allocation_identity(),
-                        cum_halt.allocation_identity(),
-                        active_mask.allocation_identity(),
-                        active_rows.allocation_identity(),
-                        active_count.allocation_identity(),
-                    ];
-                    for i in 0..ids.len() {
-                        for j in (i + 1)..ids.len() {
-                            if std::ptr::eq(ids[i], ids[j]) {
-                                return Err(idx_err("init_mol_state buffers must not alias"));
-                            }
-                        }
-                    }
-                    remain.write().fill(1.0);
-                    cum_halt.write().fill(0.0);
-                    active_mask.write().fill(1);
-                    {
-                        let mut ar = active_rows.write();
-                        for (i, slot) in ar.iter_mut().enumerate().take(batch) {
-                            #[allow(clippy::cast_possible_truncation)]
-                            {
-                                *slot = i as u32;
-                            }
-                        }
-                    }
-                    let mut ac = active_count.write();
-                    ac[0] = batch_u32;
-                    ac[1] = 1;
-                    ac[2] = 1;
-                    ac[3] = 0;
-                    Ok(())
-                }
-
-                fn scatter_add_weighted_scaled_rows_into(
-                    &self,
                     _device: &HostDevice,
                     src_delta: &HostBuffer<$ty>,
                     row_ids: &HostBuffer<u32>,
@@ -481,11 +408,7 @@ macro_rules! impl_host_sparse_depth_loop {
                     dst: &HostBuffer<$ty>,
                     max_rows: usize,
                     hidden: usize,
-                    scale: f32,
                 ) -> Result<()> {
-                    if !scale.is_finite() {
-                        return Err(idx_err("scatter_add_weighted_scaled_rows scale must be finite"));
-                    }
                     let sv = src_delta.read().to_vec();
                     let ids = row_ids.read().to_vec();
                     let ws = row_weights.read().to_vec();
@@ -498,17 +421,16 @@ macro_rules! impl_host_sparse_depth_loop {
                         dst.read().len(),
                         max_rows,
                         hidden,
-                        "scatter_add_weighted_scaled_rows",
+                        "scatter_add_weighted_rows",
                     )?;
                     let n = (ac[0] as usize).min(max_rows);
                     let mut dv = dst.write();
-                    let scale_f64 = f64::from(scale);
                     for i in 0..n {
                         let dst_row = ids[i] as usize;
                         if dst_row >= max_rows {
                             return Err(idx_err("scatter_add_weighted_rows row_id out of bounds"));
                         }
-                        let w = f64::from(ws[i]) * scale_f64;
+                        let w = f64::from(ws[i]);
                         for c in 0..hidden {
                             let cur = f64::from(dv[dst_row * hidden + c].to_f32_val());
                             let add = w * f64::from(sv[i * hidden + c].to_f32_val());
@@ -568,12 +490,7 @@ macro_rules! impl_host_sparse_depth_loop {
                         }
                         for h in 0..cfg.n_q {
                             let out_base = (i * cfg.n_q + h) * cfg.d_head;
-                            let hw_val = if head_masked {
-                                hw[i * cfg.n_q + h].to_f32_val()
-                            } else {
-                                1.0_f32
-                            };
-                            if head_masked && hw_val == 0.0 {
+                            if head_masked && hw[i * cfg.n_q + h].to_f32_val() == 0.0 {
                                 for c in 0..cfg.d_head {
                                     ov[out_base + c] = <$ty as HostLlmFloat>::from_f32_val(0.0);
                                 }
@@ -620,7 +537,6 @@ macro_rules! impl_host_sparse_depth_loop {
                                 sum_e += e;
                             }
                             let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
-                            let scale_out = inv * f64::from(hw_val);
                             for c in 0..cfg.d_head {
                                 let mut acc = 0.0_f64;
                                 for (ki, &p) in scores.iter().enumerate() {
@@ -628,8 +544,7 @@ macro_rules! impl_host_sparse_depth_loop {
                                 }
                                 #[allow(clippy::cast_possible_truncation)]
                                 {
-                                    ov[out_base + c] =
-                                        <$ty as HostLlmFloat>::from_f32_val((acc * scale_out) as f32);
+                                    ov[out_base + c] = <$ty as HostLlmFloat>::from_f32_val((acc * inv) as f32);
                                 }
                             }
                         }
@@ -744,10 +659,12 @@ macro_rules! impl_host_sparse_depth_loop {
                             }
                         } else {
                             for h in 0..n_heads {
-                                let keep = hw[r * n_heads + h].to_f32_val() != 0.0;
+                                let w = hw[r * n_heads + h].to_f32_val();
                                 for c in 0..d_head {
-                                    tmp[h * d_head + c] = if keep {
-                                        a_row[h * d_head + c]
+                                    tmp[h * d_head + c] = if w != 0.0 {
+                                        <$ty as HostLlmFloat>::from_f32_val(
+                                            a_row[h * d_head + c].to_f32_val() * w,
+                                        )
                                     } else {
                                         <$ty as HostLlmFloat>::from_f32_val(0.0)
                                     };
@@ -787,12 +704,10 @@ macro_rules! impl_host_sparse_depth_loop {
                     let uq = up_q.read().to_vec();
                     let usb = up_sb.read().to_vec();
                     let ac = active_count.read().to_vec();
-                    validate_quant_gate_up_active_rows(
+                    validate_quant_matmul_active_rows(
                         av.len(),
                         gq.len(),
                         gsb.len(),
-                        uq.len(),
-                        usb.len(),
                         out.read().len(),
                         ac.len(),
                         max_rows,

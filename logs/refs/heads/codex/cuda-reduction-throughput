@@ -1,0 +1,2 @@
+0000000000000000000000000000000000000000 47054f61aca0b96fa46e7e5fd2ee8bca2306a780 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1792073491 -0400	branch: Created from origin/master
+47054f61aca0b96fa46e7e5fd2ee8bca2306a780 1b9c3bc2c1509f59ba6e5a707de157a07277a552 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1792075234 -0400	commit: fix(cuda): parallelize scalar axis reductions and keep results resident

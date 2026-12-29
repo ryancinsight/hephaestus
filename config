@@ -1,0 +1,27 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+	ignorecase = true
+	precomposeunicode = true
+	worktree = ../../../../repos/hephaestus
+[remote "origin"]
+	url = https://github.com/ryancinsight/hephaestus
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "master"]
+	remote = origin
+	merge = refs/heads/master
+[branch "codex/cuda-reduction-throughput"]
+	remote = origin
+	merge = refs/heads/master
+[extensions]
+	worktreeConfig = true
+[branch "feat/checked-workspace-sizing"]
+	remote = origin
+	merge = refs/heads/feat/checked-workspace-sizing
+[branch "work/aequitas-040-registry"]
+	vscode-merge-base = origin/master
+[branch "feat/cycle28-q4-q8-metal-accel"]
+	remote = origin
+	merge = refs/heads/feat/cycle28-q4-q8-metal-accel

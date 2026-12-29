@@ -21,10 +21,6 @@ const WGSL_MOH_FD_META: &str = r"struct MohFlashDecodeMeta {
     num_splits: u32,
     split_len: u32,
     scale: f32,
-    bidirectional_block: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 ";
 fn head_window_wgsl(end_pos_expr: &str) -> String {
@@ -315,9 +311,7 @@ fn main(
 pub(super) fn moh_fd_mq_vec4_shader<T: DialectScalar<Wgsl>>() -> String {
     let ty = T::TYPE_TOKEN;
     let prelude = T::PRELUDE;
-    let win_calc = head_window_wgsl(
-        "select(params.kv_len - params.seq_q + 1u + qi, params.kv_len, params.bidirectional_block != 0u)",
-    );
+    let win_calc = head_window_wgsl("params.kv_len - params.seq_q + 1u + qi");
     format!(
         r#"{prelude}{WGSL_MOH_FD_META}
 @group(0) @binding(0) var<uniform> params: MohFlashDecodeMeta;
@@ -412,9 +406,7 @@ fn main(
 pub(super) fn moh_fd_mq_scalar_shader<T: DialectScalar<Wgsl>>(d_cap: usize) -> String {
     let ty = T::TYPE_TOKEN;
     let prelude = T::PRELUDE;
-    let win_calc = head_window_wgsl(
-        "select(params.kv_len - params.seq_q + 1u + qi, params.kv_len, params.bidirectional_block != 0u)",
-    );
+    let win_calc = head_window_wgsl("params.kv_len - params.seq_q + 1u + qi");
     let (q_d, qk, va, wz_raw, wo_raw) = scalar_decls(d_cap, true);
     let wz = wz_raw.replace("T_TOK", ty);
     let wo = wo_raw.replace("T_TOK", ty);

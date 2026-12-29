@@ -4,12 +4,10 @@
 
 use crate::domain::device::ComputeDevice;
 use crate::domain::error::{HephaestusError, Result};
-use crate::domain::llm_ops::{
-    Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
-};
 use crate::domain::sparse_routing_ops::{
     HeadMaskedFlashDecodeConfig, validate_head_masked_flash_decode_config,
 };
+use crate::domain::llm_ops::{Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32};
 use eunomia::Pod;
 
 /// Configuration for [`SparseDepthLoopOps::mol_halt_step_into`].
@@ -136,10 +134,6 @@ pub trait SparseDepthLoopOps<D: ComputeDevice, T: Pod> {
     /// Scatter-add `row_weights[i] * src_delta[i]` into `dst[row_ids[i]]` for
     /// `i < active_count[0]` via indirect GPU dispatch (zero work when `active_count[0] == 0`).
     ///
-    /// Callers must ensure `row_ids[0..min(active_count[0], max_rows)]` contains unique indices
-    /// (guaranteed by `mol_halt_step_into` and `mod_route_tokens_into`); duplicate destination
-    /// rows race on parallel GPU execution.
-    ///
     /// # Errors
     ///
     /// Returns [`HephaestusError::InvalidConfiguration`] on shape/aliasing errors.
@@ -155,81 +149,6 @@ pub trait SparseDepthLoopOps<D: ComputeDevice, T: Pod> {
         max_rows: usize,
         hidden: usize,
     ) -> Result<()>;
-
-    /// Initialize MoL halting state buffers (`remain = 1.0`, `cum_halt = 0.0`,
-    /// `active_mask = 1`, `active_rows = 0..batch`, `active_count = [batch, 1, 1, 0]`)
-    /// directly on device with zero host allocations or mid-step readbacks.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HephaestusError::InvalidConfiguration`] on shape/aliasing errors or
-    /// [`HephaestusError::Unsupported`] if the backend does not override this method.
-    #[allow(clippy::too_many_arguments)]
-    fn init_mol_state_into(
-        &self,
-        _device: &D,
-        _remain: &D::Buffer<f32>,
-        _cum_halt: &D::Buffer<f32>,
-        _active_mask: &D::Buffer<u32>,
-        _active_rows: &D::Buffer<u32>,
-        _active_count: &D::Buffer<u32>,
-        _batch: usize,
-    ) -> Result<()> {
-        Err(HephaestusError::Unsupported {
-            message: format!(
-                "{} does not implement init_mol_state_into",
-                core::any::type_name::<Self>()
-            ),
-        })
-    }
-
-    /// Scatter-add `(row_weights[i] * scale) * src_delta[i]` into `dst[row_ids[i]]`
-    /// for `i < active_count[0]`, fusing a constant residual multiplier (`scale`).
-    ///
-    /// Callers must ensure `row_ids[0..min(active_count[0], max_rows)]` contains unique indices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HephaestusError::InvalidConfiguration`] on non-finite `scale`, shape, or
-    /// aliasing errors; returns [`HephaestusError::Unsupported`] if the backend does not
-    /// override this method.
-    #[allow(clippy::too_many_arguments)]
-    fn scatter_add_weighted_scaled_rows_into(
-        &self,
-        device: &D,
-        src_delta: &D::Buffer<T>,
-        row_ids: &D::Buffer<u32>,
-        row_weights: &D::Buffer<f32>,
-        active_count: &D::Buffer<u32>,
-        dst: &D::Buffer<T>,
-        max_rows: usize,
-        hidden: usize,
-        scale: f32,
-    ) -> Result<()> {
-        if !scale.is_finite() {
-            return Err(cfg_err(format!(
-                "scatter_add_weighted_scaled_rows_into scale must be finite, got {scale}"
-            )));
-        }
-        if (scale - 1.0).abs() == 0.0 {
-            return self.scatter_add_weighted_rows_into(
-                device,
-                src_delta,
-                row_ids,
-                row_weights,
-                active_count,
-                dst,
-                max_rows,
-                hidden,
-            );
-        }
-        Err(HephaestusError::Unsupported {
-            message: format!(
-                "{} does not implement scatter_add_weighted_scaled_rows_into for scale={scale}",
-                core::any::type_name::<Self>()
-            ),
-        })
-    }
 }
 
 /// Companion seam for indirectly-dispatched row-indexed Flash-Decode and quantized
@@ -241,10 +160,8 @@ pub trait SparseDepthLoopOps<D: ComputeDevice, T: Pod> {
 pub trait RowIndexedDecodeOps<D: ComputeDevice, T: Pod> {
     /// Indirectly-dispatched single-query-per-row Flash-Decode reading KV caches at
     /// `row_ids[i]` for `i in 0..active_count[0]`. When `head_masked` is `true`, skips
-    /// KV heads where `head_weights[i * n_q + q_head] == 0.0`, scales active heads by
-    /// `head_weights[i * n_q + q_head]` in-register (matching `flash_decode_head_masked_into`),
-    /// and applies `hm_cfg`'s head-tiered routed KV window. When `head_masked` is `false`,
-    /// `head_weights` is ignored (effective scale `1.0`).
+    /// KV heads where `head_weights[i * n_q + q_head] == 0.0` and applies `hm_cfg`'s
+    /// head-tiered routed KV window.
     ///
     /// # Errors
     ///
@@ -411,15 +328,7 @@ pub fn validate_mol_halt_step(
     cfg: MolHaltStepConfig,
 ) -> Result<()> {
     if !cfg.norm_eps.is_finite() || cfg.norm_eps < 0.0 {
-        return Err(cfg_err(format!(
-            "mol_halt_step norm_eps invalid: {}",
-            cfg.norm_eps
-        )));
-    }
-    if cfg.norm_feature_weight != 0.0 && cfg.norm_eps <= 0.0 {
-        return Err(cfg_err(
-            "mol_halt_step norm_eps must be > 0 when norm_feature_weight != 0",
-        ));
+        return Err(cfg_err(format!("mol_halt_step norm_eps invalid: {}", cfg.norm_eps)));
     }
     if !cfg.exit_threshold.is_finite() || cfg.exit_threshold <= 0.0 || cfg.exit_threshold > 1.0 {
         return Err(cfg_err(format!(
@@ -428,14 +337,10 @@ pub fn validate_mol_halt_step(
         )));
     }
     if !gate_b.is_finite() || !cfg.norm_feature_weight.is_finite() {
-        return Err(cfg_err(
-            "mol_halt_step gate_b and norm_feature_weight must be finite",
-        ));
+        return Err(cfg_err("mol_halt_step gate_b and norm_feature_weight must be finite"));
     }
     if active_count_len < 4 {
-        return Err(cfg_err(
-            "mol_halt_step out_active_count length must be >= 4",
-        ));
+        return Err(cfg_err("mol_halt_step out_active_count length must be >= 4"));
     }
     if cfg.rows == 0 {
         return Ok(());
@@ -459,9 +364,7 @@ pub fn validate_mol_halt_step(
         )));
     }
     if !cfg.has_pre_norm && pre_norm_len < 1 {
-        return Err(cfg_err(
-            "mol_halt_step dummy pre_norm buffer must have len >= 1",
-        ));
+        return Err(cfg_err("mol_halt_step dummy pre_norm buffer must have len >= 1"));
     }
     if gate_w_len != cfg.hidden {
         return Err(cfg_err(format!(
@@ -500,15 +403,7 @@ pub fn validate_mod_route_tokens(
     cfg: ModRouteConfig,
 ) -> Result<()> {
     if !cfg.norm_eps.is_finite() || cfg.norm_eps < 0.0 {
-        return Err(cfg_err(format!(
-            "mod_route norm_eps invalid: {}",
-            cfg.norm_eps
-        )));
-    }
-    if cfg.norm_feature_weight != 0.0 && cfg.norm_eps <= 0.0 {
-        return Err(cfg_err(
-            "mod_route norm_eps must be > 0 when norm_feature_weight != 0",
-        ));
+        return Err(cfg_err(format!("mod_route norm_eps invalid: {}", cfg.norm_eps)));
     }
     if !router_b.is_finite() || !cfg.norm_feature_weight.is_finite() || !cfg.threshold.is_finite() {
         return Err(cfg_err("mod_route scalar params must be finite"));
@@ -542,24 +437,18 @@ pub fn validate_mod_route_tokens(
         return Err(cfg_err("mod_route pre_norm length mismatch"));
     }
     if !cfg.has_pre_norm && pre_norm_len < 1 {
-        return Err(cfg_err(
-            "mod_route dummy pre_norm buffer must have len >= 1",
-        ));
+        return Err(cfg_err("mod_route dummy pre_norm buffer must have len >= 1"));
     }
     if cfg.has_parent_active && parent_mask_len < rows {
         return Err(cfg_err("mod_route parent_active_mask too short"));
     }
     if !cfg.has_parent_active && parent_mask_len < 1 {
-        return Err(cfg_err(
-            "mod_route dummy parent_active_mask must have len >= 1",
-        ));
+        return Err(cfg_err("mod_route dummy parent_active_mask must have len >= 1"));
     }
     let max_out = if cfg.use_threshold {
         rows
     } else {
-        cfg.batch
-            .checked_mul(cfg.capacity)
-            .ok_or_else(|| cfg_err("mod_route batch*capacity overflow"))?
+        cfg.batch.checked_mul(cfg.capacity).ok_or_else(|| cfg_err("mod_route batch*capacity overflow"))?
     };
     if out_rows_len < max_out || out_weights_len < max_out {
         return Err(cfg_err(format!(
@@ -574,7 +463,6 @@ pub fn validate_mod_route_tokens(
 /// # Errors
 ///
 /// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_gather_scatter_rows(
     src_len: usize,
     row_ids_len: usize,
@@ -602,9 +490,7 @@ pub fn validate_gather_scatter_rows(
     if let Some(wl) = weights_len
         && wl < max_rows
     {
-        return Err(cfg_err(format!(
-            "{label} row_weights too short: {wl} < {max_rows}"
-        )));
+        return Err(cfg_err(format!("{label} row_weights too short: {wl} < {max_rows}")));
     }
     Ok(())
 }
@@ -628,9 +514,7 @@ pub fn validate_flash_decode_row_indexed(
     head_masked: bool,
 ) -> Result<()> {
     if active_count_len < 4 {
-        return Err(cfg_err(
-            "flash_decode_row_indexed active_count length must be >= 4",
-        ));
+        return Err(cfg_err("flash_decode_row_indexed active_count length must be >= 4"));
     }
     if max_rows == 0 {
         return Ok(());
@@ -656,9 +540,7 @@ pub fn validate_flash_decode_row_indexed(
         1
     };
     if q_len < q_need || out_len < q_need || hw_len < hw_need {
-        return Err(cfg_err(
-            "flash_decode_row_indexed q/out/hw buffer too short",
-        ));
+        return Err(cfg_err("flash_decode_row_indexed q/out/hw buffer too short"));
     }
     // Validate KV cache geometry against full `base.batch`.
     let full_q = hm_cfg
@@ -706,65 +588,15 @@ pub fn validate_quant_matmul_active_rows(
     let exp_q = n.checked_mul(k / wpu).ok_or_else(|| cfg_err("overflow"))?;
     let exp_sb = n.checked_mul(k / gs).ok_or_else(|| cfg_err("overflow"))?;
     let exp_out = max_rows.checked_mul(n).ok_or_else(|| cfg_err("overflow"))?;
-    if a_len != exp_a || q_len != exp_q || sb_len != exp_sb || out_len != exp_out {
+    if a_len < exp_a || q_len != exp_q || sb_len != exp_sb || out_len < exp_out {
         return Err(cfg_err(format!("{label} shape mismatch")));
-    }
-    Ok(())
-}
-
-/// Validate [`RowIndexedDecodeOps::quant_gate_up_swiglu_active_rows_into`].
-///
-/// # Errors
-///
-/// Returns [`HephaestusError::InvalidConfiguration`] on invalid shapes.
-#[allow(clippy::too_many_arguments)]
-pub fn validate_quant_gate_up_active_rows(
-    a_len: usize,
-    gate_q_len: usize,
-    gate_sb_len: usize,
-    up_q_len: usize,
-    up_sb_len: usize,
-    out_len: usize,
-    active_count_len: usize,
-    max_rows: usize,
-    inter: usize,
-    hidden: usize,
-    is_q8: bool,
-) -> Result<()> {
-    validate_quant_matmul_active_rows(
-        a_len,
-        gate_q_len,
-        gate_sb_len,
-        out_len,
-        active_count_len,
-        max_rows,
-        inter,
-        hidden,
-        is_q8,
-    )?;
-    if max_rows == 0 || inter == 0 || hidden == 0 {
-        return Ok(());
-    }
-    let (gs, wpu, label) = if is_q8 {
-        (Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32, "q8_gate_up_active_rows")
-    } else {
-        (Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, "q4_gate_up_active_rows")
-    };
-    let exp_q = inter
-        .checked_mul(hidden / wpu)
-        .ok_or_else(|| cfg_err("overflow"))?;
-    let exp_sb = inter
-        .checked_mul(hidden / gs)
-        .ok_or_else(|| cfg_err("overflow"))?;
-    if up_q_len != exp_q || up_sb_len != exp_sb {
-        return Err(cfg_err(format!("{label} up weight shape mismatch")));
     }
     Ok(())
 }
 
 /// Re-export helper checking head-masked quantized active-row shapes.
 pub use crate::domain::sparse_routing_ops::validate_head_masked_quant_matmul_shapes as validate_quant_head_masked_active_rows;
-/// Re-export helper checking indexed MoE down-reduce active-row shapes.
-pub use crate::domain::sparse_routing_ops::validate_moe_down_reduce_indexed_shapes as validate_moe_down_active_rows;
 /// Re-export helper checking indexed MoE gate+up+SwiGLU active-row shapes.
 pub use crate::domain::sparse_routing_ops::validate_moe_gate_up_swiglu_indexed_shapes as validate_moe_gate_up_active_rows;
+/// Re-export helper checking indexed MoE down-reduce active-row shapes.
+pub use crate::domain::sparse_routing_ops::validate_moe_down_reduce_indexed_shapes as validate_moe_down_active_rows;

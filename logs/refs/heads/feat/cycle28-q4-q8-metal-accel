@@ -1,0 +1,5 @@
+0000000000000000000000000000000000000000 2077cb33e441832ee1cc5cf6fc0e1c2df3850266 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798575486 -0600	branch: Created from origin/master
+2077cb33e441832ee1cc5cf6fc0e1c2df3850266 bb13f68acbf8498dcd9d608b544ff6f27e0f2926 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798576206 -0600	commit: perf(hephaestus-wgpu): use vec2<u32> Q4 chunks and native vec4<f16> activation loads
+bb13f68acbf8498dcd9d608b544ff6f27e0f2926 2077cb33e441832ee1cc5cf6fc0e1c2df3850266 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798576246 -0600	reset: moving to 2077cb33
+2077cb33e441832ee1cc5cf6fc0e1c2df3850266 dbbb79fb34850fef54936edca7fd32035eae36fb Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798576246 -0600	commit: perf(hephaestus-wgpu): use vec2<u32> Q4 chunks and native vec4<f16> activation loads
+dbbb79fb34850fef54936edca7fd32035eae36fb cb98d25a1c231eb7547cad212b1de0b271dae978 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798576519 -0600	commit: chore(release): prepare hephaestus-wgpu/metal 0.51.1 with Q4/Q8 decode acceleration

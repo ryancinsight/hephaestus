@@ -12,8 +12,7 @@ use std::sync::atomic::Ordering;
 
 const STORAGE_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
-    .union(wgpu::BufferUsages::COPY_DST)
-    .union(wgpu::BufferUsages::INDIRECT);
+    .union(wgpu::BufferUsages::COPY_DST);
 
 impl WgpuDevice {
     /// Retrieve a staging buffer of size >= size from the bounded pool, or

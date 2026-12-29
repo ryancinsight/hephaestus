@@ -1562,7 +1562,7 @@ struct FlashDecodeMultiQueryMeta {
     sink_tokens: u32,
     scale: f32,
     has_window: u32,
-    bidirectional_block: u32,
+    _pad1: u32,
     _pad2: u32,
 }
 
@@ -1580,7 +1580,7 @@ struct FlashDecodeMultiQueryMeta {
     sink_tokens: u32,
     scale: f32,
     has_window: u32,
-    bidirectional_block: u32,
+    _pad1: u32,
     _pad2: u32,
 }
 ";
@@ -1620,7 +1620,7 @@ fn main(
     let qo_base = ((b * params.n_q + q_head) * params.seq_q + qi) * d4;
     let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * d4;
 
-    let end_pos = select(params.kv_len - params.seq_q + 1u + qi, params.kv_len, params.bidirectional_block != 0u);
+    let end_pos = params.kv_len - params.seq_q + 1u + qi;
     let sink_end = select(min(params.sink_tokens, end_pos), end_pos, params.has_window == 0u);
     let win_start = select(max(end_pos - min(end_pos, params.window_size), sink_end), end_pos, params.has_window == 0u);
     let total_visible = sink_end + (end_pos - win_start);
@@ -1720,7 +1720,7 @@ fn main(
     let qo_base = ((b * params.n_q + q_head) * params.seq_q + qi) * params.d_head;
     let kv_base = (b * params.n_kv + kv_head) * params.kv_stride * params.d_head;
 
-    let end_pos = select(params.kv_len - params.seq_q + 1u + qi, params.kv_len, params.bidirectional_block != 0u);
+    let end_pos = params.kv_len - params.seq_q + 1u + qi;
     let sink_end = select(min(params.sink_tokens, end_pos), end_pos, params.has_window == 0u);
     let win_start = select(max(end_pos - min(end_pos, params.window_size), sink_end), end_pos, params.has_window == 0u);
 
@@ -1750,7 +1750,6 @@ fn main(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_flash_decode_multi_query<T: DialectScalar<Wgsl> + Pod>(
     device: &WgpuDevice,
     q: &WgpuBuffer<T>,
@@ -1759,7 +1758,6 @@ fn dispatch_flash_decode_multi_query<T: DialectScalar<Wgsl> + Pod>(
     out: &WgpuBuffer<T>,
     cfg: FlashDecodeConfig,
     seq_q: usize,
-    bidirectional_block: bool,
 ) -> Result<()> {
     if TypeId::of::<T>() == TypeId::of::<F16>()
         && !device.supports_device_feature(DeviceFeature::ShaderF16)
@@ -1788,7 +1786,7 @@ fn dispatch_flash_decode_multi_query<T: DialectScalar<Wgsl> + Pod>(
         sink_tokens: to_u32(cfg.num_sink_tokens, "flash_decode_mq sink_tokens")?,
         scale: cfg.scale,
         has_window: u32::from(cfg.window_size.is_some()),
-        bidirectional_block: u32::from(bidirectional_block),
+        _pad1: 0,
         _pad2: 0,
     };
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::FlashDecodeSingle);
@@ -2083,20 +2081,7 @@ macro_rules! impl_wgpu_flash_decode {
                     cfg: FlashDecodeConfig,
                     seq_q: usize,
                 ) -> Result<()> {
-                    dispatch_flash_decode_multi_query(device, q, k, v, out, cfg, seq_q, false)
-                }
-
-                fn flash_decode_multi_query_bidirectional_into(
-                    &self,
-                    device: &WgpuDevice,
-                    q: &WgpuBuffer<$ty>,
-                    k: &WgpuBuffer<$ty>,
-                    v: &WgpuBuffer<$ty>,
-                    out: &WgpuBuffer<$ty>,
-                    cfg: FlashDecodeConfig,
-                    seq_q: usize,
-                ) -> Result<()> {
-                    dispatch_flash_decode_multi_query(device, q, k, v, out, cfg, seq_q, true)
+                    dispatch_flash_decode_multi_query(device, q, k, v, out, cfg, seq_q)
                 }
 
                 fn flash_decode_head_masked_into(
@@ -2126,23 +2111,7 @@ macro_rules! impl_wgpu_flash_decode {
                     seq_q: usize,
                 ) -> Result<()> {
                     crate::application::flash_decode_moh_seam::dispatch_flash_decode_multi_query_head_masked(
-                        device, q, k, v, head_weights, out, cfg, seq_q, false,
-                    )
-                }
-
-                fn flash_decode_multi_query_head_masked_bidirectional_into(
-                    &self,
-                    device: &WgpuDevice,
-                    q: &WgpuBuffer<$ty>,
-                    k: &WgpuBuffer<$ty>,
-                    v: &WgpuBuffer<$ty>,
-                    head_weights: &WgpuBuffer<$ty>,
-                    out: &WgpuBuffer<$ty>,
-                    cfg: HeadMaskedFlashDecodeConfig,
-                    seq_q: usize,
-                ) -> Result<()> {
-                    crate::application::flash_decode_moh_seam::dispatch_flash_decode_multi_query_head_masked(
-                        device, q, k, v, head_weights, out, cfg, seq_q, true,
+                        device, q, k, v, head_weights, out, cfg, seq_q,
                     )
                 }
             }

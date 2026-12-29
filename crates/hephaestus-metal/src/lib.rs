@@ -54,8 +54,7 @@ pub use application::linalg_traits::{
 };
 pub use application::llm_seam::{
     MetalFlashAttentionDecodeOps, MetalLinearAttentionOps, MetalQuantizedMatmulOps,
-    MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalRowIndexedDecodeOps, MetalSparseDepthLoopOps,
-    MetalSparseRouterMlpOps, MetalSparseRouterOps, MetalSwiGluOps,
+    MetalRmsNormOps, MetalRotaryEmbeddingOps, MetalSparseRouterOps, MetalSwiGluOps,
 };
 pub use application::loss::{CtcKernel, MetalCrossEntropyOps, MetalCtcOps};
 pub use application::masked_fill_seam::MetalMaskedFillOps;

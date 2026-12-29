@@ -1,50 +1,5 @@
 # Changelog
 
-## [0.51.1] - 2026-12-29
-
-`hephaestus-wgpu` 0.51.1, `hephaestus-metal` 0.51.1.
-
-### Performance
-
-- [patch] wgpu, metal (`q4_seam.rs`): switch `Q4Group64` quantized weights (`q_weights`, `gate_q`, `up_q`) from 32-weight `array<vec4<u32>>` chunks to 16-weight `array<vec2<u32>>` chunks (`k_chunks = k >> 4`, `sb` index `chunk >> 2`) to cut inner-loop live ranges under multi-row tiling (`m_tile = 4`) and eliminate Metal register spilling. Binary layout is unchanged.
-- [patch] wgpu, metal (`q4_seam.rs`): switch `eunomia::F16` activation loads across all four quantized matmul/SwiGLU shaders (`Q4` and `Q8`) from `array<vec4<u32>>` + `unpack2x16float` to native `array<vec4<f16>>` + exact `vec4<f32>` widening while keeping all dot products, sums, and accumulators in `f32`.
-- Measured on Apple M4 Max (40-core GPU) with dense `Qwen/Qwen3-0.6B` (exact token-for-token output match vs `0.51.0`): `Q4 B=8` `1,057.45 -> 2,220.87 agg tok/s` (`2.10x`), `Q4-Q8 B=8` `1,506.10 -> 2,116.90` (`+40.6%`), `Q8 B=8` `1,875.74 -> 2,131.39` (`+13.6%`), `Q4 B=1` `424.02 -> 447.05 tok/s` (`+5.4%`).
-
-### Changed
-
-- [patch] wgpu (`q4_seam.rs`): deduplicate `q8_a_load_pair_snippet` into `a_load_snippet`, update module docs to mention `Q8Group64`, and expand `q4_q8_active_row_shaders_validate_under_naga` to cover all 8 `(shader, dtype)` combinations.
-
-## [0.52.0] - 2026-12-28
-
-`hephaestus-core` 0.52.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.50.0, `hephaestus-host` 0.49.0.
-
-### Added
-
-- [minor] core, host, wgpu, metal: `FlashAttentionDecodeOps::{flash_decode_multi_query_bidirectional_into, flash_decode_multi_query_head_masked_bidirectional_into}` for semi-autoregressive / block-diffusion multi-query intra-block bidirectional attention (`1 <= seq_q <= 8`, every query `qi in 0..seq_q` attends over `0..kv_len` including committed causal prefix + full active block, honoring sliding windows, sinks, and SparseMoH zero-weight early exit).
-  - Reuses `_pad1` inside `FlashDecodeMultiQueryMeta` (stays 48 bytes) and extends `MohFlashDecodeMeta` `64 -> 80` bytes with `bidirectional_block: u32` across both subgroup vec4 and scalar WGSL shaders.
-  - `hephaestus-cuda` and `hephaestus-rocm` cleanly inherit default `HephaestusError::Unsupported`.
-
-## [0.51.0] - 2026-12-27
-
-`hephaestus-core` 0.51.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.49.0, `hephaestus-host` 0.48.0.
-
-### Added
-
-- [minor] core, host, wgpu, metal: `SparseDepthLoopOps::{init_mol_state_into, scatter_add_weighted_scaled_rows_into}` and `RotaryEmbeddingOps::q_norm_rope_into` (in-place `QNormRopeInPlace` and out-of-place `MohRouterWeights` layouts) with strict fixed-32 subgroup specialization and aliasing/capability guards.
-- [minor] wgpu: `CanonicalLayoutKind::{DynRw5, DynRwRo3}` and `DynamicLayoutKind::{InitMolState, QNormRopeInPlace}` bind-group layouts (`<= 8` storage buffers across all active-row ops).
-
-### Performance
-
-- [patch] wgpu: eliminate `prepare_indirect_grid` / `submit_indirect_pass_or_batch_retained` compute-pass splits across all active-row ops (single continuous Metal compute pass with uniform in-kernel `m_eff = min(active_count[0], params.m)` early exit), retaining `m_tile = 4` for active-row Q4/Q8 matmul & SwiGLU.
-- [patch] wgpu: upgrade `mol_halt_step_shader` and `mod_route_tokens_shader` to `@workgroup_size(256)` with parallel workgroup reductions and statically uniform barriers.
-- [patch] wgpu: upgrade `matmul_head_masked_shader` to `m_tile = 4, n_per_sg = 2, wg_y_threads = 4` (`8 cols/WG`) with tile-level zero-weight skipping, and add expert-grouped dynamic-skip MoE kernels (`2 <= m <= 8, num_experts <= 32, m * top_k <= 64`) reading each active expert once per 4 matched `(row, k_slot)` pairs and skipping unused experts (`0` DRAM reads). Measured `133.98 us/layer` at `B=8` (Q4 4D sparse active-row benchmark) and `1,714.4 tok/s` dense 28L Q4 at `M=8` on Apple M4 Max.
-
-### Fixed
-
-- [patch] host: fix `quant_matmul_head_masked_active_rows_into` (`mask_output_heads = false`) double-multiplying activations by `head_weights`, matching `sparse_routing_ops::matmul_head_masked_host` and GPU shaders.
-- [patch] wgpu: add `zero_active_rows_shader` for `top_k == 0 && !accumulate` with `active_count` so sentinel rows `n_act..max_rows` stay untouched and 1-element dummy buffers remain valid; add `out` vs `active_count`/input aliasing checks and grid/storage-limit guards across all active-row dispatchers.
-- [patch] wgpu: guard `dispatch_qk_norm_rope_kv_write` and `dispatch_q_norm_rope` subgroup specialization with `device.has_fixed_32_subgroups()`.
-
 ## Unreleased
 
 ### Added

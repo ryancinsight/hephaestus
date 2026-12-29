@@ -4,8 +4,8 @@
 use crate::domain::device::ComputeDevice;
 use crate::domain::error::{HephaestusError, Result};
 use crate::domain::sparse_routing_ops::{
-    MohHeadExpandConfig, SPARSE_ROUTER_MAX_SLOTS, SparseRouterConfig, validate_moh_router_config,
-    validate_sparse_router_config,
+    MohHeadExpandConfig, SPARSE_ROUTER_MAX_SLOTS, SparseRouterConfig,
+    validate_moh_router_config, validate_sparse_router_config,
 };
 use eunomia::Pod;
 
@@ -83,14 +83,7 @@ fn validate_mlp_weights(
     cfg: SparseRouterMlpConfig,
 ) -> Result<()> {
     if !cfg.norm_feature_weight.is_finite() {
-        return Err(cfg_err(
-            "sparse_router_mlp norm_feature_weight must be finite",
-        ));
-    }
-    if cfg.norm_feature_weight != 0.0 && cfg.base.norm_eps <= 0.0 {
-        return Err(cfg_err(
-            "sparse_router_mlp norm_eps must be > 0 when norm_feature_weight != 0",
-        ));
+        return Err(cfg_err("sparse_router_mlp norm_feature_weight must be finite"));
     }
     if cfg.mlp_hidden == 0 || cfg.mlp_hidden > SPARSE_ROUTER_MAX_SLOTS {
         return Err(cfg_err(format!(
@@ -119,9 +112,7 @@ fn validate_mlp_weights(
         return Err(cfg_err("sparse_router_mlp bias length mismatch"));
     }
     if !cfg.has_bias && (b1_len < 1 || b2_len < 1) {
-        return Err(cfg_err(
-            "sparse_router_mlp dummy bias buffers must have len >= 1",
-        ));
+        return Err(cfg_err("sparse_router_mlp dummy bias buffers must have len >= 1"));
     }
     Ok(())
 }

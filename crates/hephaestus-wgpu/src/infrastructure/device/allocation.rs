@@ -57,8 +57,7 @@ impl WgpuDevice {
             size,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::INDIRECT,
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: contents.is_some_and(|bytes| !bytes.is_empty()),
         })?;
         if let Some(bytes) = contents.filter(|bytes| !bytes.is_empty()) {

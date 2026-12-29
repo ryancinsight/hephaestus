@@ -1,0 +1,1 @@
+feat(core,host): add SparseDepthLoopOps, SparseRouterMlpOps, and RowIndexedDecodeOps

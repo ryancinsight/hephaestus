@@ -290,7 +290,6 @@ pub(crate) fn flash_decode_head_masked_host<T: HostLlmFloat>(
     cfg: HeadMaskedFlashDecodeConfig,
     seq_q: usize,
     is_mq: bool,
-    bidirectional_block: bool,
 ) -> Result<()> {
     if is_mq {
         validate_head_masked_flash_decode_multi_query_config(
@@ -365,7 +364,7 @@ pub(crate) fn flash_decode_head_masked_host<T: HostLlmFloat>(
                 if hw == 0.0 {
                     continue;
                 }
-                let end_pos = if is_mq && !bidirectional_block {
+                let end_pos = if is_mq {
                     cfg.base.kv_len - seq_q + 1 + qi
                 } else {
                     cfg.base.kv_len

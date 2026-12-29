@@ -1,0 +1,3 @@
+0000000000000000000000000000000000000000 0c9c38fade13980fcc97c0252119a1d1ec9cbeaa Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1796993413 -0500
+0c9c38fade13980fcc97c0252119a1d1ec9cbeaa d9baffa4625176c61eac0e0d9a521fd33d1a0a1e Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1796993593 -0500	commit: Define checked Aequitas-typed rectangular Yee device layout
+d9baffa4625176c61eac0e0d9a521fd33d1a0a1e 16c87fb94d1d32af5993012f8be2c8245b4d41fc Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1796993593 -0500	commit: Implement and qualify retained WGPU PEC Yee curl and adjoint

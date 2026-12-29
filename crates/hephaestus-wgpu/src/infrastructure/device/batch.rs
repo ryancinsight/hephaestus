@@ -45,8 +45,7 @@ const SCRATCH_MIN_BYTES: u64 = 64 * 1024;
 
 const SCRATCH_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
-    .union(wgpu::BufferUsages::COPY_DST)
-    .union(wgpu::BufferUsages::INDIRECT);
+    .union(wgpu::BufferUsages::COPY_DST);
 
 /// Initial heap reservation for the per-batch uniform staging vector (64 KiB).
 const ARENA_STAGING_INITIAL_CAPACITY: usize = 64 * 1024;

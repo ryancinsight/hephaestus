@@ -1,0 +1,10 @@
+0000000000000000000000000000000000000000 07ca9f80308fbe4afa1931f018db841751538032 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1791752912 -0400	clone: from https://github.com/ryancinsight/hephaestus
+07ca9f80308fbe4afa1931f018db841751538032 03a66f777c13405305321c4739887caecea86868 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798320763 -0600	branch: Reset to origin/master
+03a66f777c13405305321c4739887caecea86868 f6066ff52539f5edd64fddbc75777bf77fcfb78a Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798335582 -0600	merge origin/master: Fast-forward
+f6066ff52539f5edd64fddbc75777bf77fcfb78a 38606069694af3c186b2884146b213110dadeaa7 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798336233 -0600	merge origin/master: Fast-forward
+38606069694af3c186b2884146b213110dadeaa7 f615d67198ed189b289c12ed5f332dbf7e4712d3 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798350684 -0600	commit: feat(core,host): add SparseDepthLoopOps, SparseRouterMlpOps, and RowIndexedDecodeOps
+f615d67198ed189b289c12ed5f332dbf7e4712d3 38606069694af3c186b2884146b213110dadeaa7 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798350697 -0600	reset: moving to origin/master
+38606069694af3c186b2884146b213110dadeaa7 89173199ff2794d2bbf32bb39afdc6c39e2d59c9 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798352511 -0600	pull --ff-only origin master: Fast-forward
+89173199ff2794d2bbf32bb39afdc6c39e2d59c9 d738c61748b344059bde919bccff421048d50199 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798392227 -0600	pull --ff-only origin master: Fast-forward
+d738c61748b344059bde919bccff421048d50199 eb2bbe5a323747293e537631adcbb165f206a159 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798424064 -0600	merge origin/master: Fast-forward
+eb2bbe5a323747293e537631adcbb165f206a159 2077cb33e441832ee1cc5cf6fc0e1c2df3850266 Ryan Clanton <55164720+ryancinsight@users.noreply.github.com> 1798566923 -0600	merge origin/master: Fast-forward

@@ -5,14 +5,14 @@
 
 use eunomia::{F16, Pod};
 use hephaestus_core::{
-    DeviceBuffer, FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig,
-    HephaestusError, LinearAttentionOps, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE,
-    Q8_WEIGHTS_PER_U32, QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, Result,
-    RmsNormOps, RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice,
-    validate_flash_decode_config, validate_flash_decode_multi_query_config,
-    validate_flash_decode_paged_config, validate_flash_decode_paged_two_tier_config,
-    validate_flash_decode_two_tier_config, validate_q4_gate_up_swiglu_shapes,
-    validate_q4_matmul_shapes, validate_q8_gate_up_swiglu_shapes, validate_q8_matmul_shapes,
+    FlashAttentionDecodeOps, FlashDecodeConfig, HeadMaskedFlashDecodeConfig, HephaestusError,
+    LinearAttentionOps, Q4_GROUP_SIZE, Q4_WEIGHTS_PER_U32, Q8_GROUP_SIZE, Q8_WEIGHTS_PER_U32,
+    QkNormRopeKvWriteConfig, QuantizedMatmulOps, QuestSelectConfig, Result, RmsNormOps,
+    RotaryEmbeddingOps, SwiGluOps, invert_unit_lower_tri_f64_slice, validate_flash_decode_config,
+    validate_flash_decode_multi_query_config, validate_flash_decode_paged_config,
+    validate_flash_decode_paged_two_tier_config, validate_flash_decode_two_tier_config,
+    validate_q4_gate_up_swiglu_shapes, validate_q4_matmul_shapes,
+    validate_q8_gate_up_swiglu_shapes, validate_q8_matmul_shapes,
     validate_qk_norm_rope_kv_write_config, validate_quest_select_config,
     validate_rms_norm_offset_shape, validate_rms_norm_residual_shape, validate_rms_norm_shape,
     validate_rope_shape, validate_swiglu_shape,
@@ -577,7 +577,6 @@ fn flash_decode_multi_query_host<T: HostLlmFloat>(
     out: &HostBuffer<T>,
     cfg: FlashDecodeConfig,
     seq_q: usize,
-    bidirectional_block: bool,
 ) -> Result<()> {
     let q_vals: Vec<f64> = q.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
     let k_vals: Vec<f64> = k.read().iter().map(|v| f64::from(v.to_f32_val())).collect();
@@ -606,11 +605,7 @@ fn flash_decode_multi_query_host<T: HostLlmFloat>(
             let kv_base = (b * cfg.n_kv + kvh) * cfg.kv_stride * cfg.d_head;
             for qi in 0..seq_q {
                 let qo_base = ((b * cfg.n_q + qh) * seq_q + qi) * cfg.d_head;
-                let end_pos = if bidirectional_block {
-                    cfg.kv_len
-                } else {
-                    cfg.kv_len - seq_q + 1 + qi
-                };
+                let end_pos = cfg.kv_len - seq_q + 1 + qi;
                 let (sink_end, win_start) = match cfg.window_size {
                     None => (0, 0),
                     Some(window_size) => {
@@ -1359,74 +1354,6 @@ macro_rules! impl_host_llm_ops {
                         cfg,
                     )
                 }
-
-                fn q_norm_rope_into(
-                    &self,
-                    _device: &HostDevice,
-                    q: &HostBuffer<$ty>,
-                    q_norm_weight: &HostBuffer<$ty>,
-                    cos: &HostBuffer<$ty>,
-                    sin: &HostBuffer<$ty>,
-                    out: &HostBuffer<$ty>,
-                    batch: usize,
-                    n_q: usize,
-                    seq_len: usize,
-                    d_head: usize,
-                    pos_offset: usize,
-                    eps: f32,
-                    apply_q_norm: bool,
-                ) -> Result<()> {
-                    validate_rope_shape(q.len(), cos.len(), sin.len(), out.len(), batch, n_q, seq_len, d_head, pos_offset)?;
-                    if !eps.is_finite() || eps < 0.0 {
-                        return Err(HephaestusError::InvalidConfiguration {
-                            message: format!("q_norm_rope_into eps must be finite and >= 0, got {eps}"),
-                        });
-                    }
-                    if apply_q_norm && q_norm_weight.len() != d_head {
-                        return Err(HephaestusError::InvalidConfiguration {
-                            message: format!(
-                                "q_norm_rope_into q_norm_weight len ({}) != d_head ({d_head})",
-                                q_norm_weight.len()
-                            ),
-                        });
-                    }
-                    if batch == 0 || n_q == 0 || seq_len == 0 || d_head == 0 {
-                        return Ok(());
-                    }
-                    let qv: Vec<f32> = q.read().iter().map(|v| v.to_f32_val()).collect();
-                    let nw: Vec<f32> = q_norm_weight.read().iter().map(|v| v.to_f32_val()).collect();
-                    let cv: Vec<f32> = cos.read().iter().map(|v| v.to_f32_val()).collect();
-                    let sv: Vec<f32> = sin.read().iter().map(|v| v.to_f32_val()).collect();
-                    let half = d_head / 2;
-                    let mut out_v = out.write();
-                    for b in 0..batch {
-                        for h in 0..n_q {
-                            for s in 0..seq_len {
-                                let base = ((b * n_q + h) * seq_len + s) * d_head;
-                                let inv_rms = if apply_q_norm {
-                                    let mut sq = 0.0_f64;
-                                    for d in 0..d_head {
-                                        let v = f64::from(qv[base + d]);
-                                        sq += v * v;
-                                    }
-                                    (1.0 / (sq / (d_head as f64) + f64::from(eps)).sqrt()) as f32
-                                } else {
-                                    1.0
-                                };
-                                let t_base = (pos_offset + s) * half;
-                                for d in 0..half {
-                                    let x0 = if apply_q_norm { qv[base + d] * inv_rms * nw[d] } else { qv[base + d] };
-                                    let x1 = if apply_q_norm { qv[base + d + half] * inv_rms * nw[d + half] } else { qv[base + d + half] };
-                                    let c = cv[t_base + d];
-                                    let sn = sv[t_base + d];
-                                    out_v[base + d] = <$ty as HostLlmFloat>::from_f32_val(x0 * c - x1 * sn);
-                                    out_v[base + d + half] = <$ty as HostLlmFloat>::from_f32_val(x1 * c + x0 * sn);
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                }
             }
 
             impl QuantizedMatmulOps<HostDevice, $ty> for HostQuantizedMatmulOps {
@@ -1797,20 +1724,7 @@ macro_rules! impl_host_llm_ops {
                     cfg: FlashDecodeConfig,
                     seq_q: usize,
                 ) -> Result<()> {
-                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q, false)
-                }
-
-                fn flash_decode_multi_query_bidirectional_into(
-                    &self,
-                    _device: &HostDevice,
-                    q: &HostBuffer<$ty>,
-                    k: &HostBuffer<$ty>,
-                    v: &HostBuffer<$ty>,
-                    out: &HostBuffer<$ty>,
-                    cfg: FlashDecodeConfig,
-                    seq_q: usize,
-                ) -> Result<()> {
-                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q, true)
+                    flash_decode_multi_query_host(q, k, v, out, cfg, seq_q)
                 }
 
                 fn flash_decode_head_masked_into(
@@ -1824,7 +1738,7 @@ macro_rules! impl_host_llm_ops {
                     cfg: HeadMaskedFlashDecodeConfig,
                 ) -> Result<()> {
                     crate::sparse_routing_ops::flash_decode_head_masked_host(
-                        q, k, v, head_weights, out, cfg, 1, false, false,
+                        q, k, v, head_weights, out, cfg, 1, false,
                     )
                 }
 
@@ -1840,23 +1754,7 @@ macro_rules! impl_host_llm_ops {
                     seq_q: usize,
                 ) -> Result<()> {
                     crate::sparse_routing_ops::flash_decode_head_masked_host(
-                        q, k, v, head_weights, out, cfg, seq_q, true, false,
-                    )
-                }
-
-                fn flash_decode_multi_query_head_masked_bidirectional_into(
-                    &self,
-                    _device: &HostDevice,
-                    q: &HostBuffer<$ty>,
-                    k: &HostBuffer<$ty>,
-                    v: &HostBuffer<$ty>,
-                    head_weights: &HostBuffer<$ty>,
-                    out: &HostBuffer<$ty>,
-                    cfg: HeadMaskedFlashDecodeConfig,
-                    seq_q: usize,
-                ) -> Result<()> {
-                    crate::sparse_routing_ops::flash_decode_head_masked_host(
-                        q, k, v, head_weights, out, cfg, seq_q, true, true,
+                        q, k, v, head_weights, out, cfg, seq_q, true,
                     )
                 }
             }
