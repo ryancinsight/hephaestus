@@ -419,9 +419,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "eunomia"
-version = "0.13.17"
+version = "0.13.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "007182c12437180916156935d46aaa1dbc67aa6335a4e5f7545ccf62495108b4"
+checksum = "66b927aee7e1ebe3a99fe9de2bce11520de8fe940a06a486f8f7331e01534608"
 dependencies = [
  "bytemuck",
  "eunomia-derive",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-core"
-version = "0.52.0"
+version = "0.52.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.50.0"
+version = "0.50.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.49.0"
+version = "0.49.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.50.0"
+version = "0.50.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.50.0"
+version = "0.50.1"
 dependencies = [
  "aequitas",
  "cubecl-hip-sys",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.50.0"
+version = "0.50.1"
 dependencies = [
  "aequitas",
  "criterion",

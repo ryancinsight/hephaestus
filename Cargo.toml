@@ -65,7 +65,7 @@ syn = { version = "3.0.10", features = ["full", "visit"] }
 aequitas = { version = "0.12.0", default-features = false }
 # Scalar-only by default: members that derive `Pod`/`Zeroable` enable the
 # `derive` feature themselves, so the requirement states what each crate uses.
-eunomia = { version = "0.13.6", default-features = false }
+eunomia = { version = "0.13.18", default-features = false }
 # leto host-side layout metadata (shape/strides/offset + broadcast) reused as
 # the backend-agnostic indexing vocabulary per atlas ADR 0001. Layout/array
 # types are shared with the operation layer below.
