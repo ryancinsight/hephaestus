@@ -1,6 +1,6 @@
 //! WGPU implementation of [`hephaestus_core::QuantizedMatmulOps`] for affine
-//! 4-bit group-64 (`Q4Group64`) weights with `f32` and `eunomia::F16`
-//! activations.
+//! 4-bit group-64 (`Q4Group64`) and 8-bit group-64 (`Q8Group64`) weights with
+//! `f32` and `eunomia::F16` activations.
 //!
 //! Each group of 64 weights along `K` occupies 8 `u32` words (four 8-byte
 //! `vec2<u32>` loads) in `q_weights` plus 1 `u32` word packing
@@ -1095,22 +1095,6 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     )
 }
 
-fn q8_a_load_pair_snippet(is_f16: bool, row_expr: &str, half_idx: u32) -> String {
-    let base_lo = half_idx * 2;
-    let base_hi = half_idx * 2 + 1;
-    if is_f16 {
-        format!(
-            "let a_lo = vec4<f32>(a[{row_expr} * k_a_stride + chunk * 4u + {base_lo}u]);\n\
-             \x20                   let a_hi = vec4<f32>(a[{row_expr} * k_a_stride + chunk * 4u + {base_hi}u]);"
-        )
-    } else {
-        format!(
-            "let a_lo = a[{row_expr} * k_a_stride + chunk * 4u + {base_lo}u];\n\
-             \x20                   let a_hi = a[{row_expr} * k_a_stride + chunk * 4u + {base_hi}u];"
-        )
-    }
-}
-
 #[allow(clippy::fn_params_excessive_bools)]
 fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
     is_f16: bool,
@@ -1182,7 +1166,7 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
         let hi = u32::try_from(hi_usize).expect("invariant: 2 pairs");
         chunk_body.push_str("            {\n");
         if m_tile == 1 {
-            let load_a = q8_a_load_pair_snippet(is_f16, "r0", hi);
+            let load_a = a_load_snippet(is_f16, "r0", hi);
             let _ = writeln!(
                 chunk_body,
                 "                {load_a}\n\
@@ -1208,7 +1192,7 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
             }
             for r in 0..m_tile {
                 let row_var = format!("r{r}");
-                let load_a = q8_a_load_pair_snippet(is_f16, &row_var, hi);
+                let load_a = a_load_snippet(is_f16, &row_var, hi);
                 let _ = writeln!(
                     chunk_body,
                     "                {{\n\
@@ -1481,7 +1465,7 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
         let hi = u32::try_from(hi_usize).expect("invariant: 2 pairs");
         chunk_body.push_str("            {\n");
         if m_tile == 1 {
-            let load_a = q8_a_load_pair_snippet(is_f16, "r0", hi);
+            let load_a = a_load_snippet(is_f16, "r0", hi);
             let _ = writeln!(
                 chunk_body,
                 "                {load_a}\n\
@@ -1512,7 +1496,7 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
             }
             for r in 0..m_tile {
                 let row_var = format!("r{r}");
-                let load_a = q8_a_load_pair_snippet(is_f16, &row_var, hi);
+                let load_a = a_load_snippet(is_f16, &row_var, hi);
                 let _ = writeln!(
                     chunk_body,
                     "                {{\n\
@@ -2425,10 +2409,22 @@ mod tests {
                         use_sg,
                     );
                     validate_wgsl(
+                        &q4_gate_up_swiglu_shader::<f32>(
+                            false, m_tile, 1, 4, use_sg, fixed_32, has_active,
+                        ),
+                        "q4_swiglu_f32",
+                        use_sg,
+                    );
+                    validate_wgsl(
                         &q4_gate_up_swiglu_shader::<F16>(
                             true, m_tile, 1, 4, use_sg, fixed_32, has_active,
                         ),
                         "q4_swiglu_f16",
+                        use_sg,
+                    );
+                    validate_wgsl(
+                        &q8_matmul_shader::<f32>(false, m_tile, 2, 4, use_sg, fixed_32, has_active),
+                        "q8_matmul_f32",
                         use_sg,
                     );
                     validate_wgsl(

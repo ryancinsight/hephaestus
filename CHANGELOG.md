@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.51.1] - 2026-12-29
+
+`hephaestus-wgpu` 0.51.1, `hephaestus-metal` 0.51.1.
+
+### Performance
+
+- [patch] wgpu, metal (`q4_seam.rs`): switch `Q4Group64` quantized weights (`q_weights`, `gate_q`, `up_q`) from 32-weight `array<vec4<u32>>` chunks to 16-weight `array<vec2<u32>>` chunks (`k_chunks = k >> 4`, `sb` index `chunk >> 2`) to cut inner-loop live ranges under multi-row tiling (`m_tile = 4`) and eliminate Metal register spilling. Binary layout is unchanged.
+- [patch] wgpu, metal (`q4_seam.rs`): switch `eunomia::F16` activation loads across all four quantized matmul/SwiGLU shaders (`Q4` and `Q8`) from `array<vec4<u32>>` + `unpack2x16float` to native `array<vec4<f16>>` + exact `vec4<f32>` widening while keeping all dot products, sums, and accumulators in `f32`.
+- Measured on Apple M4 Max (40-core GPU) with dense `Qwen/Qwen3-0.6B` (exact token-for-token output match vs `0.51.0`): `Q4 B=8` `1,057.45 -> 2,220.87 agg tok/s` (`2.10x`), `Q4-Q8 B=8` `1,506.10 -> 2,116.90` (`+40.6%`), `Q8 B=8` `1,875.74 -> 2,131.39` (`+13.6%`), `Q4 B=1` `424.02 -> 447.05 tok/s` (`+5.4%`).
+
+### Changed
+
+- [patch] wgpu (`q4_seam.rs`): deduplicate `q8_a_load_pair_snippet` into `a_load_snippet`, update module docs to mention `Q8Group64`, and expand `q4_q8_active_row_shaders_validate_under_naga` to cover all 8 `(shader, dtype)` combinations.
+
 ## [0.52.0] - 2026-12-28
 
 `hephaestus-core` 0.52.0, `hephaestus-{wgpu,cuda,rocm,metal}` 0.50.0, `hephaestus-host` 0.49.0.
