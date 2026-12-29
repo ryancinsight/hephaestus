@@ -2,14 +2,16 @@
 //! 4-bit group-64 (`Q4Group64`) weights with `f32` and `eunomia::F16`
 //! activations.
 //!
-//! Each group of 64 weights along `K` occupies 8 `u32` words (two 16-byte
-//! `vec4<u32>` loads) in `q_weights` plus 1 `u32` word packing
+//! Each group of 64 weights along `K` occupies 8 `u32` words (four 8-byte
+//! `vec2<u32>` loads) in `q_weights` plus 1 `u32` word packing
 //! `(scale_f16, bias_f16)` in `scales_biases` (`4.50` bits/weight = `0.5625`
 //! bytes/weight, 3.56× smaller than `F16`).
 //!
-//! Multi-row register tiling (`m_tile in {1, 4, 8}`) loads quantized weights
-//! **once** per tile of up to 8 input rows, eliminating bandwidth amplification
-//! during speculative decoding verification and accelerating Q4 prefill.
+//! Using 16-weight `vec2<u32>` chunks halves the inner-loop live range under
+//! multi-row tiling (`m_tile in {1, 4}`), avoiding Metal register spilling
+//! during batched decode and speculative verification. For `eunomia::F16`
+//! activations, `vec4<f16>` loads widen directly to `vec4<f32>` while keeping
+//! all dot products, sums, and accumulators in `f32`.
 
 use std::any::TypeId;
 use std::fmt::Write as _;
@@ -46,18 +48,17 @@ struct Q8MatmulKernel;
 struct Q8GateUpSwiGluKernel;
 
 fn a_load_snippet(is_f16: bool, row_expr: &str, wi: u32) -> String {
+    let base_lo = wi * 2;
+    let base_hi = wi * 2 + 1;
     if is_f16 {
         format!(
-            "let a_raw = a[{row_expr} * k_a_stride + chunk * 4u + {wi}u];\n\
-             \x20                   let a_lo = vec4<f32>(unpack2x16float(a_raw.x), unpack2x16float(a_raw.y));\n\
-             \x20                   let a_hi = vec4<f32>(unpack2x16float(a_raw.z), unpack2x16float(a_raw.w));"
+            "let a_lo = vec4<f32>(a[{row_expr} * k_a_stride + chunk * 4u + {base_lo}u]);\n\
+             \x20                   let a_hi = vec4<f32>(a[{row_expr} * k_a_stride + chunk * 4u + {base_hi}u]);"
         )
     } else {
-        let base_lo = wi * 2;
-        let base_hi = wi * 2 + 1;
         format!(
-            "let a_lo = a[{row_expr} * k_a_stride + chunk * 8u + {base_lo}u];\n\
-             \x20                   let a_hi = a[{row_expr} * k_a_stride + chunk * 8u + {base_hi}u];"
+            "let a_lo = a[{row_expr} * k_a_stride + chunk * 4u + {base_lo}u];\n\
+             \x20                   let a_hi = a[{row_expr} * k_a_stride + chunk * 4u + {base_hi}u];"
         )
     }
 }
@@ -73,15 +74,11 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
-        "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
+        "@group(0) @binding(1) var<storage, read> a: array<vec4<f16>>;"
     } else {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;"
     };
-    let k_a_stride_expr = if is_f16 {
-        "let k_a_stride = params.k >> 3u;"
-    } else {
-        "let k_a_stride = params.k >> 2u;"
-    };
+    let k_a_stride_expr = "let k_a_stride = params.k >> 2u;";
 
     let mut acc_decls = String::new();
     for c in 0..n_per_sg {
@@ -116,7 +113,7 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
     for c in 0..n_per_sg {
         let _ = writeln!(
             chunk_body,
-            "            let sb{c} = unpack2x16float(scales_biases[sb_row_base{c} + (chunk >> 1u)]);"
+            "            let sb{c} = unpack2x16float(scales_biases[sb_row_base{c} + (chunk >> 2u)]);"
         );
     }
     for c in 0..n_per_sg {
@@ -132,9 +129,9 @@ fn q4_matmul_shader<T: DialectScalar<Wgsl>>(
         }
     }
 
-    let word_fields = ["x", "y", "z", "w"];
+    let word_fields = ["x", "y"];
     for (wi_usize, field) in word_fields.iter().enumerate() {
-        let wi = u32::try_from(wi_usize).expect("invariant: 4 words");
+        let wi = u32::try_from(wi_usize).expect("invariant: 2 words");
         chunk_body.push_str("            {\n");
         if m_tile == 1 {
             let load_a = a_load_snippet(is_f16, "r0", wi);
@@ -324,7 +321,7 @@ struct Q4MatmulMeta {{
 
 @group(0) @binding(0) var<uniform> params: Q4MatmulMeta;
 {a_binding}
-@group(0) @binding(2) var<storage, read> q_weights: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> q_weights: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> scales_biases: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<{ty}>;
 {active_binding}
@@ -342,7 +339,7 @@ fn main(
     let tid = lid.x;
     let lane_col = lid.y;
     let col_base = wg_col_base + lane_col * {n_per_sg}u;
-    let k_chunks = params.k >> 5u;
+    let k_chunks = params.k >> 4u;
     let groups_per_row = params.k >> 6u;
     {k_a_stride_expr}
 
@@ -369,15 +366,11 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
-        "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
+        "@group(0) @binding(1) var<storage, read> a: array<vec4<f16>>;"
     } else {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;"
     };
-    let k_a_stride_expr = if is_f16 {
-        "let k_a_stride = params.k >> 3u;"
-    } else {
-        "let k_a_stride = params.k >> 2u;"
-    };
+    let k_a_stride_expr = "let k_a_stride = params.k >> 2u;";
 
     let mut acc_decls = String::new();
     for c in 0..n_per_sg {
@@ -416,8 +409,8 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     for c in 0..n_per_sg {
         let _ = writeln!(
             chunk_body,
-            "            let gsb{c} = unpack2x16float(gate_sb[sb_row_base{c} + (chunk >> 1u)]);\n\
-             \x20           let usb{c} = unpack2x16float(up_sb[sb_row_base{c} + (chunk >> 1u)]);"
+            "            let gsb{c} = unpack2x16float(gate_sb[sb_row_base{c} + (chunk >> 2u)]);\n\
+             \x20           let usb{c} = unpack2x16float(up_sb[sb_row_base{c} + (chunk >> 2u)]);"
         );
     }
     for c in 0..n_per_sg {
@@ -437,9 +430,9 @@ fn q4_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
         }
     }
 
-    let word_fields = ["x", "y", "z", "w"];
+    let word_fields = ["x", "y"];
     for (wi_usize, field) in word_fields.iter().enumerate() {
-        let wi = u32::try_from(wi_usize).expect("invariant: 4 words");
+        let wi = u32::try_from(wi_usize).expect("invariant: 2 words");
         chunk_body.push_str("            {\n");
         if m_tile == 1 {
             let load_a = a_load_snippet(is_f16, "r0", wi);
@@ -648,9 +641,9 @@ struct Q4MatmulMeta {{
 
 @group(0) @binding(0) var<uniform> params: Q4MatmulMeta;
 {a_binding}
-@group(0) @binding(2) var<storage, read> gate_q: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> gate_q: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read> gate_sb: array<u32>;
-@group(0) @binding(4) var<storage, read> up_q: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read> up_q: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read> up_sb: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out: array<{ty}>;
 {active_binding}
@@ -668,7 +661,7 @@ fn main(
     let tid = lid.x;
     let lane_col = lid.y;
     let col_base = wg_col_base + lane_col * {n_per_sg}u;
-    let k_chunks = params.k >> 5u;
+    let k_chunks = params.k >> 4u;
     let groups_per_row = params.k >> 6u;
     {k_a_stride_expr}
 
@@ -1103,15 +1096,14 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
 }
 
 fn q8_a_load_pair_snippet(is_f16: bool, row_expr: &str, half_idx: u32) -> String {
+    let base_lo = half_idx * 2;
+    let base_hi = half_idx * 2 + 1;
     if is_f16 {
         format!(
-            "let a_raw = a[{row_expr} * k_a_stride + chunk * 2u + {half_idx}u];\n\
-             \x20                   let a_lo = vec4<f32>(unpack2x16float(a_raw.x), unpack2x16float(a_raw.y));\n\
-             \x20                   let a_hi = vec4<f32>(unpack2x16float(a_raw.z), unpack2x16float(a_raw.w));"
+            "let a_lo = vec4<f32>(a[{row_expr} * k_a_stride + chunk * 4u + {base_lo}u]);\n\
+             \x20                   let a_hi = vec4<f32>(a[{row_expr} * k_a_stride + chunk * 4u + {base_hi}u]);"
         )
     } else {
-        let base_lo = half_idx * 2;
-        let base_hi = half_idx * 2 + 1;
         format!(
             "let a_lo = a[{row_expr} * k_a_stride + chunk * 4u + {base_lo}u];\n\
              \x20                   let a_hi = a[{row_expr} * k_a_stride + chunk * 4u + {base_hi}u];"
@@ -1130,15 +1122,11 @@ fn q8_matmul_shader<T: DialectScalar<Wgsl>>(
     has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
-        "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
+        "@group(0) @binding(1) var<storage, read> a: array<vec4<f16>>;"
     } else {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;"
     };
-    let k_a_stride_expr = if is_f16 {
-        "let k_a_stride = params.k >> 3u;"
-    } else {
-        "let k_a_stride = params.k >> 2u;"
-    };
+    let k_a_stride_expr = "let k_a_stride = params.k >> 2u;";
 
     let mut acc_decls = String::new();
     for c in 0..n_per_sg {
@@ -1424,15 +1412,11 @@ fn q8_gate_up_swiglu_shader<T: DialectScalar<Wgsl>>(
     has_active_count: bool,
 ) -> String {
     let a_binding = if is_f16 {
-        "@group(0) @binding(1) var<storage, read> a: array<vec4<u32>>;"
+        "@group(0) @binding(1) var<storage, read> a: array<vec4<f16>>;"
     } else {
         "@group(0) @binding(1) var<storage, read> a: array<vec4<f32>>;"
     };
-    let k_a_stride_expr = if is_f16 {
-        "let k_a_stride = params.k >> 3u;"
-    } else {
-        "let k_a_stride = params.k >> 2u;"
-    };
+    let k_a_stride_expr = "let k_a_stride = params.k >> 2u;";
 
     let mut acc_decls = String::new();
     for c in 0..n_per_sg {
@@ -2436,6 +2420,11 @@ mod tests {
                         use_sg,
                     );
                     validate_wgsl(
+                        &q4_matmul_shader::<F16>(true, m_tile, 2, 4, use_sg, fixed_32, has_active),
+                        "q4_matmul_f16",
+                        use_sg,
+                    );
+                    validate_wgsl(
                         &q4_gate_up_swiglu_shader::<F16>(
                             true, m_tile, 1, 4, use_sg, fixed_32, has_active,
                         ),
@@ -2445,6 +2434,13 @@ mod tests {
                     validate_wgsl(
                         &q8_matmul_shader::<F16>(true, m_tile, 2, 4, use_sg, fixed_32, has_active),
                         "q8_matmul_f16",
+                        use_sg,
+                    );
+                    validate_wgsl(
+                        &q8_gate_up_swiglu_shader::<F16>(
+                            true, m_tile, 1, 4, use_sg, fixed_32, has_active,
+                        ),
+                        "q8_swiglu_f16",
                         use_sg,
                     );
                     validate_wgsl(
