@@ -825,11 +825,12 @@ status ledger that stood here is program history; recover any entry with
   and `kron` reject layouts whose maximum address exceeds `i32::MAX`
   (`validate_signed_address_range`, 9-case host oracle); the HIP batched
   kernel widens every address term to `long long` and stays unbounded.
-- Scope: `crates/hephaestus-rocm/src/application/linalg/{matmul,batched_matmul}.rs`,
+- Scope: `crates/hephaestus-rocm/src/application/linalg/{matmul,batched_matmul,empty_product}.rs`,
   `crates/hephaestus-rocm/tests/dense_product_contracts.rs`.
-- Evidence: the HIP `matmul_kernel` skips its tile loop when `k == 0` and
-  writes `sum = 0` (read from source, not executed); `matmul_into` still
-  returns before dispatch on `lhs_shared == 0`, leaving the output unwritten.
+- Evidence: `k == 0` now dispatches: a HIP memset for a whole-allocation
+  output, else the tile kernel with zero factor metadata (read from source,
+  not executed on HIP). The shared empty-sum contract has run on Host and on
+  an NVIDIA device; its ROCm instantiation has not run on an AMD device.
 - Acceptance: `k == 0` dispatches and zeroes the output without reading
   either operand; the empty-product device matrix of #487 is mirrored over
   the admitted scalars, strided padded outputs, batched form and both
