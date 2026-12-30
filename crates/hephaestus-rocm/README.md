@@ -1,15 +1,18 @@
 # hephaestus-rocm
 
 Native AMD ROCm/HIP device substrate for the Atlas accelerator stack. It
-implements the shared `hephaestus_core::ComputeDevice` seam over the Linux HIP
-runtime, so consumers that bind generically (`<D: ComputeDevice>`) substitute
-ROCm for wgpu or CUDA without source changes. Most consumers reach it through
-the `hephaestus-compute` facade as `hephaestus::rocm`.
+implements the shared `hephaestus_core::ComputeDevice` seam over a dynamically
+loaded HIP runtime and hipRTC compiler (no build-time ROCm SDK required), so
+consumers that bind generically (`<D: ComputeDevice>`) substitute ROCm for wgpu
+or CUDA without source changes. Most consumers reach it through the
+`hephaestus-compute` facade as `hephaestus::rocm`.
 
 ## What it provides
 
-- Linux HIP device acquisition, driver-backed limits and topology, typed
-  `RocmBuffer<T>`, transfer, and synchronization.
+- Dynamically loaded HIP device acquisition (Linux and Windows), driver-backed
+  limits, topology, hardware identity (`DeviceInfo` with PCI bus ID and
+  discrete/integrated class), typed `RocmBuffer<T>`, transfer, and
+  synchronization.
 - hipRTC-compiled and module-launched kernels across the operation families:
   contiguous and rank-≤8 strided elementwise, reductions and rank-2 axis
   reductions, scans, map-reductions, Kronecker products, matrix powers, matrix
@@ -23,10 +26,14 @@ the `hephaestus-compute` facade as `hephaestus::rocm`.
 
 ## Requirements and features
 
-The `rocm` feature enables the Linux HIP runtime implementation and needs ROCm
-system libraries. Without that feature the crate remains buildable on hosts
-without ROCm and `RocmDevice::try_default` returns a typed unavailable-device
-error — it does not fall back to WGPU or CPU.
+The `rocm` feature enables the dynamically loaded HIP runtime and hipRTC
+compiler via `libloading`. Building with `--features rocm` requires no ROCm SDK
+or import library at compile time; at runtime, the provider searches standard
+HIP/ROCm library names and `HIP_PATH`/`ROCM_PATH` directories. On hosts without
+a ROCm runtime or AMD device, `RocmDevice::try_default` returns a typed
+`HephaestusError::AdapterUnavailable` error — it does not fall back to WGPU or
+CPU. Without the `rocm` feature, the crate compiles as a zero-dependency stub
+returning the same typed error.
 
 `decomposition` adds the device-resident factorization surface: Cholesky,
 partial/complete-pivot LU, Householder and column-pivoted QR, bidiagonalization,

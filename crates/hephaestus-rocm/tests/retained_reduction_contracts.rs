@@ -4,7 +4,7 @@
 //! [`hephaestus_core::ComputeDevice`] and [`hephaestus_core::DenseVectorOps`];
 //! this file only supplies the device and the backend's seam value per scalar.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_retained_reduction_contract;
 use hephaestus_rocm::{RocmDevice, RocmVectorOps};
 

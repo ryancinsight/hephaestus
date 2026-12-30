@@ -1,6 +1,6 @@
 //! ROCm instantiation of provider-owned mean cross-entropy contracts.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::{assert_cross_entropy_contract, assert_cross_entropy_contract_for};
 use hephaestus_rocm::{RocmCrossEntropyOps, RocmDevice};

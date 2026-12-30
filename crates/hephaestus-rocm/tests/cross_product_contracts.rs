@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared cross-product conformance clause.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_cross_product_contract;
 use hephaestus_rocm::{RocmCrossProductOps, RocmDevice};
 

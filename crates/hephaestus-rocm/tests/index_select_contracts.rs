@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared index-selection conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_index_select_contract, assert_indexed_copy_contract};
 use hephaestus_rocm::{RocmDevice, RocmGatherOps, RocmIndexSelectOps};
 

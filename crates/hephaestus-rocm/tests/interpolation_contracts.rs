@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared interpolation conformance clause.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_interpolation_contract;
 use hephaestus_rocm::{RocmDevice, RocmInterpolationOps};
 

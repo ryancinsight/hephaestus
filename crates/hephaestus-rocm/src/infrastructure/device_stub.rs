@@ -1,6 +1,6 @@
 use eunomia::Pod;
 use hephaestus_core::{
-    ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceFeature,
+    ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceFeature, DeviceInfo,
     DeviceLimits, DevicePreference, HephaestusError, Result,
 };
 
@@ -8,7 +8,7 @@ use super::buffer_stub::RocmBuffer;
 
 fn unavailable() -> HephaestusError {
     HephaestusError::AdapterUnavailable {
-        message: "ROCm backend unavailable: enable the `rocm` feature on Linux with ROCm installed"
+        message: "ROCm backend unavailable: enable the `rocm` feature with ROCm installed"
             .to_string(),
     }
 }
@@ -29,6 +29,11 @@ impl RocmDevice {
     }
 
     /// Report that the optional ROCm backend is unavailable.
+    pub fn device_count() -> Result<usize> {
+        Err(unavailable())
+    }
+
+    /// Report that the optional ROCm backend is unavailable.
     pub fn try_default() -> Result<Self> {
         Err(unavailable())
     }
@@ -42,6 +47,19 @@ impl RocmDevice {
     #[must_use]
     pub fn topology(&self) -> Option<&themis::GpuTopology> {
         None
+    }
+
+    /// Return minimal identity metadata for the stub device.
+    #[must_use]
+    pub fn device_info(&self) -> &DeviceInfo {
+        static INFO: std::sync::LazyLock<DeviceInfo> =
+            std::sync::LazyLock::new(|| DeviceInfo::minimal("rocm"));
+        &INFO
+    }
+
+    /// Report that the optional ROCm backend is unavailable.
+    pub fn free_memory_bytes(&self) -> Result<u64> {
+        Err(unavailable())
     }
 }
 
@@ -93,6 +111,10 @@ impl ComputeDevice for RocmDevice {
 
     fn backend_name(&self) -> &'static str {
         "rocm"
+    }
+
+    fn device_info(&self) -> DeviceInfo {
+        RocmDevice::device_info(self).clone()
     }
 
     fn alloc_zeroed_with_hint<T: Pod>(

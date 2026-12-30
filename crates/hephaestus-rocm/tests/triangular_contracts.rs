@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared triangular conformance clause.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_triangular_contract, assert_triangular_strided_contract};
 use hephaestus_rocm::{RocmDevice, RocmTriangularOps};
 

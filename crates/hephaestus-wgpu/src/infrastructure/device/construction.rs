@@ -31,6 +31,7 @@ impl WgpuDevice {
             adapter_features: None,
             adapter_limits: None,
             topology: None,
+            device_info: None,
             pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
             fusion_pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
             bind_group_cache: Arc::new(BindGroupCache::new()),
@@ -100,12 +101,75 @@ impl WgpuDevice {
         }
     }
 
+    pub(crate) fn device_info_from_adapter_info(
+        info: &wgpu::AdapterInfo,
+        backend_ordinal: usize,
+    ) -> hephaestus_core::DeviceInfo {
+        let vendor = hephaestus_core::DeviceVendor::classify(info.vendor, &info.name);
+        let kind = if matches!(info.device_type, wgpu::DeviceType::Cpu)
+            || hephaestus_core::is_software_adapter_name(&info.name, vendor)
+        {
+            hephaestus_core::DeviceKind::SoftwareGpu
+        } else {
+            match info.device_type {
+                wgpu::DeviceType::DiscreteGpu => hephaestus_core::DeviceKind::DiscreteGpu,
+                wgpu::DeviceType::IntegratedGpu => hephaestus_core::DeviceKind::IntegratedGpu,
+                wgpu::DeviceType::VirtualGpu => hephaestus_core::DeviceKind::VirtualGpu,
+                wgpu::DeviceType::Other | wgpu::DeviceType::Cpu => {
+                    hephaestus_core::DeviceKind::Other
+                }
+            }
+        };
+        let driver = {
+            let backend_name = format!("{:?}", info.backend);
+            if info.driver.is_empty() {
+                backend_name
+            } else if info.driver_info.is_empty() {
+                format!("{backend_name} ({})", info.driver)
+            } else {
+                format!("{backend_name} ({} {})", info.driver, info.driver_info)
+            }
+        };
+        hephaestus_core::DeviceInfo {
+            backend: "wgpu",
+            name: info.name.clone(),
+            vendor,
+            vendor_id: (info.vendor != 0).then_some(info.vendor),
+            device_id: (info.device != 0).then_some(info.device),
+            kind,
+            pci_bus_id: hephaestus_core::PciBusId::parse(&info.device_pci_bus_id),
+            backend_ordinal,
+            driver: Some(driver),
+        }
+    }
+
     pub(super) fn with_adapter_metadata(mut self, adapter: &wgpu::Adapter) -> Self {
+        let info = adapter.get_info();
         self.topology = Some(Arc::new(Self::topology_from_adapter(adapter)));
-        self.adapter_info = Some(adapter.get_info());
+        self.device_info = Some(Arc::new(Self::device_info_from_adapter_info(&info, 0)));
+        self.adapter_info = Some(info);
         self.adapter_features = Some(adapter.features());
         self.adapter_limits = Some(adapter.limits());
         self
+    }
+
+    pub(super) fn with_backend_ordinal(mut self, backend_ordinal: usize) -> Self {
+        if let Some(info) = &self.adapter_info {
+            self.device_info = Some(Arc::new(Self::device_info_from_adapter_info(
+                info,
+                backend_ordinal,
+            )));
+        }
+        self
+    }
+
+    /// Backend-neutral hardware identity metadata for this WGPU device.
+    #[must_use]
+    pub fn device_info(&self) -> hephaestus_core::DeviceInfo {
+        self.device_info
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| hephaestus_core::DeviceInfo::minimal("wgpu"))
     }
 
     /// The adapter metadata captured at acquisition, when available.

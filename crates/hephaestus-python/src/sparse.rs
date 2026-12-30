@@ -55,6 +55,10 @@ impl PyCsrMatrix {
                 hephaestus_cuda::GpuCsrMatrix::from_cpu(device, &cpu_csr)
                     .map(|matrix| BackendCsrMatrix::Cuda(Arc::new(matrix)))
             }
+            BackendDevice::Rocm(device) => {
+                hephaestus_rocm::GpuCsrMatrix::from_cpu(device, &cpu_csr)
+                    .map(|matrix| BackendCsrMatrix::Rocm(Arc::new(matrix)))
+            }
         }
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
@@ -76,6 +80,9 @@ impl PyCsrMatrix {
                     matrix.to_cpu(device)
                 }
                 (BackendDevice::Cuda(device), BackendCsrMatrix::Cuda(matrix)) => {
+                    matrix.to_cpu(device)
+                }
+                (BackendDevice::Rocm(device), BackendCsrMatrix::Rocm(matrix)) => {
                     matrix.to_cpu(device)
                 }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
@@ -129,6 +136,12 @@ pub(crate) fn spmv(py: Python<'_>, a: &PyCsrMatrix, x: &PyArray) -> PyResult<PyA
                 BackendBuffer::Cuda(x),
             ) => hephaestus_cuda::spmv(device, matrix, x)
                 .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer))),
+            (
+                BackendDevice::Rocm(device),
+                BackendCsrMatrix::Rocm(matrix),
+                BackendBuffer::Rocm(x),
+            ) => hephaestus_rocm::spmv(device, matrix, x)
+                .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer))),
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "spmv operands belong to different backends".to_string(),
             }),
@@ -182,6 +195,18 @@ pub(crate) fn spmm(py: Python<'_>, a: &PyCsrMatrix, b: &PyArray) -> PyResult<PyA
                 hephaestus_cuda::spmm(device, matrix, &op_b)
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
             }
+            (
+                BackendDevice::Rocm(device),
+                BackendCsrMatrix::Rocm(matrix),
+                BackendBuffer::Rocm(buffer),
+            ) => {
+                let op_b = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout_b,
+                };
+                hephaestus_rocm::spmm(device, matrix, op_b)
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+            }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "spmm operands belong to different backends".to_string(),
             }),
@@ -234,6 +259,18 @@ pub(crate) fn spmv_many(py: Python<'_>, a: &PyCsrMatrix, x_batch: &PyArray) -> P
                 };
                 hephaestus_cuda::spmv_many(device, matrix, &op_x)
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
+            }
+            (
+                BackendDevice::Rocm(device),
+                BackendCsrMatrix::Rocm(matrix),
+                BackendBuffer::Rocm(buffer),
+            ) => {
+                let op_x = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout_x,
+                };
+                hephaestus_rocm::spmv_many(device, matrix, op_x)
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
             }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "spmv_many operands belong to different backends".to_string(),

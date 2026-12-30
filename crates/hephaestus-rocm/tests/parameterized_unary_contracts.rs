@@ -1,8 +1,8 @@
 //! ROCm instantiation of the shared runtime-parameter unary contract.
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_conformance::assert_parameterized_unary_contract;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_rocm::RocmDevice;
 use hephaestus_rocm::{HardtanhOp, RocmParameterizedUnaryOps, parameterized_unary_strided_into};
 
@@ -13,7 +13,7 @@ fn adapterless_build_exports_the_parameterized_dispatch_surface() {
     assert_eq!(core::mem::size_of_val(&provider), 0);
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_parameterized_unary_contract() {
     let device = match RocmDevice::try_default() {

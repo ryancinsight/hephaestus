@@ -36,6 +36,14 @@ impl PyArray {
                     },
                 )
                 .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer))),
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => hephaestus_rocm::det(
+                    device,
+                    hephaestus_rocm::StridedOperand {
+                        buffer,
+                        layout: &layout,
+                    },
+                )
+                .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer))),
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
                 }),
@@ -76,6 +84,16 @@ impl PyArray {
                         },
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
+                }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    hephaestus_rocm::matexp(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer,
+                            layout: &layout,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
                 }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
@@ -120,6 +138,17 @@ impl PyArray {
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
                 }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    hephaestus_rocm::matpow(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer,
+                            layout: &layout,
+                        },
+                        exponent,
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+                }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
                 }),
@@ -156,6 +185,15 @@ impl PyArray {
                 hephaestus_cuda::matrix_rank(
                     device,
                     hephaestus_cuda::StridedOperand {
+                        buffer,
+                        layout: &layout,
+                    },
+                )
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                hephaestus_rocm::matrix_rank(
+                    device,
+                    hephaestus_rocm::StridedOperand {
                         buffer,
                         layout: &layout,
                     },
@@ -200,6 +238,16 @@ impl PyArray {
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
                 }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    hephaestus_rocm::pinv(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer,
+                            layout: &layout,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+                }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
                 }),
@@ -243,6 +291,14 @@ pub(crate) fn matexp(py: Python<'_>, a: &PyArray) -> PyResult<PyArray> {
                 },
             )
             .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer))),
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => hephaestus_rocm::matexp(
+                device,
+                hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                },
+            )
+            .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer))),
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
             }),
@@ -285,6 +341,14 @@ pub(crate) fn pinv(py: Python<'_>, a: &PyArray) -> PyResult<PyArray> {
                 },
             )
             .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer))),
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => hephaestus_rocm::pinv(
+                device,
+                hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                },
+            )
+            .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer))),
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
             }),

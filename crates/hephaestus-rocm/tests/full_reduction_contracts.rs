@@ -5,7 +5,7 @@
 //! [`hephaestus_core::FullReductionOps`]; this file only supplies the device
 //! and the backend's seam value.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_full_reduction_contract;
 use hephaestus_rocm::{RocmDevice, RocmFullReductionOps};
 

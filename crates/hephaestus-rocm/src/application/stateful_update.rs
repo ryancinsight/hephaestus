@@ -220,10 +220,10 @@ fn validate_device<T, const N: usize>(
     _device: &RocmDevice,
     operands: &StatefulUpdateOperands<'_, RocmBuffer<T>, N>,
 ) -> Result<()> {
-    #[cfg(all(feature = "rocm", target_os = "linux"))]
+    #[cfg(feature = "rocm")]
     let matches =
         |buffer: &RocmBuffer<T>| std::sync::Arc::ptr_eq(&buffer.context, &_device.context);
-    #[cfg(not(all(feature = "rocm", target_os = "linux")))]
+    #[cfg(not(feature = "rocm"))]
     let matches = |_buffer: &RocmBuffer<T>| true;
 
     if matches(operands.parameter.buffer)

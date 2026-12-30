@@ -24,16 +24,19 @@ name = "hephaestus"
 # Declared directly rather than inherited: `default-features = false` cannot
 # override a workspace dependency, and the facade must be able to strip the
 # contract layer's defaults so `--no-default-features` means what it says.
-hephaestus-core = { path = "../hephaestus-core", version = "0.53.0", default-features = false }
+hephaestus-core = { path = "../hephaestus-core", version = "0.53.1", default-features = false }
 
 # Backends are optional so a consumer pays for only the devices it targets, and
 # so `cuda`/`rocm` -- which need a vendor toolkit present at build time -- are
 # never pulled in by default. Runtime backend selection still probes the actual
 # machine; these features govern what is compiled in, not what is chosen.
-hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.1", default-features = false, optional = true }
-hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.0", default-features = false, optional = true }
-hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.0", default-features = false, optional = true }
-hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.1", default-features = false, optional = true }
+hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.2", default-features = false, optional = true }
+hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.1", default-features = false, optional = true }
+hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.1", default-features = false, optional = true }
+hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.2", default-features = false, optional = true }
+hephaestus-host = { path = "../hephaestus-host", version = "0.50.1", optional = true }
+eunomia = { workspace = true }
+themis = { workspace = true }
 
 [features]
 # No backend by default: the contract layer alone compiles everywhere, and a
@@ -59,10 +62,14 @@ mnemosyne-memory = [
 wgpu = ["dep:hephaestus-wgpu"]
 ## NVIDIA backend. Loads the CUDA driver and compiler dynamically at runtime.
 cuda = ["dep:hephaestus-cuda", "hephaestus-cuda/cuda"]
-## AMD backend. Requires the HIP system libraries at build time.
+## AMD backend. Loads the HIP runtime and hipRTC compiler dynamically at runtime.
 rocm = ["dep:hephaestus-rocm", "hephaestus-rocm/rocm"]
 ## Apple backend.
 metal = ["dep:hephaestus-metal", "hephaestus-metal/metal"]
+## Host CPU execution/reference backend.
+host = ["dep:hephaestus-host"]
+## Compile every GPU backend (WGPU, CUDA, ROCm) plus Host CPU for complete-system utilization.
+all-backends = ["wgpu", "cuda", "rocm", "host"]
 
 ## Dense matrix decompositions (Cholesky, LU, QR) on whichever backends are enabled.
 decomposition = [

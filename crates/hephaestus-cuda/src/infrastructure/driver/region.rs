@@ -15,6 +15,7 @@ pub(crate) struct Endpoint {
     pitch: usize,
 }
 
+#[cfg(feature = "decomposition")]
 impl Endpoint {
     pub(crate) fn host(pointer: *const c_void, pitch: usize) -> Self {
         Self {
@@ -49,6 +50,7 @@ pub(crate) struct CopyRegion {
     height: usize,
 }
 
+#[cfg(feature = "decomposition")]
 impl CopyRegion {
     pub(crate) fn new(
         source: Endpoint,

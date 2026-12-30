@@ -26,3 +26,4 @@
 # Part IV — The Atlas Stack
 
 - [11. Position in the Stack](stack_position.md)
+- [12. Heterogeneous Architecture & Regulation](heterogeneous_architecture.md)

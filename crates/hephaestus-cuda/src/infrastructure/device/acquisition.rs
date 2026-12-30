@@ -1,8 +1,10 @@
-use super::properties::{query_device_features, query_device_limits, query_topology};
+use super::properties::{
+    query_device_features, query_device_info, query_device_limits, query_topology,
+};
 use super::{CudaContext, CudaDevice};
 use crate::infrastructure::driver::Driver;
 use hephaestus_core::{
-    ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceFeature,
+    ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceFeature, DeviceKind,
     DeviceLimits, DevicePreference, HephaestusError, Result,
 };
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,7 @@ impl CudaDevice {
     /// Returns [`HephaestusError::DeviceUnavailable`] for other initialization
     /// failures or when the context cannot be bound.
     pub fn try_with_ordinal(device_ordinal: usize) -> Result<Self> {
+        let ordinal_usize = device_ordinal;
         let device_ordinal =
             i32::try_from(device_ordinal).map_err(|_| HephaestusError::AdapterUnavailable {
                 message: format!("CUDA device ordinal {device_ordinal} exceeds i32 range"),
@@ -59,6 +62,7 @@ impl CudaDevice {
         let limits = query_device_limits(driver, &device)?;
         let features = query_device_features(driver, &device)?;
         let topology = Some(Arc::new(query_topology(driver, &device)?));
+        let device_info = Arc::new(query_device_info(driver, &device, ordinal_usize));
         let dev = Self {
             context,
             limits,
@@ -66,6 +70,7 @@ impl CudaDevice {
             pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
             fusion_pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
             topology,
+            device_info,
         };
         let buf = dev.alloc_zeroed::<u32>(1)?;
         dev.write_buffer(&buf, &[42u32])?;
@@ -80,7 +85,14 @@ impl CudaDevice {
         Ok(dev)
     }
 
-    fn device_count() -> Result<usize> {
+    /// Return the number of visible CUDA devices on this system.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::AdapterUnavailable`] when no CUDA driver or
+    /// device is present, or [`HephaestusError::DeviceUnavailable`] on a driver
+    /// query fault.
+    pub fn device_count() -> Result<usize> {
         let driver = Driver::get()?;
         let mut count: core::ffi::c_int = 0;
         // SAFETY: `count` is a valid out-pointer for one `c_int`; the CUDA
@@ -182,32 +194,63 @@ impl CudaDevice {
     }
 }
 
+fn preference_rank(device: &CudaDevice, preference: DevicePreference) -> (u8, u64) {
+    let kind_rank = match (preference, device.device_info().kind) {
+        (DevicePreference::HighPerformance, DeviceKind::DiscreteGpu)
+        | (DevicePreference::LowPower, DeviceKind::IntegratedGpu) => 0,
+        (DevicePreference::HighPerformance, DeviceKind::IntegratedGpu)
+        | (DevicePreference::LowPower, DeviceKind::DiscreteGpu) => 1,
+        _ => 2,
+    };
+    let weight = device
+        .device_info()
+        .relative_compute_weight(device.topology(), Some(&device.device_limits()));
+    (kind_rank, u64::MAX - weight)
+}
+
 impl ComputeDeviceAcquisition for CudaDevice {
     fn try_acquire_device(
-        _label: &str,
-        _device_preference: DevicePreference,
-        _optional_features: &[DeviceFeature],
+        label: &str,
+        device_preference: DevicePreference,
+        optional_features: &[DeviceFeature],
         required_limits: DeviceLimits,
     ) -> Result<Self> {
-        let device = Self::try_default()?;
-        Self::require_limits(device.device_limits(), required_limits)?;
-        Ok(device)
+        let mut devices = Self::try_acquire_devices(
+            label,
+            1,
+            device_preference,
+            optional_features,
+            required_limits,
+        )?;
+        devices
+            .pop()
+            .ok_or_else(|| HephaestusError::AdapterUnavailable {
+                message: "no CUDA device satisfied the requested limits".to_owned(),
+            })
     }
 
     fn try_acquire_devices(
         _label_prefix: &str,
         max_devices: usize,
-        _device_preference: DevicePreference,
+        device_preference: DevicePreference,
         _optional_features: &[DeviceFeature],
         required_limits: DeviceLimits,
     ) -> Result<Vec<Self>> {
-        let count = Self::device_count()?;
-        let mut devices = Vec::with_capacity(count.min(max_devices));
-        for ordinal in 0..count.min(max_devices) {
-            let device = Self::try_with_ordinal(ordinal)?;
-            Self::require_limits(device.device_limits(), required_limits)?;
-            devices.push(device);
+        if max_devices == 0 {
+            return Ok(Vec::new());
         }
+        let count = Self::device_count()?;
+        let mut devices = Vec::with_capacity(count);
+        for ordinal in 0..count {
+            let Ok(device) = Self::try_with_ordinal(ordinal) else {
+                continue;
+            };
+            if Self::require_limits(device.device_limits(), required_limits).is_ok() {
+                devices.push(device);
+            }
+        }
+        devices.sort_by_key(|d| preference_rank(d, device_preference));
+        devices.truncate(max_devices);
         Ok(devices)
     }
 }

@@ -61,6 +61,20 @@ impl PyArray {
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
                 }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(a), BackendBuffer::Rocm(b)) => {
+                    hephaestus_rocm::matmul(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer: a,
+                            layout: &layout_a,
+                        },
+                        hephaestus_rocm::StridedOperand {
+                            buffer: b,
+                            layout: &layout_b,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+                }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "matmul operands belong to different backends".to_string(),
                 }),
@@ -122,6 +136,20 @@ impl PyArray {
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
                 }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(a), BackendBuffer::Rocm(b)) => {
+                    hephaestus_rocm::dot(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer: a,
+                            layout: &layout_a,
+                        },
+                        hephaestus_rocm::StridedOperand {
+                            buffer: b,
+                            layout: &layout_b,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+                }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "dot operands belong to different backends".to_string(),
                 }),
@@ -168,6 +196,16 @@ impl PyArray {
                         },
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
+                }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    hephaestus_rocm::trace(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer,
+                            layout: &layout,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
                 }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
@@ -225,6 +263,20 @@ impl PyArray {
                         },
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
+                }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(a), BackendBuffer::Rocm(b)) => {
+                    hephaestus_rocm::kron(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer: a,
+                            layout: &layout_a,
+                        },
+                        hephaestus_rocm::StridedOperand {
+                            buffer: b,
+                            layout: &layout_b,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
                 }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "kron operands belong to different backends".to_string(),
@@ -289,6 +341,20 @@ impl PyArray {
                         },
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
+                }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(a), BackendBuffer::Rocm(b)) => {
+                    hephaestus_rocm::batched_matmul(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer: a,
+                            layout: &layout_a,
+                        },
+                        hephaestus_rocm::StridedOperand {
+                            buffer: b,
+                            layout: &layout_b,
+                        },
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
                 }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "batched_matmul operands belong to different backends".to_string(),

@@ -247,6 +247,246 @@ impl WgpuDevice {
         )
     }
 
+    pub(super) fn wgpu_backends_from_env() -> wgpu::Backends {
+        wgpu::Backends::from_env().unwrap_or_else(wgpu::Instance::enabled_backend_features)
+    }
+
+    fn backend_priority_rank(backend: wgpu::Backend) -> u8 {
+        match backend {
+            wgpu::Backend::Metal => 0,
+            wgpu::Backend::Vulkan => 1,
+            wgpu::Backend::Dx12 => 2,
+            wgpu::Backend::Gl => 3,
+            wgpu::Backend::BrowserWebGpu => 4,
+            wgpu::Backend::Noop => 5,
+        }
+    }
+
+    pub(super) fn adapters_refer_to_same_device(
+        a: &wgpu::AdapterInfo,
+        b: &wgpu::AdapterInfo,
+    ) -> bool {
+        let a_pci = a.device_pci_bus_id.trim();
+        let b_pci = b.device_pci_bus_id.trim();
+        if !a_pci.is_empty() && !b_pci.is_empty() {
+            return a_pci.eq_ignore_ascii_case(b_pci);
+        }
+        // Two adapters on the same graphics API without matching PCI bus IDs
+        // represent distinct physical GPUs (e.g. dual Intel Arc or dual RTX on Vulkan).
+        if a.backend == b.backend {
+            return false;
+        }
+        a.vendor == b.vendor
+            && a.device == b.device
+            && a.device_type == b.device_type
+            && a.name.trim().eq_ignore_ascii_case(b.name.trim())
+    }
+
+    pub(super) fn deduplicate_wgpu_adapters(adapters: Vec<wgpu::Adapter>) -> Vec<wgpu::Adapter> {
+        let mut selected: Vec<wgpu::Adapter> = Vec::with_capacity(adapters.len());
+        for adapter in adapters {
+            let info = adapter.get_info();
+            let existing = selected
+                .iter()
+                .position(|other| Self::adapters_refer_to_same_device(&other.get_info(), &info));
+            match existing {
+                Some(idx) => {
+                    if Self::backend_priority_rank(info.backend)
+                        < Self::backend_priority_rank(selected[idx].get_info().backend)
+                    {
+                        selected[idx] = adapter;
+                    }
+                }
+                None => selected.push(adapter),
+            }
+        }
+        selected
+    }
+
+    /// Enumerate backend-neutral identity metadata for every deduplicated WGPU
+    /// adapter visible on this host without creating logical devices.
+    #[must_use]
+    pub fn enumerate_adapter_infos() -> Vec<hephaestus_core::DeviceInfo> {
+        let backends = Self::wgpu_backends_from_env();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = backends;
+        let instance = wgpu::Instance::new(desc);
+        let adapters = Self::deduplicate_wgpu_adapters(moirai_executor::block_on(
+            instance.enumerate_adapters(backends),
+        ));
+        adapters
+            .iter()
+            .filter(|a| !matches!(a.get_info().backend, wgpu::Backend::BrowserWebGpu))
+            .enumerate()
+            .map(|(ordinal, adapter)| {
+                Self::device_info_from_adapter_info(&adapter.get_info(), ordinal)
+            })
+            .collect()
+    }
+
+    /// Acquire one WGPU adapter from the requested hardware vendor (e.g.
+    /// [`hephaestus_core::DeviceVendor::Intel`] for Arc or UHD/Iris GPUs,
+    /// [`hephaestus_core::DeviceVendor::Amd`] for Radeon GPUs, or
+    /// [`hephaestus_core::DeviceVendor::Nvidia`] for GeForce/RTX GPUs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::AdapterUnavailable`] when no matching adapter
+    /// satisfies the vendor, preference, and limit constraints.
+    pub fn try_with_vendor(
+        label: &str,
+        vendor: hephaestus_core::DeviceVendor,
+        device_preference: DevicePreference,
+        optional_features: &[DeviceFeature],
+        required_limits: DeviceLimits,
+    ) -> Result<Self> {
+        let config = hephaestus_core::SystemDiscoveryConfig::gpus_only()
+            .with_label_prefix(label)
+            .with_preference(device_preference)
+            .with_optional_features(optional_features.to_vec())
+            .with_required_limits(required_limits)
+            .with_vendors(vec![vendor])
+            .with_max_devices_per_backend(1);
+        let (mut devices, _, notes) = Self::try_enumerate_system_devices(&config, None);
+        devices
+            .pop()
+            .ok_or_else(|| HephaestusError::AdapterUnavailable {
+                message: if notes.is_empty() {
+                    format!("no WGPU adapter found for vendor {vendor}")
+                } else {
+                    format!(
+                        "no WGPU adapter found for vendor {vendor}: {}",
+                        notes.join("; ")
+                    )
+                },
+            })
+    }
+
+    /// Acquire one WGPU adapter matching both a hardware vendor and execution
+    /// class (for example `Intel` + `DiscreteGpu` for Intel Arc, or `Intel` +
+    /// `IntegratedGpu` for an Intel iGPU alongside a discrete NVIDIA GPU).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HephaestusError::AdapterUnavailable`] when no matching adapter
+    /// satisfies the vendor, kind, and limit constraints.
+    pub fn try_with_vendor_and_kind(
+        label: &str,
+        vendor: hephaestus_core::DeviceVendor,
+        kind: hephaestus_core::DeviceKind,
+        optional_features: &[DeviceFeature],
+        required_limits: DeviceLimits,
+    ) -> Result<Self> {
+        let config = hephaestus_core::SystemDiscoveryConfig::gpus_only()
+            .with_label_prefix(label)
+            .with_optional_features(optional_features.to_vec())
+            .with_required_limits(required_limits)
+            .with_vendors(vec![vendor])
+            .with_kinds(vec![kind])
+            .with_max_devices_per_backend(1);
+        let (mut devices, _, notes) = Self::try_enumerate_system_devices(&config, None);
+        devices
+            .pop()
+            .ok_or_else(|| HephaestusError::AdapterUnavailable {
+                message: if notes.is_empty() {
+                    format!("no WGPU {kind} adapter found for vendor {vendor}")
+                } else {
+                    format!(
+                        "no WGPU {kind} adapter found for vendor {vendor}: {}",
+                        notes.join("; ")
+                    )
+                },
+            })
+    }
+
+    /// Enumerate and acquire deduplicated WGPU devices matching `config`.
+    ///
+    /// When `native_claims` is provided, portable adapters corresponding to
+    /// already-acquired native CUDA or ROCm devices are skipped and counted in
+    /// the returned deduplication count. Per-adapter limit or creation failures
+    /// are recorded in the returned diagnostics list so healthy GPUs remain
+    /// usable.
+    #[must_use]
+    pub fn try_enumerate_system_devices(
+        config: &hephaestus_core::SystemDiscoveryConfig,
+        mut native_claims: Option<&mut hephaestus_core::NativeDeviceClaims>,
+    ) -> (Vec<Self>, usize, Vec<String>) {
+        let cap = config.max_devices_per_backend.unwrap_or(usize::MAX);
+        if cap == 0 {
+            return (Vec::new(), 0, Vec::new());
+        }
+
+        let backends = Self::wgpu_backends_from_env();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = backends;
+        let instance = wgpu::Instance::new(desc);
+        let mut adapters = Self::deduplicate_wgpu_adapters(moirai_executor::block_on(
+            instance.enumerate_adapters(backends),
+        ));
+        adapters
+            .retain(|adapter| !matches!(adapter.get_info().backend, wgpu::Backend::BrowserWebGpu));
+        adapters.sort_by_key(|adapter| {
+            Self::adapter_preference_rank(adapter.get_info().device_type, config.device_preference)
+        });
+
+        let mut devices = Vec::new();
+        let mut deduplicated = 0_usize;
+        let mut notes = Vec::new();
+        let requested_features = Self::wgpu_features(&config.optional_features);
+        let required_limits = config
+            .required_limits
+            .map(Self::wgpu_limits_from_device_limits);
+
+        for (ordinal, adapter) in adapters.into_iter().enumerate() {
+            let info = adapter.get_info();
+            let device_info = Self::device_info_from_adapter_info(&info, ordinal);
+            if !config.accepts(&device_info) {
+                continue;
+            }
+            if let Some(claims) = native_claims.as_deref_mut()
+                && claims.claim_matching_portable(&device_info)
+            {
+                deduplicated += 1;
+                notes.push(format!(
+                    "deduplicated WGPU adapter {:?} (already claimed by native backend)",
+                    info.name
+                ));
+                continue;
+            }
+            let adapter_limits = adapter.limits();
+            let limits = required_limits
+                .clone()
+                .unwrap_or_else(wgpu::Limits::downlevel_defaults);
+            if !limits.check_limits(&adapter_limits) {
+                notes.push(format!(
+                    "skipped WGPU adapter {:?}: does not meet required limits",
+                    info.name
+                ));
+                continue;
+            }
+            let label = format!("{}: {}", config.label_prefix, info.name);
+            let features = adapter.features() & requested_features;
+            match Self::try_from_adapter_with_features_and_limits(
+                &label, &adapter, features, limits,
+            ) {
+                Ok(device) => {
+                    devices.push(device.with_backend_ordinal(ordinal));
+                    if devices.len() >= cap {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    notes.push(format!(
+                        "skipped WGPU adapter {:?}: device creation failed ({error})",
+                        info.name
+                    ));
+                }
+            }
+        }
+
+        (devices, deduplicated, notes)
+    }
+
     pub(super) fn try_enumerate_with_adapter_config_and_rank(
         label_prefix: &str,
         max_devices: usize,
@@ -259,17 +499,18 @@ impl WgpuDevice {
             return Ok(Vec::new());
         }
 
+        let backends = Self::wgpu_backends_from_env();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        desc.backends = wgpu::Instance::enabled_backend_features();
+        desc.backends = backends;
         let instance = wgpu::Instance::new(desc);
         let mut devices = Vec::new();
-        let mut adapters = moirai_executor::block_on(
-            instance.enumerate_adapters(wgpu::Instance::enabled_backend_features()),
-        );
+        let mut adapters = Self::deduplicate_wgpu_adapters(moirai_executor::block_on(
+            instance.enumerate_adapters(backends),
+        ));
         adapters.retain(|adapter| accept_adapter(&adapter.get_info()));
         adapters.sort_by_key(|adapter| rank_adapter(&adapter.get_info()));
 
-        for adapter in adapters {
+        for (ordinal, adapter) in adapters.into_iter().enumerate() {
             let info = adapter.get_info();
             let label = format!("{label_prefix}: {}", info.name);
             let required_features = select_features(&adapter);
@@ -277,12 +518,15 @@ impl WgpuDevice {
             if !required_limits.check_limits(&adapter.limits()) {
                 continue;
             }
-            devices.push(Self::try_from_adapter_with_features_and_limits(
-                &label,
-                &adapter,
-                required_features,
-                required_limits,
-            )?);
+            devices.push(
+                Self::try_from_adapter_with_features_and_limits(
+                    &label,
+                    &adapter,
+                    required_features,
+                    required_limits,
+                )?
+                .with_backend_ordinal(ordinal),
+            );
 
             if devices.len() >= max_devices {
                 break;

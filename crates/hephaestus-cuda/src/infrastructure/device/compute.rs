@@ -15,6 +15,11 @@ impl ComputeDevice for CudaDevice {
         "cuda"
     }
 
+    #[inline]
+    fn device_info(&self) -> hephaestus_core::DeviceInfo {
+        CudaDevice::device_info(self).clone()
+    }
+
     fn alloc_zeroed_with_hint<T: Pod>(
         &self,
         len: usize,
@@ -90,6 +95,11 @@ impl ComputeDevice for CudaDevice {
     }
 
     fn download<T: Pod>(&self, buffer: &Self::Buffer<T>, out: &mut [T]) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA buffer belongs to a different device context".to_owned(),
+            });
+        }
         validate_slice_alignment(out)?;
         if out.len() != buffer.len {
             return Err(HephaestusError::LengthMismatch {
@@ -123,6 +133,11 @@ impl ComputeDevice for CudaDevice {
     }
 
     fn write_buffer<T: Pod>(&self, buffer: &Self::Buffer<T>, host: &[T]) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA buffer belongs to a different device context".to_owned(),
+            });
+        }
         validate_slice_alignment(host)?;
         if host.len() != buffer.len {
             return Err(HephaestusError::LengthMismatch {
@@ -180,6 +195,49 @@ impl ComputeDevice for CudaDevice {
             });
         }
         Ok(())
+    }
+
+    fn memory_profile(&self) -> hephaestus_core::MemoryProfile {
+        let info = ComputeDevice::device_info(self);
+        let topo = self.accelerator_topology();
+        let mut profile = hephaestus_core::MemoryProfile::from_device_info(&info, topo.as_ref());
+        profile.available_bytes = self.free_memory_bytes().ok();
+        profile.supports_host_pinned_staging = true;
+        profile
+    }
+
+    fn dispatch_profile(&self) -> hephaestus_core::DispatchProfile {
+        use hephaestus_core::{
+            DispatchProfile, ExecutionModel, LaunchOverhead, PrecisionSet, WorkloadKindSet,
+        };
+        let info = ComputeDevice::device_info(self);
+        let unified = info.kind.is_unified_memory_default();
+        DispatchProfile {
+            execution_model: ExecutionModel::Simt,
+            supported_precisions: PrecisionSet::F64
+                .union(PrecisionSet::F32)
+                .union(PrecisionSet::TF32)
+                .union(PrecisionSet::F16)
+                .union(PrecisionSet::BF16)
+                .union(PrecisionSet::I32)
+                .union(PrecisionSet::U32)
+                .union(PrecisionSet::I8),
+            preferred_precisions: PrecisionSet::F32
+                .union(PrecisionSet::TF32)
+                .union(PrecisionSet::F16)
+                .union(PrecisionSet::BF16),
+            supported_workloads: WorkloadKindSet::ALL_SIMT,
+            launch_overhead: if unified {
+                LaunchOverhead::LowLatencyLocal
+            } else {
+                LaunchOverhead::DriverQueued
+            },
+            preferred_alignment: 256,
+            max_concurrent_queues: 4,
+            supports_dynamic_shapes: true,
+            supports_async_overlap: true,
+            min_efficient_work_items: if unified { 1024 } else { 4096 },
+        }
     }
 }
 

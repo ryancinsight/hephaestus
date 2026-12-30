@@ -14,7 +14,9 @@ mod region;
 pub(crate) use attributes::Attribute;
 pub(crate) use library::LoaderDiagnostic;
 pub(crate) use loader::Driver;
-pub(crate) use region::{CopyRegion, Endpoint};
+pub(crate) use region::CopyRegion;
+#[cfg(feature = "decomposition")]
+pub(crate) use region::Endpoint;
 
 #[cfg(test)]
 mod tests;

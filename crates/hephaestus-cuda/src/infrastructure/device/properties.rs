@@ -1,6 +1,9 @@
 use super::state::CudaDeviceFeatures;
 use crate::infrastructure::driver::{Attribute, Driver};
-use hephaestus_core::{DeviceLimits, HephaestusError, Result};
+use core::ffi::CStr;
+use hephaestus_core::{
+    DeviceInfo, DeviceKind, DeviceLimits, DeviceVendor, HephaestusError, PciBusId, Result,
+};
 
 pub(super) fn device_attribute(
     driver: &Driver,
@@ -161,6 +164,14 @@ pub(super) fn query_topology(driver: &Driver, device: &i32) -> Result<themis::Gp
         "l2_cache_size",
     )?) as usize;
 
+    let integrated =
+        device_attribute(driver, *device, Attribute::Integrated, "integrated").unwrap_or(0) != 0;
+    let memory_tier = if integrated {
+        themis::MemoryTier::Dram
+    } else {
+        themis::MemoryTier::Device
+    };
+
     // Total device memory uses the driver table and the
     // context made current during acquisition.
     let (_, total_bytes) = current_memory_info(driver)?;
@@ -173,8 +184,85 @@ pub(super) fn query_topology(driver: &Driver, device: &i32) -> Result<themis::Gp
             registers_per_unit: core::num::NonZeroU32::new(registers_per_unit),
             shared_mem_per_unit_bytes: core::num::NonZeroUsize::new(shared_mem_per_unit_bytes),
             l2_bytes: core::num::NonZeroUsize::new(l2_bytes),
-            memory_tier: themis::MemoryTier::Device,
+            memory_tier,
             memory_bytes: core::num::NonZeroU64::new(total_bytes as u64),
         },
     ))
+}
+
+pub(super) fn query_device_info(
+    driver: &Driver,
+    device: &i32,
+    backend_ordinal: usize,
+) -> DeviceInfo {
+    let name = driver
+        .device
+        .name
+        .and_then(|get_name| {
+            let mut buf = [0 as core::ffi::c_char; 256];
+            // SAFETY: `buf` provides 256 writable bytes matching the supplied length.
+            let status = unsafe { get_name(buf.as_mut_ptr(), buf.len() as i32, *device) };
+            if status == 0 {
+                buf[buf.len() - 1] = 0;
+                // SAFETY: `buf` is NUL-terminated above.
+                let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_owned();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| format!("NVIDIA CUDA Device {backend_ordinal}"));
+
+    let pci_bus_id = driver
+        .device
+        .pci_bus_id
+        .and_then(|get_pci| {
+            let mut buf = [0 as core::ffi::c_char; 64];
+            // SAFETY: `buf` provides 64 writable bytes matching the supplied length.
+            let status = unsafe { get_pci(buf.as_mut_ptr(), buf.len() as i32, *device) };
+            if status == 0 {
+                buf[buf.len() - 1] = 0;
+                // SAFETY: `buf` is NUL-terminated above.
+                let s = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+                PciBusId::parse(&s)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let domain =
+                device_attribute(driver, *device, Attribute::PciDomainId, "pci_domain_id").ok()?;
+            let bus = device_attribute(driver, *device, Attribute::PciBusId, "pci_bus_id").ok()?;
+            let dev =
+                device_attribute(driver, *device, Attribute::PciDeviceId, "pci_device_id").ok()?;
+            Some(PciBusId {
+                domain: u32::try_from(domain).ok()?,
+                bus: u8::try_from(bus).ok()?,
+                device: u8::try_from(dev).ok()?,
+                function: 0,
+            })
+        });
+
+    let integrated =
+        device_attribute(driver, *device, Attribute::Integrated, "integrated").unwrap_or(0) != 0;
+    let kind = if integrated {
+        DeviceKind::IntegratedGpu
+    } else {
+        DeviceKind::DiscreteGpu
+    };
+
+    DeviceInfo {
+        backend: "cuda",
+        name,
+        vendor: DeviceVendor::Nvidia,
+        vendor_id: Some(0x10DE),
+        device_id: None,
+        kind,
+        pci_bus_id,
+        backend_ordinal,
+        driver: Some("CUDA".to_owned()),
+    }
 }

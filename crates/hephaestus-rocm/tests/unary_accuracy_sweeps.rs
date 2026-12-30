@@ -5,7 +5,7 @@
 //! ROCm device each test skips; hardware CI sets
 //! `HEPHAESTUS_ROCM_REQUIRE_DEVICE=1` so acquisition failure fails the lane.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{
     SweepDialect, assert_celu_sweep, assert_elu_sweep, assert_erf_sweep, assert_erfc_sweep,
     assert_expm1_sweep, assert_gelu_grad_sweep, assert_gelu_sweep, assert_gelu_tanh_grad_sweep,

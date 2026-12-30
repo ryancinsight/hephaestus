@@ -1,28 +1,30 @@
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 mod acquisition;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 mod buffer;
-#[cfg(not(all(feature = "rocm", target_os = "linux")))]
+#[cfg(not(feature = "rocm"))]
 mod buffer_stub;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 mod capabilities;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 pub(crate) mod device;
-#[cfg(not(all(feature = "rocm", target_os = "linux")))]
+#[cfg(not(feature = "rocm"))]
 mod device_stub;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
+pub(crate) mod driver;
+#[cfg(feature = "rocm")]
 mod memory;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 mod query;
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 pub use buffer::RocmBuffer;
-#[cfg(not(all(feature = "rocm", target_os = "linux")))]
+#[cfg(not(feature = "rocm"))]
 pub use buffer_stub::RocmBuffer;
 use core::ffi::c_void;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 pub use device::RocmDevice;
-#[cfg(not(all(feature = "rocm", target_os = "linux")))]
+#[cfg(not(feature = "rocm"))]
 pub use device_stub::RocmDevice;
 
 /// Opaque HIP device address used by ROCm kernel-launch code.

@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared random-initialization clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::assert_random_init_contract;
 use hephaestus_rocm::{RocmDevice, RocmRandomOps};

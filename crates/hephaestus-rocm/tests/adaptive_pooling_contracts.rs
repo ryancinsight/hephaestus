@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared adaptive-pooling conformance clause.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_adaptive_pooling_contract;
 use hephaestus_rocm::{RocmAdaptivePoolingOps, RocmDevice};
 

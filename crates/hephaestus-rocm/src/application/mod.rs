@@ -33,7 +33,7 @@ pub mod elementwise_seam;
 pub mod embedding_seam;
 /// Three-dimensional fixed-scheme first-derivative sweep.
 pub mod fixed_fd;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 /// Device-neutral full-reduction seam implementation.
 pub mod full_reduction_seam;
 /// Runtime-rank expression fusion implemented by the ROCm provider.

@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared scaled dot-product attention clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::assert_attention_contract;
 use hephaestus_core::{

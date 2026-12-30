@@ -18,6 +18,11 @@ impl ComputeDevice for WgpuDevice {
         "wgpu"
     }
 
+    #[inline]
+    fn device_info(&self) -> hephaestus_core::DeviceInfo {
+        WgpuDevice::device_info(self)
+    }
+
     fn alloc_zeroed_with_hint<T: Pod>(
         &self,
         len: usize,
@@ -119,6 +124,27 @@ impl ComputeDevice for WgpuDevice {
     fn synchronize(&self) -> Result<()> {
         self.wait_for_queue(None, device_wait_deadline(), "device synchronize")
     }
+
+    fn dispatch_profile(&self) -> hephaestus_core::DispatchProfile {
+        use hephaestus_core::PrecisionSet;
+        let info = ComputeDevice::device_info(self);
+        let topo = self.accelerator_topology();
+        let mut profile = hephaestus_core::DispatchProfile::from_device_info(&info, topo.as_ref());
+        let mut supported = PrecisionSet::F32
+            .union(PrecisionSet::I32)
+            .union(PrecisionSet::U32);
+        let mut preferred = PrecisionSet::F32;
+        if ComputeDeviceCapabilities::supports_device_feature(self, DeviceFeature::ShaderF16) {
+            supported = supported.union(PrecisionSet::F16);
+            preferred = preferred.union(PrecisionSet::F16);
+        }
+        if ComputeDeviceCapabilities::supports_device_feature(self, DeviceFeature::ShaderF64) {
+            supported = supported.union(PrecisionSet::F64);
+        }
+        profile.supported_precisions = supported;
+        profile.preferred_precisions = preferred;
+        profile
+    }
 }
 
 impl ComputeDeviceCapabilities for WgpuDevice {
@@ -155,13 +181,18 @@ impl ComputeDeviceAcquisition for WgpuDevice {
         optional_features: &[DeviceFeature],
         required_limits: DeviceLimits,
     ) -> Result<Vec<Self>> {
-        Self::try_enumerate_with_adapter_config_and_rank(
-            label_prefix,
-            max_devices,
-            |info| !matches!(info.backend, wgpu::Backend::BrowserWebGpu),
-            |adapter| adapter.features() & Self::wgpu_features(optional_features),
-            |_| Self::wgpu_limits_from_device_limits(required_limits),
-            |info| Self::adapter_preference_rank(info.device_type, device_preference),
-        )
+        let mut config = hephaestus_core::SystemDiscoveryConfig::gpus_only()
+            .with_label_prefix(label_prefix)
+            .with_preference(device_preference)
+            .with_optional_features(optional_features.to_vec())
+            .with_required_limits(required_limits)
+            .with_max_devices_per_backend(max_devices);
+        let (hw_devices, _, _) = Self::try_enumerate_system_devices(&config, None);
+        if !hw_devices.is_empty() || max_devices == 0 {
+            return Ok(hw_devices);
+        }
+        config.include_software_gpus = true;
+        let (all_devices, _, _) = Self::try_enumerate_system_devices(&config, None);
+        Ok(all_devices)
     }
 }

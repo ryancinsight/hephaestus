@@ -44,6 +44,14 @@ pub(crate) fn uniform_with_seed(
                 hephaestus_cuda::uniform_with_seed(device, [*rows, *cols], low, high, seed)
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
             }
+            (BackendDevice::Rocm(device), [n]) => {
+                hephaestus_rocm::uniform_with_seed(device, [*n], low, high, seed)
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+            }
+            (BackendDevice::Rocm(device), [rows, cols]) => {
+                hephaestus_rocm::uniform_with_seed(device, [*rows, *cols], low, high, seed)
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+            }
             (_, shape) => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: format!(
                     "RNG only supports 1D or 2D shapes, got rank {}",
@@ -88,6 +96,14 @@ pub(crate) fn normal_with_seed(
             (BackendDevice::Cuda(device), [rows, cols]) => {
                 hephaestus_cuda::normal_with_seed(device, [*rows, *cols], mean, std_dev, seed)
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
+            }
+            (BackendDevice::Rocm(device), [n]) => {
+                hephaestus_rocm::normal_with_seed(device, [*n], mean, std_dev, seed)
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+            }
+            (BackendDevice::Rocm(device), [rows, cols]) => {
+                hephaestus_rocm::normal_with_seed(device, [*rows, *cols], mean, std_dev, seed)
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
             }
             (_, shape) => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: format!(

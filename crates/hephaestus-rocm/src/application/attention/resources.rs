@@ -103,12 +103,12 @@ fn require_matching_device(matches: bool) -> Result<()> {
     }
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 fn buffer_matches<T>(device: &RocmDevice, buffer: &RocmBuffer<T>) -> bool {
     std::sync::Arc::ptr_eq(&buffer.context, &device.context)
 }
 
-#[cfg(not(all(feature = "rocm", target_os = "linux")))]
+#[cfg(not(feature = "rocm"))]
 fn buffer_matches<T>(_device: &RocmDevice, _buffer: &RocmBuffer<T>) -> bool {
     true
 }

@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared splitting conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_split_cat_round_trip, assert_split_contract};
 use hephaestus_rocm::{RocmCatOps, RocmDevice, RocmSplitOps};
 

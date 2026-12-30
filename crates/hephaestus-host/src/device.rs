@@ -4,7 +4,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use eunomia::Pod;
 use hephaestus_core::{
-    ComputeDevice, ComputeDeviceCapabilities, DeviceBuffer, DeviceFeature, DeviceLimits,
+    ComputeDevice, ComputeDeviceAcquisition, ComputeDeviceCapabilities, DeviceBuffer,
+    DeviceFeature, DeviceInfo, DeviceKind, DeviceLimits, DevicePreference, DeviceVendor,
     HephaestusError, Result,
 };
 
@@ -150,6 +151,21 @@ impl ComputeDevice for HostDevice {
         "host"
     }
 
+    fn device_info(&self) -> DeviceInfo {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        DeviceInfo {
+            backend: "host",
+            name: format!("Host CPU ({threads} threads)"),
+            vendor: DeviceVendor::HostCpu,
+            vendor_id: None,
+            device_id: None,
+            kind: DeviceKind::Cpu,
+            pci_bus_id: None,
+            backend_ordinal: 0,
+            driver: Some(format!("{threads} logical threads")),
+        }
+    }
+
     fn alloc_zeroed_with_hint<T: Pod>(
         &self,
         len: usize,
@@ -244,6 +260,52 @@ impl ComputeDevice for HostDevice {
         // Host operations complete before returning; nothing is in flight.
         Ok(())
     }
+
+    fn accelerator_topology(&self) -> Option<hephaestus_core::AcceleratorTopology> {
+        themis::CpuTopology::detect().map(hephaestus_core::AcceleratorTopology::Cpu)
+    }
+
+    fn memory_profile(&self) -> hephaestus_core::MemoryProfile {
+        hephaestus_core::MemoryProfile {
+            primary_tier: themis::MemoryTier::Dram,
+            locality: hephaestus_core::DeviceLocality {
+                numa_node: themis::try_current_numa_node(),
+                locality_domain: None,
+                memory_domain: hephaestus_core::MemoryDomainId::HOST_UNIFIED,
+                unified_with_host: true,
+            },
+            total_bytes: None,
+            available_bytes: None,
+            on_chip_sram_bytes: None,
+            supports_host_pinned_staging: false,
+            supports_unified_zero_copy: true,
+        }
+    }
+
+    fn dispatch_profile(&self) -> hephaestus_core::DispatchProfile {
+        use hephaestus_core::{
+            DispatchProfile, ExecutionModel, LaunchOverhead, PrecisionSet, WorkloadKindSet,
+        };
+        DispatchProfile {
+            execution_model: ExecutionModel::SimdMimd,
+            supported_precisions: PrecisionSet::F64
+                .union(PrecisionSet::F32)
+                .union(PrecisionSet::F16)
+                .union(PrecisionSet::BF16)
+                .union(PrecisionSet::I32)
+                .union(PrecisionSet::U32)
+                .union(PrecisionSet::I16)
+                .union(PrecisionSet::I8),
+            preferred_precisions: PrecisionSet::F64.union(PrecisionSet::F32),
+            supported_workloads: WorkloadKindSet::ALL_CPU,
+            launch_overhead: LaunchOverhead::DirectCpu,
+            preferred_alignment: 64,
+            max_concurrent_queues: 1,
+            supports_dynamic_shapes: true,
+            supports_async_overlap: false,
+            min_efficient_work_items: 1,
+        }
+    }
 }
 
 impl ComputeDeviceCapabilities for HostDevice {
@@ -267,5 +329,30 @@ impl ComputeDeviceCapabilities for HostDevice {
         // Host arithmetic is native Rust: f64 always; the other features
         // describe GPU shader machinery the host does not model.
         matches!(feature, DeviceFeature::ShaderF64)
+    }
+}
+
+impl ComputeDeviceAcquisition for HostDevice {
+    fn try_acquire_device(
+        _label: &str,
+        _device_preference: DevicePreference,
+        _optional_features: &[DeviceFeature],
+        _required_limits: DeviceLimits,
+    ) -> Result<Self> {
+        Ok(Self::new())
+    }
+
+    fn try_acquire_devices(
+        _label_prefix: &str,
+        max_devices: usize,
+        _device_preference: DevicePreference,
+        _optional_features: &[DeviceFeature],
+        _required_limits: DeviceLimits,
+    ) -> Result<Vec<Self>> {
+        if max_devices == 0 {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![Self::new()])
+        }
     }
 }

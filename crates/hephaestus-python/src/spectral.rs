@@ -2,10 +2,13 @@
 //! values, Schur form, and general eigenvalues.
 
 use crate::array::PyArray;
-use crate::backend::{BackendBuffer, BackendComplexBuffer, BackendDevice, clone_cuda_buffer};
+use crate::backend::{
+    BackendBuffer, BackendComplexBuffer, BackendDevice, clone_cuda_buffer, clone_rocm_buffer,
+};
 use eunomia::Complex32;
 use hephaestus_core::ComputeDevice;
 use hephaestus_cuda::CudaDevice;
+use hephaestus_rocm::RocmDevice;
 use hephaestus_wgpu::WgpuDevice;
 use leto::Layout;
 use numpy::PyArray1;
@@ -96,6 +99,21 @@ fn upload_svd_outputs_cuda(
     })
 }
 
+fn upload_svd_outputs_rocm(
+    device: &RocmDevice,
+    inner: &leto_ops::SvdDecomposition<f32>,
+) -> hephaestus_core::Result<SvdDeviceOutputs> {
+    let host = svd_host_outputs(inner)?;
+    Ok(SvdDeviceOutputs {
+        u: BackendBuffer::Rocm(Arc::new(device.upload(&host.u)?)),
+        s: BackendBuffer::Rocm(Arc::new(device.upload(&host.s)?)),
+        vt: BackendBuffer::Rocm(Arc::new(device.upload(&host.vt)?)),
+        u_shape: host.u_shape,
+        s_shape: host.s_shape,
+        vt_shape: host.vt_shape,
+    })
+}
+
 #[pyfunction]
 pub(crate) fn svd(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyArray, PyArray)> {
     if a.shape.len() != 2 {
@@ -124,6 +142,14 @@ pub(crate) fn svd(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyArray, Py
                 };
                 let decomp = hephaestus_cuda::svd_decompose(device, op)?;
                 upload_svd_outputs_cuda(device, decomp.inner())
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::svd_decompose(device, op)?;
+                upload_svd_outputs_rocm(device, decomp.inner())
             }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
@@ -196,6 +222,23 @@ pub(crate) fn symmetric_eigen(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray,
                     vec![v_host.shape()[0], v_host.shape()[1]],
                 ))
             }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::symmetric_eigen_jacobi(device, op)?;
+                let w_host = &decomp.inner().eigenvalues;
+                let v_host = decomp.inner().eigenvectors.clone();
+                Ok((
+                    BackendBuffer::Rocm(Arc::new(device.upload(w_host)?)),
+                    BackendBuffer::Rocm(Arc::new(
+                        device.upload(leto::Storage::as_slice(v_host.storage()))?,
+                    )),
+                    vec![w_host.len()],
+                    vec![v_host.shape()[0], v_host.shape()[1]],
+                ))
+            }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
             }),
@@ -251,6 +294,16 @@ pub(crate) fn singular_values(py: Python<'_>, a: &PyArray) -> PyResult<PyArray> 
                 )
                 .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
             }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                hephaestus_rocm::singular_values(
+                    device,
+                    hephaestus_rocm::StridedOperand {
+                        buffer,
+                        layout: &layout,
+                    },
+                )
+                .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+            }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
             }),
@@ -297,6 +350,18 @@ pub(crate) fn schur(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyArray)>
                 Ok((
                     clone_cuda_buffer(device, decomp.q_buffer())?,
                     clone_cuda_buffer(device, decomp.t_buffer())?,
+                    decomp.n(),
+                ))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::schur(device, op)?;
+                Ok((
+                    clone_rocm_buffer(device, decomp.q_buffer())?,
+                    clone_rocm_buffer(device, decomp.t_buffer())?,
                     decomp.n(),
                 ))
             }
@@ -357,6 +422,16 @@ pub(crate) fn eigenvalues<'py>(
                         },
                     )
                     .map(BackendComplexBuffer::Cuda)?
+                }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    hephaestus_rocm::eigenvalues(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer,
+                            layout: &layout,
+                        },
+                    )
+                    .map(BackendComplexBuffer::Rocm)?
                 }
                 _ => {
                     return Err(hephaestus_core::HephaestusError::DispatchFailed {

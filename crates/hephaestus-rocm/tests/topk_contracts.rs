@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared top-k conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_topk_contract, assert_topk_strided_output_contract};
 use hephaestus_rocm::{RocmDevice, RocmTopKOps};
 

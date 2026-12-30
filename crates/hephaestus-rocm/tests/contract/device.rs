@@ -5,7 +5,7 @@ fn backend_name_is_stable() {
     #[cfg(not(feature = "rocm"))]
     assert_eq!(
         RocmDevice::try_default().unwrap_err().to_string(),
-        "no compatible accelerator adapter available: ROCm backend unavailable: enable the `rocm` feature on Linux with ROCm installed"
+        "no compatible accelerator adapter available: ROCm backend unavailable: enable the `rocm` feature with ROCm installed"
     );
 
     #[cfg(feature = "rocm")]

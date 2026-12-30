@@ -2,7 +2,7 @@
 //! # pyhephaestus
 //!
 //! Thin PyO3 binding surface over the hephaestus GPU compute backends
-//! (`hephaestus-wgpu`, `hephaestus-cuda`).
+//! (`hephaestus-wgpu`, `hephaestus-cuda`, `hephaestus-rocm`).
 //!
 //! The binding layer marshals Python/NumPy values to device buffers,
 //! dispatches to backend kernels with the GIL released

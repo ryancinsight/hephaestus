@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared stencil conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::assert_stencil_contract;
 use hephaestus_rocm::{RocmDevice, RocmStencilOps};

@@ -44,6 +44,11 @@ impl CudaDevice {
     }
 
     /// Report the CUDA backend unavailable in a `cuda`-feature-less build.
+    pub fn device_count() -> Result<usize> {
+        Self::unavailable()
+    }
+
+    /// Report the CUDA backend unavailable in a `cuda`-feature-less build.
     pub fn try_default() -> Result<Self> {
         Err(HephaestusError::AdapterUnavailable {
             message: "hephaestus-cuda built without the `cuda` feature; \
@@ -57,6 +62,14 @@ impl CudaDevice {
     #[inline]
     pub fn topology(&self) -> Option<&themis::GpuTopology> {
         None
+    }
+
+    /// Return minimal identity metadata for the stub device.
+    #[must_use]
+    pub fn device_info(&self) -> &hephaestus_core::DeviceInfo {
+        static INFO: std::sync::LazyLock<hephaestus_core::DeviceInfo> =
+            std::sync::LazyLock::new(|| hephaestus_core::DeviceInfo::minimal("cuda"));
+        &INFO
     }
 
     /// Stub implementation of bind.
@@ -132,6 +145,11 @@ impl ComputeDevice for CudaDevice {
     #[inline]
     fn backend_name(&self) -> &'static str {
         "cuda"
+    }
+
+    #[inline]
+    fn device_info(&self) -> hephaestus_core::DeviceInfo {
+        CudaDevice::device_info(self).clone()
     }
 
     fn alloc_zeroed_with_hint<T: Pod>(

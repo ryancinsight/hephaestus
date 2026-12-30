@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared scatter-add conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_scatter_contract, assert_scatter_order_contract};
 use hephaestus_rocm::{RocmDevice, RocmScatterOps};
 
