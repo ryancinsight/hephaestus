@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.51.3"
+version = "0.51.4"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.50.3"
+version = "0.50.4"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.51.3"
+version = "0.51.4"
 dependencies = [
  "aequitas",
  "eunomia",
