@@ -182,7 +182,10 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
     for (li, vdecl) in module.vars().iter().enumerate() {
         let s = require_scalar(vdecl.ty)?;
         match s {
-            ScalarType::Bool => writeln!(w, "    setp.ne.u32 %p_l{li}, 0, 0;"),
+            ScalarType::Bool => writeln!(
+                w,
+                "    mov.u32 %u_tmp0, 0;\n    setp.ne.u32 %p_l{li}, %u_tmp0, 0;"
+            ),
             ScalarType::I32 => writeln!(w, "    mov.s32 %s_l{li}, 0;"),
             ScalarType::U32 => writeln!(w, "    mov.u32 %u_l{li}, 0;"),
             ScalarType::F32 => writeln!(w, "    mov.f32 %f_l{li}, 0f00000000;"),
@@ -214,7 +217,12 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
         match inst {
             Inst::ConstBool { dst, val } => {
                 let imm = u32::from(val);
-                writeln!(w, "    setp.ne.u32 %p_v{}, {imm}, 0;", dst.0).map_err(fmt_err)?;
+                writeln!(
+                    w,
+                    "    mov.u32 %u_tmp0, {imm};\n    setp.ne.u32 %p_v{}, %u_tmp0, 0;",
+                    dst.0
+                )
+                .map_err(fmt_err)?;
             }
             Inst::ConstI32 { dst, val } => {
                 writeln!(w, "    mov.s32 %s_v{}, {val};", dst.0).map_err(fmt_err)?;

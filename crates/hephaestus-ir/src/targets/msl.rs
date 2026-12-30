@@ -27,6 +27,12 @@ fn write_msl_type(w: &mut AlignedTextWriter<'_>, ty: IrType) -> Result<()> {
             detail: "f64 (double) is not supported in Apple Metal MSL 2.3".to_owned(),
         });
     }
+    if s == ScalarType::Bf16 {
+        return Err(IrError::UnsupportedByTarget {
+            target: "msl-2.3",
+            detail: "bf16 (bfloat) requires Metal 3.1 and is not supported in MSL 2.3".to_owned(),
+        });
+    }
     let tok = s.msl_token();
     let res = match ty {
         IrType::Scalar(_) => write!(w, "{tok}"),
@@ -63,12 +69,18 @@ fn write_f32_lit(w: &mut AlignedTextWriter<'_>, bits: u32) -> Result<()> {
 /// returning a zero-copy `&str`.
 ///
 /// # Errors
-/// Returns [`IrError`] if `module` uses `f64` (unsupported by Metal GPUs) or formatting fails.
+/// Returns [`IrError`] if `module` uses `f64` or `bf16` (unsupported in MSL 2.3) or formatting fails.
 pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result<&'a str> {
     if module.capabilities().uses_f64() {
         return Err(IrError::UnsupportedByTarget {
             target: "msl-2.3",
             detail: "f64 is not supported in Metal MSL 2.3".to_owned(),
+        });
+    }
+    if module.capabilities().uses_bf16() {
+        return Err(IrError::UnsupportedByTarget {
+            target: "msl-2.3",
+            detail: "bf16 (bfloat) requires Metal 3.1 and is not supported in MSL 2.3".to_owned(),
         });
     }
 
@@ -97,6 +109,12 @@ pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                             s.msl_token()
                         )
                         .map_err(fmt_err)?;
+                    }
+                    ty if ty.alignment() < 4 => {
+                        // `ComputeBuilder::uniform_buffer` enforces minimum 4-byte alignment so
+                        // sub-4-byte scalars (`half`) match SPIR-V/WGSL/HLSL byte offsets.
+                        w.push_str("alignas(4) ");
+                        write_msl_type(&mut w, ty)?;
                     }
                     _ => write_msl_type(&mut w, field.ty)?,
                 }

@@ -333,6 +333,47 @@ mod tests {
                 ..
             })
         ));
+
+        // bf16 is explicitly rejected across all 5 baseline targets (incl. MSL 2.3 where `bfloat` requires Metal 3.1)
+        let mut b_bf = ComputeBuilder::new("bf16_unsupported", WorkgroupSize::new_1d(32));
+        let _bf_buf = b_bf.storage_buffer::<eunomia::Bf16>("bf", 0, 0, BufferAccess::ReadWrite);
+        let m_bf = b_bf.build().unwrap();
+        assert!(m_bf.capabilities().uses_bf16());
+        assert!(matches!(
+            SpirvTarget::emit(&m_bf, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "spirv-1.3",
+                ..
+            })
+        ));
+        assert!(matches!(
+            WgslIrTarget::emit(&m_bf, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "wgsl-ir",
+                ..
+            })
+        ));
+        assert!(matches!(
+            MslTarget::emit(&m_bf, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "msl-2.3",
+                ..
+            })
+        ));
+        assert!(matches!(
+            HlslTarget::emit(&m_bf, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "hlsl-sm6.0",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PtxTarget::emit(&m_bf, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "ptx-7.8",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -647,6 +688,44 @@ int main(void) {
         vec_u_b.store_storage_raw(v3_dst, vgid.raw(), out3);
         let vec_u_mod = vec_u_b.build().unwrap();
 
+        let mut f16_u_b = ComputeBuilder::new("msl_f16_uniform_layout", WorkgroupSize::new_1d(32));
+        let f16_dst = f16_u_b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let f16_u = f16_u_b.uniform_buffer(
+            "u",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F16)),
+                ("b", IrType::Scalar(ScalarType::F16)),
+                ("c", IrType::Vec3(ScalarType::F16)),
+                ("d", IrType::Scalar(ScalarType::F16)),
+            ],
+        );
+        let fgid = f16_u_b.builtin(BuiltinId::GlobalIdX);
+        let z_h = f16_u_b.alloc_var_ty(IrType::Scalar(ScalarType::F16));
+        let z_h3 = f16_u_b.alloc_var_ty(IrType::Vec3(ScalarType::F16));
+        let zh = f16_u_b.load_var_raw(z_h);
+        let zh3 = f16_u_b.load_var_raw(z_h3);
+        let zh3_x = f16_u_b.vec_extract(zh3, 0);
+        let ha = f16_u_b.load_uniform_raw(f16_u, 0);
+        let hb = f16_u_b.load_uniform_raw(f16_u, 1);
+        let hc = f16_u_b.load_uniform_raw(f16_u, 2);
+        let hd = f16_u_b.load_uniform_raw(f16_u, 3);
+        let hc_z = f16_u_b.vec_extract(hc, 2);
+        let fa = f16_u_b.cast_raw(ha, ScalarType::F32);
+        let fb = f16_u_b.cast_raw(hb, ScalarType::F32);
+        let fc = f16_u_b.cast_raw(hc_z, ScalarType::F32);
+        let fd = f16_u_b.cast_raw(hd, ScalarType::F32);
+        let fzh = f16_u_b.cast_raw(zh, ScalarType::F32);
+        let fzh3 = f16_u_b.cast_raw(zh3_x, ScalarType::F32);
+        let s0 = f16_u_b.binary_raw(BinaryOp::Add, fa, fb);
+        let s1 = f16_u_b.binary_raw(BinaryOp::Add, s0, fc);
+        let s2 = f16_u_b.binary_raw(BinaryOp::Add, s1, fd);
+        let s3 = f16_u_b.binary_raw(BinaryOp::Add, s2, fzh);
+        let s4 = f16_u_b.binary_raw(BinaryOp::Add, s3, fzh3);
+        f16_u_b.store_storage_raw(f16_dst, fgid.raw(), s4);
+        let f16_u_mod = f16_u_b.build().unwrap();
+
         let kernels = [
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
@@ -654,10 +733,27 @@ int main(void) {
             build_box_filter_2d_f32_kernel(8, 8).unwrap(),
             edge_mod,
             vec_u_mod,
+            f16_u_mod,
         ];
         let mut ws = EmitWorkspace::new();
         for kernel in &kernels {
-            let msl = MslTarget::emit(kernel, &mut ws).unwrap();
+            let mut msl = MslTarget::emit(kernel, &mut ws).unwrap().to_owned();
+            // Inject compile-time `static_assert(offsetof(...))` checks for every uniform
+            // field so Apple's Metal 2.3 compiler proves exact byte-offset parity with IR.
+            for (bi, bdecl) in kernel.bindings().iter().enumerate() {
+                if matches!(bdecl.kind, BindingKind::Uniform { .. }) {
+                    for f in kernel.uniform_fields(BindingId(u16::try_from(bi).unwrap())) {
+                        use core::fmt::Write as _;
+                        writeln!(
+                            msl,
+                            "static_assert(__builtin_offsetof(_UniformBlock{bi}, {}) == {}, \"uniform offset mismatch\");",
+                            kernel.str(f.name),
+                            f.offset
+                        )
+                        .unwrap();
+                    }
+                }
+            }
             let mut cmd = if let Some(ref checker) = runtime_checker {
                 Command::new(checker)
             } else {
@@ -754,10 +850,29 @@ int main(void) {
         assert!(hlsl.contains("float _l3 = (float)0;"));
 
         let ptx = PtxTarget::emit(&m, &mut ws).unwrap();
-        assert!(ptx.contains("setp.ne.u32 %p_l0, 0, 0;"));
+        assert!(ptx.contains("mov.u32 %u_tmp0, 0;\n    setp.ne.u32 %p_l0, %u_tmp0, 0;"));
+        assert!(!ptx.contains("setp.ne.u32 %p_l0, 0, 0;"));
         assert!(ptx.contains("mov.s32 %s_l1, 0;"));
         assert!(ptx.contains("mov.u32 %u_l2, 0;"));
         assert!(ptx.contains("mov.f32 %f_l3, 0f00000000;"));
+
+        // Verify ConstBool also avoids PTX illegal dual-immediate `setp`
+        let mut b_cb = ComputeBuilder::new("ptx_const_bool", WorkgroupSize::new_1d(32));
+        let cb_dst = b_cb.storage_buffer::<u32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let cb_gid = b_cb.builtin(BuiltinId::GlobalIdX);
+        let cb_t = b_cb.const_bool(true);
+        let cb_f = b_cb.const_bool(false);
+        let cb_or = b_cb.logical(LogicalOp::Or, cb_t, cb_f);
+        let cb_1 = b_cb.const_u32(1);
+        let cb_0 = b_cb.const_u32(0);
+        let cb_sel = b_cb.select(cb_or, cb_1, cb_0);
+        b_cb.store_storage(cb_dst, cb_gid, cb_sel);
+        let m_cb = b_cb.build().unwrap();
+        let ptx_cb = PtxTarget::emit(&m_cb, &mut ws).unwrap();
+        assert!(ptx_cb.contains("mov.u32 %u_tmp0, 1;\n    setp.ne.u32 %p_v1, %u_tmp0, 0;"));
+        assert!(ptx_cb.contains("mov.u32 %u_tmp0, 0;\n    setp.ne.u32 %p_v2, %u_tmp0, 0;"));
+        assert!(!ptx_cb.contains(", 1, 0;"));
+        assert!(!ptx_cb.contains(", 0, 0;"));
 
         // 2. f64 local variable zero-init on SPIR-V, HLSL, and PTX
         let mut b64 = ComputeBuilder::new("zero_init_f64", WorkgroupSize::new_1d(32));
@@ -906,6 +1021,44 @@ int main(void) {
         let msl = MslTarget::emit(&m, &mut ws).unwrap();
         assert!(msl.contains("alignas(16) packed_float3 d;"));
         assert!(msl.contains("float3(u0.d);"));
+
+        // f16 mixed uniform layout parity across SPIR-V, WGSL (@align(4)), MSL (alignas(4)), and HLSL (packoffset)
+        let mut b16 = ComputeBuilder::new("f16_layout_parity", WorkgroupSize::new_1d(32));
+        let u16_b = b16.uniform_buffer(
+            "u16",
+            0,
+            0,
+            &[
+                ("a", IrType::Scalar(ScalarType::F16)), // offset 0 -> c0
+                ("b", IrType::Scalar(ScalarType::F16)), // offset 4 -> c0.y
+                ("c", IrType::Vec3(ScalarType::F16)),   // offset 8 -> c0.z
+                ("d", IrType::Scalar(ScalarType::F16)), // offset 16 -> c1
+            ],
+        );
+        let _ = b16.load_uniform_raw(u16_b, 0);
+        let _ = b16.load_uniform_raw(u16_b, 3);
+        let m16 = b16.build().unwrap();
+        let f16_fields = m16.uniform_fields(u16_b);
+        assert_eq!(
+            f16_fields.iter().map(|f| f.offset).collect::<Vec<_>>(),
+            vec![0, 4, 8, 16]
+        );
+        verify_spirv_binary(SpirvTarget::emit(&m16, &mut ws).unwrap()).unwrap();
+        let wgsl16 = WgslIrTarget::emit(&m16, &mut ws).unwrap();
+        assert!(wgsl16.contains("@align(4) a: f16,"));
+        assert!(wgsl16.contains("@align(4) b: f16,"));
+        assert!(wgsl16.contains("    c: vec3<f16>,"));
+        assert!(wgsl16.contains("@align(4) d: f16,"));
+        let msl16 = MslTarget::emit(&m16, &mut ws).unwrap();
+        assert!(msl16.contains("alignas(4) half a;"));
+        assert!(msl16.contains("alignas(4) half b;"));
+        assert!(msl16.contains("alignas(8) packed_half3 c;"));
+        assert!(msl16.contains("alignas(4) half d;"));
+        let hlsl16 = HlslTarget::emit(&m16, &mut ws).unwrap();
+        assert!(hlsl16.contains("float16_t _UniformBlock0_a : packoffset(c0);"));
+        assert!(hlsl16.contains("float16_t _UniformBlock0_b : packoffset(c0.y);"));
+        assert!(hlsl16.contains("float16_t3 _UniformBlock0_c : packoffset(c0.z);"));
+        assert!(hlsl16.contains("float16_t _UniformBlock0_d : packoffset(c1);"));
 
         // f64 Vec3 storage (32B stride) and mixed (f32, f64) uniform packoffset
         let mut b64 = ComputeBuilder::new("hlsl_f64_layout", WorkgroupSize::new_1d(32));

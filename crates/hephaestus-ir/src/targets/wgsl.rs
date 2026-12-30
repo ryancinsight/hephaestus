@@ -107,7 +107,14 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
             BindingKind::Uniform { .. } => {
                 writeln!(w, "struct _UniformBlock{i} {{").map_err(fmt_err)?;
                 for field in module.uniform_fields(BindingId(u16::try_from(i).unwrap_or(0))) {
-                    write!(w, "    {}: ", module.str(field.name)).map_err(fmt_err)?;
+                    // `ComputeBuilder::uniform_buffer` enforces minimum 4-byte alignment so
+                    // HLSL `packoffset` and SPIR-V/MSL/WGSL uniform layouts agree byte-for-byte.
+                    // Sub-4-byte scalars (`f16`) need explicit `@align(4)` in WGSL.
+                    if field.ty.alignment() < 4 {
+                        write!(w, "    @align(4) {}: ", module.str(field.name)).map_err(fmt_err)?;
+                    } else {
+                        write!(w, "    {}: ", module.str(field.name)).map_err(fmt_err)?;
+                    }
                     write_wgsl_type(&mut w, field.ty)?;
                     w.push_str(",\n");
                 }

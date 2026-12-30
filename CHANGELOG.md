@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.2] - 2026-12-30
+
+`hephaestus-ir` 0.1.2 (SemVer-compatible patch resolved by `hephaestus-wgpu` 0.51.6).
+
+### Fixed
+
+- [patch] ir (`targets/ptx`): eliminate illegal dual-immediate `setp.ne.u32 %p, {imm}, 0;` in both `Bool` local-variable zero-initialization and `Inst::ConstBool` by loading the immediate into `%u_tmp0` before `setp.ne.u32`.
+- [patch] ir (`targets/wgsl`, `targets/msl`): emit explicit `@align(4)` (WGSL) and `alignas(4)` (MSL) on sub-4-byte (`f16`/`half`) uniform struct fields so WGSL and MSL uniform offsets match `ComputeBuilder::uniform_buffer`, SPIR-V `OpMemberDecorate Offset`, and HLSL `packoffset` byte-for-byte; verified via independent `naga` WGSL/SPIR-V struct offset inspection and live Apple Metal 2.3 `static_assert(__builtin_offsetof(...))`.
+- [patch] ir (`targets/msl`): explicitly reject `ScalarType::Bf16` (`uses_bf16()`) in `MslTarget` (`msl-2.3`) instead of emitting `bfloat` (which requires Metal 3.1).
+
 ## [0.51.6] - 2026-12-30
 
 `hephaestus-ir` 0.1.1, `hephaestus-wgpu` 0.51.6, `hephaestus-metal` 0.51.6.
