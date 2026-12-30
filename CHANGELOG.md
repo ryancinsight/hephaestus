@@ -1,8 +1,8 @@
 # Changelog
 
-## [0.1.2] - 2026-12-30
+## [0.51.7] - 2026-12-30
 
-`hephaestus-ir` 0.1.2 (SemVer-compatible patch resolved by `hephaestus-wgpu` 0.51.6).
+`hephaestus-ir` 0.1.2, `hephaestus-wgpu` 0.51.7, `hephaestus-metal` 0.51.7.
 
 ### Fixed
 
