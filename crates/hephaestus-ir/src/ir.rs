@@ -836,7 +836,9 @@ impl ComputeBuilder {
         self.declare_var_ty(IrType::Scalar(T::SCALAR_TYPE), init.raw())
     }
 
-    /// Declare an uninitialized local variable (e.g. for a `ForRange` induction counter).
+    /// Declare a zero-initialized local variable (e.g. for a `ForRange` induction counter
+    /// or conditional accumulator). All targets deterministically zero-initialize every
+    /// declared `VarId` at entry-point start.
     ///
     /// # Panics
     /// Panics if more than `u16::MAX` local variables are declared.

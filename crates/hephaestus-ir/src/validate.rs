@@ -174,6 +174,7 @@ enum ControlFrame {
 fn is_reserved_ir_identifier(name: &str) -> bool {
     matches!(name, "_gid" | "_lid" | "_wid" | "_nwg" | "_lidx")
         || name.starts_with("_UniformBlock")
+        || name.starts_with("_StorageElem")
         || name
             .strip_prefix("_v")
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))

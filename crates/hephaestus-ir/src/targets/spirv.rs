@@ -42,6 +42,7 @@ const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_NULL: u16 = 46;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -231,6 +232,7 @@ struct SpirvEmitter<'a> {
     const_i32s: Vec<(i32, u32)>,
     const_f32s: Vec<(u32, u32)>,
     const_f64s: Vec<(u64, u32)>,
+    const_nulls: Vec<(u32, u32)>, // (ty_id, null_id)
     const_true: Option<u32>,
     const_false: Option<u32>,
 }
@@ -259,6 +261,7 @@ impl<'a> SpirvEmitter<'a> {
             const_i32s: Vec::with_capacity(8),
             const_f32s: Vec::with_capacity(16),
             const_f64s: Vec::with_capacity(4),
+            const_nulls: Vec::with_capacity(8),
             const_true: None,
             const_false: None,
         };
@@ -413,6 +416,18 @@ impl<'a> SpirvEmitter<'a> {
         encode_op(self.sec_types, OP_CONSTANT, &[ty, id, lo, hi]);
         self.const_f64s.push((bits, id));
         Ok(id)
+    }
+
+    fn const_null(&mut self, ty_id: u32) -> u32 {
+        for &(k, id) in &self.const_nulls {
+            if k == ty_id {
+                return id;
+            }
+        }
+        let id = self.fresh_id();
+        encode_op(self.sec_types, OP_CONSTANT_NULL, &[ty_id, id]);
+        self.const_nulls.push((ty_id, id));
+        id
     }
 }
 
@@ -691,8 +706,13 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     for vdecl in module.vars() {
         let val_ty = em.ir_ty(vdecl.ty)?;
         let ptr_ty = em.ptr_ty(SC_FUNCTION, val_ty);
+        let null_init = em.const_null(val_ty);
         let var_id = em.fresh_id();
-        encode_op(em.sec_body, OP_VARIABLE, &[ptr_ty, var_id, SC_FUNCTION]);
+        encode_op(
+            em.sec_body,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, SC_FUNCTION, null_init],
+        );
         local_vars.push((var_id, val_ty));
     }
 
@@ -1552,7 +1572,8 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
             | OP_TYPE_FUNCTION
             | OP_CONSTANT_TRUE
             | OP_CONSTANT_FALSE
-            | OP_CONSTANT => 8,
+            | OP_CONSTANT
+            | OP_CONSTANT_NULL => 8,
             OP_VARIABLE if !in_function => 8,
             OP_FUNCTION => {
                 if in_function {
@@ -1613,6 +1634,7 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
             OP_CONSTANT_TRUE
             | OP_CONSTANT_FALSE
             | OP_CONSTANT
+            | OP_CONSTANT_NULL
             | OP_FUNCTION
             | OP_VARIABLE
             | OP_LOAD

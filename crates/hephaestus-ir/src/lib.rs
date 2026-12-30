@@ -178,7 +178,8 @@ mod tests {
         assert!(msl_red.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
 
         let ptx_red = PtxTarget::emit(&reduce, &mut ws).unwrap();
-        assert!(ptx_red.contains(".shared .align 4 .b8 smem[256];"));
+        assert!(ptx_red.contains(".shared .align 4 .b8 smem$reduce_sum_f32$smem[256];"));
+        assert!(ptx_red.contains("mov.u64 %rd_s0, smem$reduce_sum_f32$smem;"));
         assert!(ptx_red.contains("bar.sync 0;"));
     }
 
@@ -608,12 +609,51 @@ int main(void) {
         edge_b.store_storage(dst_i, gid, sh);
         let edge_mod = edge_b.build().unwrap();
 
+        let mut vec_u_b = ComputeBuilder::new("msl_vec3_zero_init", WorkgroupSize::new_1d(32));
+        let v3_src = vec_u_b.storage_buffer_ty(
+            "src3",
+            0,
+            0,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadOnly,
+        );
+        let v3_dst = vec_u_b.storage_buffer_ty(
+            "dst3",
+            0,
+            1,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadWrite,
+        );
+        let u_mix = vec_u_b.uniform_buffer(
+            "u",
+            0,
+            2,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)),
+                ("b", IrType::Vec2(ScalarType::F32)),
+                ("c", IrType::Vec3(ScalarType::F32)),
+                ("d", IrType::Scalar(ScalarType::F32)),
+            ],
+        );
+        let vgid = vec_u_b.builtin(BuiltinId::GlobalIdX);
+        let z_bool = vec_u_b.alloc_var_ty(IrType::Scalar(ScalarType::Bool));
+        let z_vec3 = vec_u_b.alloc_var_ty(IrType::Vec3(ScalarType::F32));
+        let _zb = vec_u_b.load_var::<bool>(z_bool);
+        let zv = vec_u_b.load_var_raw(z_vec3);
+        let uc = vec_u_b.load_uniform_raw(u_mix, 2);
+        let s3 = vec_u_b.load_storage_raw(v3_src, vgid.raw());
+        let sum3 = vec_u_b.binary_raw(BinaryOp::Add, s3, uc);
+        let out3 = vec_u_b.binary_raw(BinaryOp::Add, sum3, zv);
+        vec_u_b.store_storage_raw(v3_dst, vgid.raw(), out3);
+        let vec_u_mod = vec_u_b.build().unwrap();
+
         let kernels = [
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
             build_workgroup_reduce_sum_f32_kernel(64).unwrap(),
             build_box_filter_2d_f32_kernel(8, 8).unwrap(),
             edge_mod,
+            vec_u_mod,
         ];
         let mut ws = EmitWorkspace::new();
         for kernel in &kernels {
@@ -661,5 +701,283 @@ int main(void) {
         if let Some(ref checker) = runtime_checker {
             let _ = std::fs::remove_file(checker);
         }
+    }
+
+    #[test]
+    fn local_vars_are_deterministically_zero_initialized_across_all_targets() {
+        // 1. Scalar local variables (bool, i32, u32, f32) read without prior StoreVar
+        let mut b = ComputeBuilder::new("zero_init_scalars", WorkgroupSize::new_1d(32));
+        let dst_i = b.storage_buffer::<i32>("dst_i", 0, 0, BufferAccess::ReadWrite);
+        let dst_u = b.storage_buffer::<u32>("dst_u", 0, 1, BufferAccess::ReadWrite);
+        let dst_f = b.storage_buffer::<f32>("dst_f", 0, 2, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let vb = b.alloc_var_ty(IrType::Scalar(ScalarType::Bool));
+        let vi = b.alloc_var_ty(IrType::Scalar(ScalarType::I32));
+        let vu = b.alloc_var_ty(IrType::Scalar(ScalarType::U32));
+        let vf = b.alloc_var_ty(IrType::Scalar(ScalarType::F32));
+        let rb = b.load_var::<bool>(vb);
+        let ri = b.load_var::<i32>(vi);
+        let ru = b.load_var::<u32>(vu);
+        let rf = b.load_var::<f32>(vf);
+        let one_i = b.const_i32(1);
+        let sel_i = b.select(rb, one_i, ri);
+        b.store_storage(dst_i, gid, sel_i);
+        b.store_storage(dst_u, gid, ru);
+        b.store_storage(dst_f, gid, rf);
+        let m = b.build().unwrap();
+
+        let mut ws = EmitWorkspace::new();
+        let spv = SpirvTarget::emit(&m, &mut ws).unwrap();
+        verify_spirv_binary(spv).unwrap();
+        // Verify OpConstantNull (opcode 46) is emitted for deterministic SPIR-V zero-init.
+        assert!(
+            spv[5..].iter().any(|&w| (w & 0xFFFF) == 46),
+            "SPIR-V must emit OpConstantNull for local variable zero-initialization"
+        );
+
+        let wgsl = WgslIrTarget::emit(&m, &mut ws).unwrap();
+        assert!(wgsl.contains("var _l0: bool = bool();"));
+        assert!(wgsl.contains("var _l1: i32 = i32();"));
+        assert!(wgsl.contains("var _l2: u32 = u32();"));
+        assert!(wgsl.contains("var _l3: f32 = f32();"));
+
+        let msl = MslTarget::emit(&m, &mut ws).unwrap();
+        assert!(msl.contains("bool _l0 = bool(0);"));
+        assert!(msl.contains("int _l1 = int(0);"));
+        assert!(msl.contains("uint _l2 = uint(0);"));
+        assert!(msl.contains("float _l3 = float(0);"));
+
+        let hlsl = HlslTarget::emit(&m, &mut ws).unwrap();
+        assert!(hlsl.contains("bool _l0 = (bool)0;"));
+        assert!(hlsl.contains("int _l1 = (int)0;"));
+        assert!(hlsl.contains("uint _l2 = (uint)0;"));
+        assert!(hlsl.contains("float _l3 = (float)0;"));
+
+        let ptx = PtxTarget::emit(&m, &mut ws).unwrap();
+        assert!(ptx.contains("setp.ne.u32 %p_l0, 0, 0;"));
+        assert!(ptx.contains("mov.s32 %s_l1, 0;"));
+        assert!(ptx.contains("mov.u32 %u_l2, 0;"));
+        assert!(ptx.contains("mov.f32 %f_l3, 0f00000000;"));
+
+        // 2. f64 local variable zero-init on SPIR-V, HLSL, and PTX
+        let mut b64 = ComputeBuilder::new("zero_init_f64", WorkgroupSize::new_1d(32));
+        let dst_d = b64.storage_buffer::<f64>("dst_d", 0, 0, BufferAccess::ReadWrite);
+        let gid64 = b64.builtin(BuiltinId::GlobalIdX);
+        let vd = b64.alloc_var_ty(IrType::Scalar(ScalarType::F64));
+        let rd = b64.load_var::<f64>(vd);
+        b64.store_storage(dst_d, gid64, rd);
+        let m64 = b64.build().unwrap();
+        verify_spirv_binary(SpirvTarget::emit(&m64, &mut ws).unwrap()).unwrap();
+        let hlsl64 = HlslTarget::emit(&m64, &mut ws).unwrap();
+        assert!(hlsl64.contains("double _l0 = (double)0;"));
+        let ptx64 = PtxTarget::emit(&m64, &mut ws).unwrap();
+        assert!(ptx64.contains("mov.f64 %d_l0, 0d0000000000000000;"));
+
+        // 3. Vec3 local variable zero-init on SPIR-V, WGSL, MSL, and HLSL
+        let mut bv = ComputeBuilder::new("zero_init_vec3", WorkgroupSize::new_1d(32));
+        let dst_v = bv.storage_buffer_ty(
+            "dst_v",
+            0,
+            0,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadWrite,
+        );
+        let gidv = bv.builtin(BuiltinId::GlobalIdX);
+        let vv = bv.alloc_var_ty(IrType::Vec3(ScalarType::F32));
+        let rv = bv.load_var_raw(vv);
+        bv.store_storage_raw(dst_v, gidv.raw(), rv);
+        let mv = bv.build().unwrap();
+        verify_spirv_binary(SpirvTarget::emit(&mv, &mut ws).unwrap()).unwrap();
+        assert!(
+            WgslIrTarget::emit(&mv, &mut ws)
+                .unwrap()
+                .contains("var _l0: vec3<f32> = vec3<f32>();")
+        );
+        assert!(
+            MslTarget::emit(&mv, &mut ws)
+                .unwrap()
+                .contains("float3 _l0 = float3(0);")
+        );
+        assert!(
+            HlslTarget::emit(&mv, &mut ws)
+                .unwrap()
+                .contains("float3 _l0 = (float3)0;")
+        );
+    }
+
+    #[test]
+    fn hlsl_vec3_storage_stride_and_cbuffer_packoffset_match_std140_layout() {
+        let mut b = ComputeBuilder::new("hlsl_layout_parity", WorkgroupSize::new_1d(32));
+        let src3 = b.storage_buffer_ty(
+            "src3",
+            0,
+            0,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadOnly,
+        );
+        let dst3 = b.storage_buffer_ty(
+            "dst3",
+            0,
+            1,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadWrite,
+        );
+        let dst3_h = b.storage_buffer_ty(
+            "dst3_h",
+            0,
+            2,
+            IrType::Vec3(ScalarType::F16),
+            BufferAccess::ReadWrite,
+        );
+        let u0 = b.uniform_buffer(
+            "u0",
+            0,
+            3,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)),   // offset 0  -> c0
+                ("b", IrType::Vec2(ScalarType::F32)),     // offset 8  -> c0.z
+                ("c", IrType::Scalar(ScalarType::F32)),   // offset 16 -> c1
+                ("d", IrType::Vec3(ScalarType::F32)),     // offset 32 -> c2
+                ("e", IrType::Scalar(ScalarType::F32)),   // offset 44 -> c2.w
+                ("len", IrType::Scalar(ScalarType::U32)), // offset 48 -> c3
+            ],
+        );
+        let u1 = b.uniform_buffer(
+            "u1",
+            0,
+            4,
+            &[("len", IrType::Scalar(ScalarType::U32))], // offset 0 -> c0 (same field name `len`)
+        );
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let _ua = b.load_uniform::<f32>(u0, 0);
+        let _ub = b.load_uniform_raw(u0, 1);
+        let _uc = b.load_uniform::<f32>(u0, 2);
+        let ud = b.load_uniform_raw(u0, 3);
+        let _ue = b.load_uniform::<f32>(u0, 4);
+        let _ul0 = b.load_uniform::<u32>(u0, 5);
+        let _ul1 = b.load_uniform::<u32>(u1, 0);
+        let v3 = b.load_storage_raw(src3, gid.raw());
+        let sum3 = b.binary_raw(BinaryOp::Add, v3, ud);
+        b.store_storage_raw(dst3, gid.raw(), sum3);
+        let _ = dst3_h;
+        let m = b.build().unwrap();
+
+        // Check uniform offsets recorded by ComputeBuilder
+        let f0 = m.uniform_fields(u0);
+        assert_eq!(f0[0].offset, 0);
+        assert_eq!(f0[1].offset, 8);
+        assert_eq!(f0[2].offset, 16);
+        assert_eq!(f0[3].offset, 32);
+        assert_eq!(f0[4].offset, 44);
+        assert_eq!(f0[5].offset, 48);
+
+        let mut ws = EmitWorkspace::new();
+        verify_spirv_binary(SpirvTarget::emit(&m, &mut ws).unwrap()).unwrap();
+
+        let hlsl = HlslTarget::emit(&m, &mut ws).unwrap();
+        // Vec3 storage buffers wrapped in 4-lane-padded structs (16B for float3, 8B for float16_t3)
+        assert!(hlsl.contains("struct _StorageElem0 {\n    float3 value;\n    float _pad0;\n};"));
+        assert!(hlsl.contains("StructuredBuffer<_StorageElem0> src3 : register(t0, space0);"));
+        assert!(hlsl.contains("struct _StorageElem1 {\n    float3 value;\n    float _pad0;\n};"));
+        assert!(hlsl.contains("RWStructuredBuffer<_StorageElem1> dst3 : register(u0, space0);"));
+        assert!(
+            hlsl.contains(
+                "struct _StorageElem2 {\n    float16_t3 value;\n    float16_t _pad0;\n};"
+            )
+        );
+        assert!(hlsl.contains("RWStructuredBuffer<_StorageElem2> dst3_h : register(u1, space0);"));
+        assert!(hlsl.contains("src3[_v0].value;"));
+        assert!(hlsl.contains("dst3[_v0].value = _v"));
+        // Explicit cbuffer + packoffset matching std140/WGSL/SPIR-V offsets
+        assert!(hlsl.contains("cbuffer u0 : register(b0, space0) {"));
+        assert!(hlsl.contains("float _UniformBlock3_a : packoffset(c0);"));
+        assert!(hlsl.contains("float2 _UniformBlock3_b : packoffset(c0.z);"));
+        assert!(hlsl.contains("float _UniformBlock3_c : packoffset(c1);"));
+        assert!(hlsl.contains("float3 _UniformBlock3_d : packoffset(c2);"));
+        assert!(hlsl.contains("float _UniformBlock3_e : packoffset(c2.w);"));
+        assert!(hlsl.contains("uint _UniformBlock3_len : packoffset(c3);"));
+        // Duplicate field name `len` across two cbuffers scoped without collision
+        assert!(hlsl.contains("cbuffer u1 : register(b1, space0) {"));
+        assert!(hlsl.contains("uint _UniformBlock4_len : packoffset(c0);"));
+        assert!(hlsl.contains("= _UniformBlock3_len;"));
+        assert!(hlsl.contains("= _UniformBlock4_len;"));
+
+        // MSL packs Vec3 uniform field with alignas(16) packed_float3 so offsetof(e) == 44
+        let msl = MslTarget::emit(&m, &mut ws).unwrap();
+        assert!(msl.contains("alignas(16) packed_float3 d;"));
+        assert!(msl.contains("float3(u0.d);"));
+
+        // f64 Vec3 storage (32B stride) and mixed (f32, f64) uniform packoffset
+        let mut b64 = ComputeBuilder::new("hlsl_f64_layout", WorkgroupSize::new_1d(32));
+        let _d3 = b64.storage_buffer_ty(
+            "d3",
+            0,
+            0,
+            IrType::Vec3(ScalarType::F64),
+            BufferAccess::ReadWrite,
+        );
+        let u64 = b64.uniform_buffer(
+            "u64",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)),
+                ("b", IrType::Scalar(ScalarType::F64)),
+            ],
+        );
+        let _ = b64.load_uniform::<f64>(u64, 1);
+        let m64 = b64.build().unwrap();
+        let hlsl64 = HlslTarget::emit(&m64, &mut ws).unwrap();
+        assert!(
+            hlsl64.contains("struct _StorageElem0 {\n    double3 value;\n    double _pad0;\n};")
+        );
+        assert!(hlsl64.contains("float _UniformBlock1_a : packoffset(c0);"));
+        assert!(hlsl64.contains("double _UniformBlock1_b : packoffset(c0.z);"));
+
+        // Reserved `_StorageElem*` identifier rejected by validator
+        let mut br = ComputeBuilder::new("reserved_storage_elem", WorkgroupSize::new_1d(32));
+        let _ = br.storage_buffer::<f32>("_StorageElem0", 0, 0, BufferAccess::ReadOnly);
+        assert!(matches!(br.build(), Err(IrError::InvalidIdentifier { .. })));
+    }
+
+    #[test]
+    fn ptx_shared_memory_symbols_are_kernel_scoped_and_keyword_safe() {
+        let build_kernel = |entry: &str| {
+            let mut b = ComputeBuilder::new(entry, WorkgroupSize::new_1d(32));
+            let dst = b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+            // Deliberately use PTX instruction/keyword names as shared array identifiers
+            let s_min = b.shared_array::<f32>("min", 16);
+            let s_bar = b.shared_array::<f32>("bar", 32);
+            let lid = b.builtin(BuiltinId::LocalIdX);
+            let one = b.const_f32(1.0);
+            b.store_shared(s_min, lid, one);
+            b.store_shared(s_bar, lid, one);
+            b.workgroup_barrier();
+            let v0 = b.load_shared::<f32>(s_min, lid);
+            let v1 = b.load_shared::<f32>(s_bar, lid);
+            let sum = b.add(v0, v1);
+            b.store_storage(dst, lid, sum);
+            b.build().unwrap()
+        };
+
+        let ka = build_kernel("kernel_a");
+        let kb = build_kernel("kernel_b");
+        let mut ws = EmitWorkspace::new();
+
+        let ptx_a = PtxTarget::emit(&ka, &mut ws).unwrap().to_owned();
+        let ptx_b = PtxTarget::emit(&kb, &mut ws).unwrap().to_owned();
+
+        assert!(ptx_a.contains(".shared .align 4 .b8 smem$kernel_a$min[64];"));
+        assert!(ptx_a.contains(".shared .align 4 .b8 smem$kernel_a$bar[128];"));
+        assert!(ptx_a.contains("mov.u64 %rd_s0, smem$kernel_a$min;"));
+        assert!(ptx_a.contains("mov.u64 %rd_s1, smem$kernel_a$bar;"));
+        assert!(!ptx_a.contains(".b8 min["));
+        assert!(!ptx_a.contains(".b8 bar["));
+
+        assert!(ptx_b.contains(".shared .align 4 .b8 smem$kernel_b$min[64];"));
+        assert!(ptx_b.contains(".shared .align 4 .b8 smem$kernel_b$bar[128];"));
+        assert!(ptx_b.contains("mov.u64 %rd_s0, smem$kernel_b$min;"));
+        assert!(ptx_b.contains("mov.u64 %rd_s1, smem$kernel_b$bar;"));
+        assert!(!ptx_b.contains("smem$kernel_a$"));
     }
 }

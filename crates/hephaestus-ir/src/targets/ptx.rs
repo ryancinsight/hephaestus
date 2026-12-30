@@ -121,12 +121,14 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
     }
     w.push_str(")\n{\n");
 
-    // 2. Shared memory declarations
+    // 2. Shared memory declarations (kernel-scoped via `$` separator, which is forbidden
+    //    in IR identifiers, guaranteeing zero PTX keyword or multi-kernel link collisions)
+    let entry = module.entry_point();
     for s in module.shared_arrays() {
         let bytes = s.len.saturating_mul(s.elem_type.byte_size());
         writeln!(
             w,
-            "    .shared .align {} .b8 {}[{bytes}];",
+            "    .shared .align {} .b8 smem${entry}${}[{bytes}];",
             s.elem_type.alignment().max(4),
             module.str(s.name)
         )
@@ -168,7 +170,31 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
         .map_err(fmt_err)?;
     }
     for (i, s) in module.shared_arrays().iter().enumerate() {
-        writeln!(w, "    mov.u64 %rd_s{i}, {};", module.str(s.name)).map_err(fmt_err)?;
+        writeln!(
+            w,
+            "    mov.u64 %rd_s{i}, smem${entry}${};",
+            module.str(s.name)
+        )
+        .map_err(fmt_err)?;
+    }
+
+    // 4b. Deterministically zero-initialize all local variable registers
+    for (li, vdecl) in module.vars().iter().enumerate() {
+        let s = require_scalar(vdecl.ty)?;
+        match s {
+            ScalarType::Bool => writeln!(w, "    setp.ne.u32 %p_l{li}, 0, 0;"),
+            ScalarType::I32 => writeln!(w, "    mov.s32 %s_l{li}, 0;"),
+            ScalarType::U32 => writeln!(w, "    mov.u32 %u_l{li}, 0;"),
+            ScalarType::F32 => writeln!(w, "    mov.f32 %f_l{li}, 0f00000000;"),
+            ScalarType::F64 => writeln!(w, "    mov.f64 %d_l{li}, 0d0000000000000000;"),
+            ScalarType::F16 | ScalarType::Bf16 => {
+                return Err(IrError::UnsupportedByTarget {
+                    target: "ptx-7.8",
+                    detail: format!("scalar {s:?} register lowering in baseline PTX emitter"),
+                });
+            }
+        }
+        .map_err(fmt_err)?;
     }
 
     let val_reg = |id: ValueId| -> (&'static str, u32) {

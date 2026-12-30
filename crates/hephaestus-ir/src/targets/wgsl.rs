@@ -164,11 +164,13 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
     }
     w.push_str(") {\n");
 
-    // 4. Local variable declarations
+    // 4. Local variable declarations (deterministically zero-initialized)
     for (vi, vdecl) in module.vars().iter().enumerate() {
         write!(w, "    var _l{vi}: ").map_err(fmt_err)?;
         write_wgsl_type(&mut w, vdecl.ty)?;
-        w.push_str(";\n");
+        w.push_str(" = ");
+        write_wgsl_type(&mut w, vdecl.ty)?;
+        w.push_str("();\n");
     }
 
     // 5. Flat instruction stream

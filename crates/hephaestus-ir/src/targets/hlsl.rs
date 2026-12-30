@@ -91,36 +91,88 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
     for (i, b) in module.bindings().iter().enumerate() {
         let name = module.str(b.name);
         match b.kind {
-            BindingKind::Storage { elem_type, access } => match access {
-                BufferAccess::ReadOnly => {
-                    w.push_str("StructuredBuffer<");
-                    write_hlsl_type(&mut w, elem_type)?;
-                    writeln!(w, "> {name} : register(t{t_slot}, space{});", b.group)
-                        .map_err(fmt_err)?;
-                    t_slot += 1;
-                }
-                BufferAccess::ReadWrite => {
-                    w.push_str("RWStructuredBuffer<");
-                    write_hlsl_type(&mut w, elem_type)?;
-                    writeln!(w, "> {name} : register(u{u_slot}, space{});", b.group)
-                        .map_err(fmt_err)?;
-                    u_slot += 1;
-                }
-            },
-            BindingKind::Uniform { .. } => {
-                writeln!(w, "struct _UniformBlock{i} {{").map_err(fmt_err)?;
-                for field in module.uniform_fields(BindingId(u16::try_from(i).unwrap_or(0))) {
+            BindingKind::Storage { elem_type, access } => {
+                // HLSL `StructuredBuffer<T3>` uses a tight 3-lane stride (e.g. 12B for `float3`),
+                // whereas SPIR-V std430, WGSL, and MSL align `Vec3` arrays to 4 lanes (16B for `float3`).
+                // Wrap `Vec3` storage elements in a 4-lane-padded struct so buffer strides match across
+                // all targets.
+                let is_vec3 = matches!(elem_type, IrType::Vec3(_));
+                if is_vec3 {
+                    writeln!(w, "struct _StorageElem{i} {{").map_err(fmt_err)?;
                     w.push_str("    ");
-                    write_hlsl_type(&mut w, field.ty)?;
-                    writeln!(w, " {};", module.str(field.name)).map_err(fmt_err)?;
+                    write_hlsl_type(&mut w, elem_type)?;
+                    w.push_str(" value;\n    ");
+                    write_hlsl_type(&mut w, IrType::Scalar(elem_type.scalar()))?;
+                    w.push_str(" _pad0;\n};\n");
                 }
-                w.push_str("};\n");
+                match access {
+                    BufferAccess::ReadOnly => {
+                        w.push_str("StructuredBuffer<");
+                        if is_vec3 {
+                            write!(w, "_StorageElem{i}").map_err(fmt_err)?;
+                        } else {
+                            write_hlsl_type(&mut w, elem_type)?;
+                        }
+                        writeln!(w, "> {name} : register(t{t_slot}, space{});", b.group)
+                            .map_err(fmt_err)?;
+                        t_slot += 1;
+                    }
+                    BufferAccess::ReadWrite => {
+                        w.push_str("RWStructuredBuffer<");
+                        if is_vec3 {
+                            write!(w, "_StorageElem{i}").map_err(fmt_err)?;
+                        } else {
+                            write_hlsl_type(&mut w, elem_type)?;
+                        }
+                        writeln!(w, "> {name} : register(u{u_slot}, space{});", b.group)
+                            .map_err(fmt_err)?;
+                        u_slot += 1;
+                    }
+                }
+            }
+            BindingKind::Uniform { .. } => {
+                // Emit explicit `cbuffer` with `packoffset(cN[.y|z|w])` so mixed scalar/vector
+                // uniforms (e.g. `f32` followed by `vec2`/`vec3`) match the exact std140/WGSL/
+                // SPIR-V/MSL byte offsets instead of HLSL's default 4-byte-aligned cbuffer packing.
                 writeln!(
                     w,
-                    "ConstantBuffer<_UniformBlock{i}> {name} : register(b{b_slot}, space{});",
+                    "cbuffer {name} : register(b{b_slot}, space{}) {{",
                     b.group
                 )
                 .map_err(fmt_err)?;
+                for field in module.uniform_fields(BindingId(u16::try_from(i).unwrap_or(0))) {
+                    if !field.offset.is_multiple_of(4) {
+                        return Err(IrError::EmitFailed {
+                            target: "hlsl-sm6.0",
+                            detail: format!(
+                                "uniform field '{name}.{}' has non-4-byte-aligned offset {}",
+                                module.str(field.name),
+                                field.offset
+                            ),
+                        });
+                    }
+                    let reg = field.offset / 16;
+                    let comp = (field.offset % 16) / 4;
+                    w.push_str("    ");
+                    write_hlsl_type(&mut w, field.ty)?;
+                    if comp == 0 {
+                        writeln!(
+                            w,
+                            " _UniformBlock{i}_{} : packoffset(c{reg});",
+                            module.str(field.name)
+                        )
+                        .map_err(fmt_err)?;
+                    } else {
+                        let c = ["x", "y", "z", "w"][comp as usize];
+                        writeln!(
+                            w,
+                            " _UniformBlock{i}_{} : packoffset(c{reg}.{c});",
+                            module.str(field.name)
+                        )
+                        .map_err(fmt_err)?;
+                    }
+                }
+                w.push_str("};\n");
                 b_slot += 1;
             }
         }
@@ -159,11 +211,13 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
     }
     w.push_str(") {\n");
 
-    // 4. Local variables
+    // 4. Local variables (deterministically zero-initialized)
     for (vi, vdecl) in module.vars().iter().enumerate() {
         w.push_str("    ");
         write_hlsl_type(&mut w, vdecl.ty)?;
-        writeln!(w, " _l{vi};").map_err(fmt_err)?;
+        write!(w, " _l{vi} = (").map_err(fmt_err)?;
+        write_hlsl_type(&mut w, vdecl.ty)?;
+        w.push_str(")0;\n");
     }
 
     // 5. Flat instruction stream
@@ -239,10 +293,22 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                 index,
             } => {
                 write_indent(&mut w, indent);
-                let bname = module.str(module.bindings()[binding.0 as usize].name);
+                let bdecl = &module.bindings()[binding.0 as usize];
+                let bname = module.str(bdecl.name);
+                let suffix = if matches!(
+                    bdecl.kind,
+                    BindingKind::Storage {
+                        elem_type: IrType::Vec3(_),
+                        ..
+                    }
+                ) {
+                    ".value"
+                } else {
+                    ""
+                };
                 w.push_str("const ");
                 write_hlsl_type(&mut w, module.value_type(dst))?;
-                writeln!(w, " _v{} = {bname}[_v{}];", dst.0, index.0).map_err(fmt_err)?;
+                writeln!(w, " _v{} = {bname}[_v{}]{suffix};", dst.0, index.0).map_err(fmt_err)?;
             }
             Inst::StoreStorage {
                 binding,
@@ -250,8 +316,20 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                 value,
             } => {
                 write_indent(&mut w, indent);
-                let bname = module.str(module.bindings()[binding.0 as usize].name);
-                writeln!(w, "{bname}[_v{}] = _v{};", index.0, value.0).map_err(fmt_err)?;
+                let bdecl = &module.bindings()[binding.0 as usize];
+                let bname = module.str(bdecl.name);
+                let suffix = if matches!(
+                    bdecl.kind,
+                    BindingKind::Storage {
+                        elem_type: IrType::Vec3(_),
+                        ..
+                    }
+                ) {
+                    ".value"
+                } else {
+                    ""
+                };
+                writeln!(w, "{bname}[_v{}]{suffix} = _v{};", index.0, value.0).map_err(fmt_err)?;
             }
             Inst::LoadUniform {
                 dst,
@@ -259,11 +337,11 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                 field,
             } => {
                 write_indent(&mut w, indent);
-                let bname = module.str(module.bindings()[binding.0 as usize].name);
                 let fname = module.str(module.uniform_fields(binding)[usize::from(field)].name);
                 w.push_str("const ");
                 write_hlsl_type(&mut w, module.value_type(dst))?;
-                writeln!(w, " _v{} = {bname}.{fname};", dst.0).map_err(fmt_err)?;
+                writeln!(w, " _v{} = _UniformBlock{}_{fname};", dst.0, binding.0)
+                    .map_err(fmt_err)?;
             }
             Inst::LoadShared { dst, shared, index } => {
                 write_indent(&mut w, indent);

@@ -762,4 +762,112 @@ mod tests {
         }
         let _ = (Inst::Return, TypedValue::<f32>::from_raw(ValueId(0)));
     }
+
+    #[test]
+    fn zero_init_vars_and_mixed_uniforms_pass_naga_and_live_gpu() {
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct MixedUniform {
+            a: f32,
+            _pad0: u32,
+            b: [f32; 2],
+            c: [f32; 3],
+            d: f32,
+        }
+
+        let mut b = ComputeBuilder::new("zero_init_and_mixed_u", WorkgroupSize::new_1d(32));
+        let dst = b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let u = b.uniform_buffer(
+            "u",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)), // offset 0
+                ("b", IrType::Vec2(ScalarType::F32)),   // offset 8
+                ("c", IrType::Vec3(ScalarType::F32)),   // offset 16
+                ("d", IrType::Scalar(ScalarType::F32)), // offset 28
+            ],
+        );
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+
+        // Allocate local variables WITHOUT writing them first -> must read exact zeros
+        let v_bool = b.alloc_var_ty(IrType::Scalar(ScalarType::Bool));
+        let v_f32 = b.alloc_var_ty(IrType::Scalar(ScalarType::F32));
+        let v_vec3 = b.alloc_var_ty(IrType::Vec3(ScalarType::F32));
+
+        let rb = b.load_var::<bool>(v_bool);
+        let rf = b.load_var::<f32>(v_f32);
+        let rv = b.load_var_raw(v_vec3);
+        let rv_y = b.vec_extract(rv, 1);
+
+        let ua = b.load_uniform::<f32>(u, 0);
+        let ub = b.load_uniform_raw(u, 1);
+        let ub_x = b.vec_extract(ub, 0);
+        let ub_y = b.vec_extract(ub, 1);
+        let uc = b.load_uniform_raw(u, 2);
+        let uc_z = b.vec_extract(uc, 2);
+        let ud = b.load_uniform::<f32>(u, 3);
+
+        // Expected: (ua + ub.x + ub.y + uc.z + ud) + rf + rv.y, guarded by !rb (rb == false)
+        let s0 = b.binary_raw(hephaestus_ir::BinaryOp::Add, ua.raw(), ub_x);
+        let s1 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s0, ub_y);
+        let s2 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s1, uc_z);
+        let s3 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s2, ud.raw());
+        let s4 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s3, rf.raw());
+        let s5 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s4, rv_y);
+        let bad = b.const_f32(-999.0);
+        let out = b.select_raw(rb.raw(), bad.raw(), s5);
+        b.store_storage_raw(dst, gid.raw(), out);
+        let module = b.build().unwrap();
+
+        let mut ws = EmitWorkspace::new();
+        let mut validator = ::naga::valid::Validator::new(
+            ::naga::valid::ValidationFlags::all(),
+            ::naga::valid::Capabilities::all(),
+        );
+        let spv_opts = ::naga::front::spv::Options {
+            adjust_coordinate_space: false,
+            strict_capabilities: true,
+            block_ctx_dump_prefix: None,
+        };
+
+        // 1. Validate direct SPIR-V 1.3 (including OpConstantNull local var initializers)
+        let words = SpirvTarget::emit(&module, &mut ws).unwrap();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spv_nm = ::naga::front::spv::parse_u8_slice(&bytes, &spv_opts).unwrap();
+        validator.validate(&spv_nm).unwrap();
+
+        // 2. Validate emitted WGSL
+        let wgsl = WgslIrTarget::emit(&module, &mut ws).unwrap();
+        let wgsl_nm = ::naga::front::wgsl::parse_str(wgsl).unwrap();
+        validator.reset();
+        validator.validate(&wgsl_nm).unwrap();
+
+        // 3. Execute live on GPU and verify exact uniform layout + deterministic zero-init
+        if let Ok(device) = WgpuDevice::try_default("hephaestus-ir-zero-init-live") {
+            let mut compiler = WgpuIrCompiler::new();
+            let pipe = compiler.compile(&device, &module).unwrap();
+            let dst_buf = device.alloc_zeroed::<f32>(32).unwrap();
+            let u_buf = create_uniform_buf(
+                &device,
+                &MixedUniform {
+                    a: 1.5,
+                    _pad0: 0,
+                    b: [2.25, 3.75],
+                    c: [10.0, 20.0, 4.5],
+                    d: 6.0,
+                },
+            );
+            pipe.dispatch_sync(&device, &[dst_buf.raw(), &u_buf], [1, 1, 1])
+                .unwrap();
+            let got = device.download_owned(&dst_buf).unwrap();
+            let expected = 1.5 + 2.25 + 3.75 + 4.5 + 6.0; // 18.0
+            for (idx, &v) in got.iter().enumerate() {
+                assert!(
+                    (v - expected).abs() < 1e-5,
+                    "zero_init_and_mixed_u mismatch at {idx}: got {v}, expected {expected}"
+                );
+            }
+        }
+    }
 }
