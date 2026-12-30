@@ -1,0 +1,629 @@
+//! Zero-copy `hephaestus-ir` compute pipeline compilation and dispatch over [`WgpuDevice`](crate::WgpuDevice).
+//!
+//! Lowers typed [`ComputeModule`](hephaestus_ir::ComputeModule) graphs directly
+//! through `hephaestus-ir`'s `mnemosyne-arena` [`EmitWorkspace`](hephaestus_ir::EmitWorkspace)
+//! and `moirai_sync`-backed [`CompiledKernelCache`](hephaestus_ir::CompiledKernelCache),
+//! constructing a [`wgpu::ComputePipeline`] with explicit bind-group layout
+//! derived directly from the IR resource declarations.
+
+use std::borrow::Cow;
+
+use hephaestus_core::{HephaestusError, Result};
+use hephaestus_ir::{
+    BindingKind, BufferAccess, CompiledKernelCache, ComputeModule, EmitWorkspace, IrModuleHash,
+    WgslIrTarget, WorkgroupSize,
+};
+
+use crate::WgpuDevice;
+
+/// A compiled `wgpu` compute pipeline lowered directly from a [`ComputeModule`].
+pub struct WgpuIrPipeline {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    workgroup_size: WorkgroupSize,
+    content_hash: IrModuleHash,
+    binding_slots: Vec<u32>,
+}
+
+impl core::fmt::Debug for WgpuIrPipeline {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WgpuIrPipeline")
+            .field("workgroup_size", &self.workgroup_size)
+            .field("content_hash", &self.content_hash)
+            .field("binding_count", &self.binding_slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WgpuIrPipeline {
+    /// Compiled `wgpu::ComputePipeline`.
+    #[inline]
+    #[must_use]
+    pub fn pipeline(&self) -> &wgpu::ComputePipeline {
+        &self.pipeline
+    }
+
+    /// Group-0 `wgpu::BindGroupLayout` derived from the IR bindings.
+    #[inline]
+    #[must_use]
+    pub fn bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.bind_group_layout
+    }
+
+    /// Workgroup dimensions `(x, y, z)` baked into this pipeline.
+    #[inline]
+    #[must_use]
+    pub const fn workgroup_size(&self) -> WorkgroupSize {
+        self.workgroup_size
+    }
+
+    /// 128-bit IR content hash of the source [`ComputeModule`].
+    #[inline]
+    #[must_use]
+    pub const fn content_hash(&self) -> IrModuleHash {
+        self.content_hash
+    }
+
+    /// Dispatch this pipeline synchronously on `device` with `buffers` matching the
+    /// declared group-0 IR bindings in declaration order.
+    ///
+    /// # Errors
+    /// Returns [`HephaestusError::InvalidConfiguration`] if `buffers.len()` does not match
+    /// the kernel's binding count.
+    pub fn dispatch_sync(
+        &self,
+        device: &WgpuDevice,
+        buffers: &[&wgpu::Buffer],
+        workgroups: [u32; 3],
+    ) -> Result<()> {
+        if buffers.len() != self.binding_slots.len() {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "expected {} buffer bindings for IR pipeline, got {}",
+                    self.binding_slots.len(),
+                    buffers.len()
+                ),
+            });
+        }
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = self
+            .binding_slots
+            .iter()
+            .zip(buffers.iter())
+            .map(|(&slot, buf)| wgpu::BindGroupEntry {
+                binding: slot,
+                resource: buf.as_entire_binding(),
+            })
+            .collect();
+        let bind_group = device
+            .inner()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hephaestus-ir-bg"),
+                layout: &self.bind_group_layout,
+                entries: &entries,
+            });
+        let mut encoder = device
+            .inner()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hephaestus-ir-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hephaestus-ir-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+        }
+        let submission = device.queue().submit(Some(encoder.finish()));
+        let _ = device.inner().poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        });
+        Ok(())
+    }
+}
+
+/// Reusable, `moirai_sync`-cached compiler lowering [`ComputeModule`] graphs into
+/// [`WgpuIrPipeline`] objects over a single `mnemosyne-arena` [`EmitWorkspace`].
+#[derive(Debug)]
+pub struct WgpuIrCompiler {
+    workspace: EmitWorkspace,
+    cache: CompiledKernelCache,
+}
+
+impl Default for WgpuIrCompiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WgpuIrCompiler {
+    /// Create a fresh compiler with a reusable `mnemosyne-arena` workspace and
+    /// lock-sharded [`CompiledKernelCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            workspace: EmitWorkspace::with_capacity(512, 4096),
+            cache: CompiledKernelCache::new(),
+        }
+    }
+
+    /// Access the shared [`CompiledKernelCache`] statistics and entries.
+    #[inline]
+    #[must_use]
+    pub fn cache(&self) -> &CompiledKernelCache {
+        &self.cache
+    }
+
+    /// Lower `module` (hitting the lock-sharded cache when already lowered) and build
+    /// a [`WgpuIrPipeline`] on `device`.
+    ///
+    /// # Errors
+    /// Returns [`HephaestusError::InvalidConfiguration`] if `module` uses bind groups
+    /// other than group 0 or fails WGSL emission.
+    pub fn compile(
+        &mut self,
+        device: &WgpuDevice,
+        module: &ComputeModule,
+    ) -> Result<WgpuIrPipeline> {
+        let artifact = self
+            .cache
+            .compile_cached::<WgslIrTarget>(module, &mut self.workspace)
+            .map_err(|e| HephaestusError::InvalidConfiguration {
+                message: format!("hephaestus-ir WGSL lowering failed: {e}"),
+            })?;
+        let wgsl_src = artifact
+            .as_text()
+            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                message: "WgslIrTarget returned non-text artifact".to_owned(),
+            })?;
+
+        let mut layout_entries = Vec::with_capacity(module.bindings().len());
+        let mut binding_slots = Vec::with_capacity(module.bindings().len());
+        for b in module.bindings() {
+            if b.group != 0 {
+                return Err(HephaestusError::InvalidConfiguration {
+                    message: format!(
+                        "WgpuIrPipeline supports bind group 0, got group {}",
+                        b.group
+                    ),
+                });
+            }
+            let ty = match b.kind {
+                BindingKind::Storage { access, .. } => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: access == BufferAccess::ReadOnly,
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                BindingKind::Uniform { .. } => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            };
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: b.binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty,
+                count: None,
+            });
+            binding_slots.push(b.binding);
+        }
+
+        let bind_group_layout =
+            device
+                .inner()
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(module.entry_point()),
+                    entries: &layout_entries,
+                });
+        let pipeline_layout =
+            device
+                .inner()
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(module.entry_point()),
+                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    immediate_size: 0,
+                });
+        let shader = device
+            .inner()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(module.entry_point()),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl_src)),
+            });
+        let pipeline = device
+            .inner()
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(module.entry_point()),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some(module.entry_point()),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        Ok(WgpuIrPipeline {
+            pipeline,
+            bind_group_layout,
+            workgroup_size: module.workgroup_size(),
+            content_hash: module.content_hash(),
+            binding_slots,
+        })
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "integration tests assert GPU and SPIR-V invariants directly"
+)]
+mod tests {
+    use super::*;
+    use eunomia::{Pod, Zeroable};
+    use hephaestus_core::ComputeDevice;
+    use hephaestus_ir::{
+        BuiltinId, CompareOp, ComputeBuilder, IrTarget, IrType, ScalarType, SpirvTarget, UnaryOp,
+        build_box_filter_2d_f32_kernel, build_saxpy_f32_kernel, build_unary_map_f32_kernel,
+        build_workgroup_reduce_sum_f32_kernel,
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct SaxpyParams {
+        len: u32,
+        alpha: f32,
+        beta: f32,
+        pad0: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct LenParams {
+        len: u32,
+        pad0: u32,
+        pad1: u32,
+        pad2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct BoxFilterParams {
+        width: u32,
+        height: u32,
+        radius: i32,
+        pad0: u32,
+    }
+
+    fn create_uniform_buf<T: Pod>(device: &WgpuDevice, value: &T) -> wgpu::Buffer {
+        let bytes: &[u8] = eunomia::layout::cast_slice(core::slice::from_ref(value));
+        let buf = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ir-uniform"),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        device.queue().write_buffer(&buf, 0, bytes);
+        buf
+    }
+
+    #[test]
+    fn direct_spirv_binary_passes_independent_naga_spv_frontend_and_validator() {
+        let mut custom = ComputeBuilder::new("vec_select_bitcast", WorkgroupSize::new_1d(32));
+        let src = custom.storage_buffer::<f32>("src", 0, 0, BufferAccess::ReadOnly);
+        let dst = custom.storage_buffer::<f32>("dst", 0, 1, BufferAccess::ReadWrite);
+        let gid = custom.builtin(BuiltinId::GlobalIdX);
+        let x = custom.load_storage::<f32>(src, gid);
+        let zero = custom.const_f32(0.0);
+        let neg = custom.unary(UnaryOp::Neg, x);
+        let gt = custom.compare(CompareOp::Gt, x, zero);
+        let chosen = custom.select(gt, x, neg);
+        let v2 = custom.vec_construct(IrType::Vec2(ScalarType::F32), &[chosen.raw(), zero.raw()]);
+        let lane0 = custom.vec_extract(v2, 0);
+        let bits = custom.bitcast::<f32, u32>(hephaestus_ir::TypedValue::from_raw(lane0));
+        let back = custom.bitcast::<u32, f32>(bits);
+        custom.store_storage(dst, gid, back);
+        let custom_mod = custom.build().unwrap();
+
+        let kernels = [
+            build_saxpy_f32_kernel(64).unwrap(),
+            build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
+            build_workgroup_reduce_sum_f32_kernel(64).unwrap(),
+            build_box_filter_2d_f32_kernel(8, 8).unwrap(),
+            custom_mod,
+        ];
+
+        let mut ws = EmitWorkspace::new();
+        let mut validator = ::naga::valid::Validator::new(
+            ::naga::valid::ValidationFlags::all(),
+            ::naga::valid::Capabilities::all(),
+        );
+
+        for kernel in &kernels {
+            let words = SpirvTarget::emit(kernel, &mut ws).unwrap();
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let spv_opts = ::naga::front::spv::Options {
+                adjust_coordinate_space: false,
+                strict_capabilities: true,
+                block_ctx_dump_prefix: None,
+            };
+            let parsed =
+                ::naga::front::spv::parse_u8_slice(&bytes, &spv_opts).unwrap_or_else(|e| {
+                    panic!(
+                        "naga spv-in rejected hephaestus-ir SPIR-V for '{}': {e:?}",
+                        kernel.entry_point()
+                    )
+                });
+            validator.reset();
+            let _info = validator.validate(&parsed).unwrap_or_else(|e| {
+                panic!(
+                    "naga validator rejected hephaestus-ir SPIR-V for '{}': {e:?}",
+                    kernel.entry_point()
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn emitted_wgsl_passes_hephaestus_shader_validation_ssot() {
+        use crate::{ShaderCapabilities, ShaderValidationWorkspace, WgslTarget};
+
+        let kernels = [
+            build_saxpy_f32_kernel(64).unwrap(),
+            build_unary_map_f32_kernel("exp_f32", UnaryOp::Exp, 64).unwrap(),
+            build_workgroup_reduce_sum_f32_kernel(64).unwrap(),
+            build_box_filter_2d_f32_kernel(8, 8).unwrap(),
+        ];
+        let mut ir_ws = EmitWorkspace::new();
+        let mut val_ws = ShaderValidationWorkspace::new();
+
+        for kernel in &kernels {
+            let wgsl = WgslIrTarget::emit(kernel, &mut ir_ws).unwrap();
+            let report = val_ws
+                .validate::<WgslTarget>(kernel.entry_point(), wgsl, ShaderCapabilities::baseline())
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "ShaderValidationWorkspace rejected WGSL for '{}': {e}\n{wgsl}",
+                        kernel.entry_point()
+                    )
+                });
+            assert_eq!(report.entry_points, 1);
+        }
+    }
+
+    #[test]
+    fn live_gpu_executes_saxpy_reduction_and_2d_box_filter_from_hephaestus_ir() {
+        let Ok(device) = WgpuDevice::try_default("hephaestus-ir-live-test") else {
+            eprintln!("skipping live GPU hephaestus-ir test: no WGPU adapter available");
+            return;
+        };
+        let mut compiler = WgpuIrCompiler::new();
+
+        // 1. SAXPY: y = fma(2.5, x, -0.5 * y) on 1024 elements
+        {
+            let n = 1024usize;
+            let x_host: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 10.0).collect();
+            let y_host: Vec<f32> = (0..n).map(|i| ((i % 17) as f32) * 0.5).collect();
+            let expected: Vec<f32> = x_host
+                .iter()
+                .zip(&y_host)
+                .map(|(&x, &y)| 2.5f32.mul_add(x, -0.5 * y))
+                .collect();
+
+            let x_buf = device.upload(&x_host).unwrap();
+            let y_buf = device.upload(&y_host).unwrap();
+            let u_buf = create_uniform_buf(
+                &device,
+                &SaxpyParams {
+                    len: n as u32,
+                    alpha: 2.5,
+                    beta: -0.5,
+                    pad0: 0,
+                },
+            );
+
+            let module = build_saxpy_f32_kernel(64).unwrap();
+            let pipe = compiler.compile(&device, &module).unwrap();
+            pipe.dispatch_sync(
+                &device,
+                &[x_buf.raw(), y_buf.raw(), &u_buf],
+                [(n as u32).div_ceil(64), 1, 1],
+            )
+            .unwrap();
+
+            let got = device.download_owned(&y_buf).unwrap();
+            for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-4,
+                    "SAXPY mismatch at {i}: got {g}, expected {e}"
+                );
+            }
+        }
+
+        // 2. Tiled Shared-Memory Workgroup Parallel Tree Reduction on 1000 non-pow2 elements
+        {
+            let n = 1000usize;
+            let wg = 64u32;
+            let groups = (n as u32).div_ceil(wg);
+            let src_host: Vec<f32> = (0..n).map(|i| ((i % 23) as f32) - 5.0).collect();
+            let expected_sum: f32 = src_host.iter().sum();
+
+            let src_buf = device.upload(&src_host).unwrap();
+            let partials_buf = device.alloc_zeroed::<f32>(groups as usize).unwrap();
+            let u_buf = create_uniform_buf(
+                &device,
+                &LenParams {
+                    len: n as u32,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                },
+            );
+
+            let module = build_workgroup_reduce_sum_f32_kernel(wg).unwrap();
+            let pipe = compiler.compile(&device, &module).unwrap();
+            pipe.dispatch_sync(
+                &device,
+                &[src_buf.raw(), partials_buf.raw(), &u_buf],
+                [groups, 1, 1],
+            )
+            .unwrap();
+
+            let partials = device.download_owned(&partials_buf).unwrap();
+            let gpu_sum: f32 = partials.iter().sum();
+            assert!(
+                (gpu_sum - expected_sum).abs() < 1e-2,
+                "Workgroup reduce mismatch: gpu={gpu_sum}, expected={expected_sum}"
+            );
+        }
+
+        // 3. 2D Clamped-Border Box Filter on 24x19 image (radius 2)
+        {
+            let w = 24usize;
+            let h = 19usize;
+            let r = 2i32;
+            let src_host: Vec<f32> = (0..w * h)
+                .map(|i| ((i * 37 + 11) % 256) as f32 / 255.0)
+                .collect();
+            let mut expected = vec![0.0f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    for dy in -r..=r {
+                        let sy = (y as i32 + dy).clamp(0, (h - 1) as i32) as usize;
+                        for dx in -r..=r {
+                            let sx = (x as i32 + dx).clamp(0, (w - 1) as i32) as usize;
+                            sum += src_host[sy * w + sx];
+                            cnt += 1.0;
+                        }
+                    }
+                    expected[y * w + x] = sum / cnt;
+                }
+            }
+
+            let src_buf = device.upload(&src_host).unwrap();
+            let dst_buf = device.alloc_zeroed::<f32>(w * h).unwrap();
+            let u_buf = create_uniform_buf(
+                &device,
+                &BoxFilterParams {
+                    width: w as u32,
+                    height: h as u32,
+                    radius: r,
+                    pad0: 0,
+                },
+            );
+
+            let module = build_box_filter_2d_f32_kernel(8, 8).unwrap();
+            let pipe = compiler.compile(&device, &module).unwrap();
+            pipe.dispatch_sync(
+                &device,
+                &[src_buf.raw(), dst_buf.raw(), &u_buf],
+                [(w as u32).div_ceil(8), (h as u32).div_ceil(8), 1],
+            )
+            .unwrap();
+
+            let got = device.download_owned(&dst_buf).unwrap();
+            for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                assert!(
+                    (g - e).abs() < 1e-5,
+                    "2D box filter mismatch at pixel {i}: got {g}, expected {e}"
+                );
+            }
+        }
+
+        // 4. Verify cache hit on second compile of SAXPY
+        let module = build_saxpy_f32_kernel(64).unwrap();
+        let _ = compiler.compile(&device, &module).unwrap();
+        assert_eq!(compiler.cache().stats().hits, 1);
+        assert_eq!(compiler.cache().stats().entries, 3);
+    }
+
+    #[cfg(feature = "shader-validation")]
+    #[test]
+    #[ignore = "release performance benchmark comparing hephaestus-ir vs naga lowering"]
+    fn bench_hephaestus_ir_vs_naga_lowering() {
+        use crate::{PortableComputeTargets, ShaderCapabilities, ShaderValidationWorkspace};
+        use hephaestus_ir::{CompiledKernelCache, SpirvTarget, compile_all_targets};
+        use std::time::Instant;
+
+        let kernels = [
+            build_saxpy_f32_kernel(64).unwrap(),
+            build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
+            build_workgroup_reduce_sum_f32_kernel(64).unwrap(),
+            build_box_filter_2d_f32_kernel(8, 8).unwrap(),
+        ];
+
+        let mut ir_ws = EmitWorkspace::with_capacity(1024, 8192);
+        let wgsl_sources: Vec<String> = kernels
+            .iter()
+            .map(|k| WgslIrTarget::emit(k, &mut ir_ws).unwrap().to_owned())
+            .collect();
+
+        // Warmup
+        let mut naga_ws = ShaderValidationWorkspace::new();
+        for (k, src) in kernels.iter().zip(&wgsl_sources) {
+            let _ = compile_all_targets(k, &mut ir_ws).unwrap();
+            let _ = naga_ws
+                .validate::<PortableComputeTargets>(
+                    k.entry_point(),
+                    src,
+                    ShaderCapabilities::baseline(),
+                )
+                .unwrap();
+        }
+
+        let iters = 200usize;
+        let t0 = Instant::now();
+        let mut ir_bytes = 0usize;
+        for _ in 0..iters {
+            for k in &kernels {
+                let rep = compile_all_targets(k, &mut ir_ws).unwrap();
+                ir_bytes += rep.spirv_words * 4
+                    + rep.wgsl_bytes
+                    + rep.msl_bytes
+                    + rep.hlsl_bytes
+                    + rep.ptx_bytes;
+            }
+        }
+        let ir_us = t0.elapsed().as_secs_f64() * 1e6 / (iters * kernels.len()) as f64;
+
+        let cache = CompiledKernelCache::new();
+        for k in &kernels {
+            let _ = cache.compile_cached::<SpirvTarget>(k, &mut ir_ws).unwrap();
+        }
+        let t_cache = Instant::now();
+        let mut cache_hits = 0usize;
+        for _ in 0..iters {
+            for k in &kernels {
+                let a = cache.compile_cached::<SpirvTarget>(k, &mut ir_ws).unwrap();
+                cache_hits += a.byte_len();
+            }
+        }
+        let cache_ns = t_cache.elapsed().as_secs_f64() * 1e9 / (iters * kernels.len()) as f64;
+
+        let t1 = Instant::now();
+        let mut naga_bytes = 0usize;
+        for _ in 0..iters {
+            for (k, src) in kernels.iter().zip(&wgsl_sources) {
+                let rep = naga_ws
+                    .validate::<PortableComputeTargets>(
+                        k.entry_point(),
+                        src,
+                        ShaderCapabilities::baseline(),
+                    )
+                    .unwrap();
+                naga_bytes +=
+                    rep.spirv_words * 4 + rep.hlsl_sm51_bytes + rep.hlsl_sm60_bytes + rep.msl_bytes;
+            }
+        }
+        let naga_us = t1.elapsed().as_secs_f64() * 1e6 / (iters * kernels.len()) as f64;
+
+        println!(
+            "[hephaestus-ir vs naga] ir(5 targets: SPIR-V+WGSL+MSL+HLSL+PTX)={ir_us:.2}us/kernel | naga(WGSL->SPIR-V+HLSL+MSL)={naga_us:.2}us/kernel | speedup={:.1}x | cached_hit={cache_ns:.1}ns | checksum=({ir_bytes},{naga_bytes},{cache_hits})",
+            naga_us / ir_us.max(1e-6)
+        );
+    }
+}

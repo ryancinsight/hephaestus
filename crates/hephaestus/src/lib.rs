@@ -73,6 +73,10 @@ pub use hephaestus_core::*;
 /// backend-specific type of the same name.
 pub use hephaestus_core as contracts;
 
+/// Compute-only typed SSA IR emitting SPIR-V 1.3, MSL 2.3, HLSL SM 6.0, PTX 7.8, and WGSL.
+#[cfg(feature = "ir")]
+pub use hephaestus_ir as ir;
+
 /// Portable compute backend over `wgpu`.
 #[cfg(feature = "wgpu")]
 pub use hephaestus_wgpu as wgpu;

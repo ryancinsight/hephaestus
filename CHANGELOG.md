@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.51.5] - 2026-12-30
+
+`hephaestus-ir` 0.1.0, `hephaestus-wgpu` 0.51.5, `hephaestus-metal` 0.51.5.
+
+### Added
+
+- [minor] ir (`hephaestus-ir` 0.1.0): add compute-only, zero-`naga`, zero-GPU-driver typed SSA IR backed by `mnemosyne-arena` 64-byte-aligned `AlignedVec` symbol tables and reusable `EmitWorkspace` scratch buffers, with `TypedValue<T>` zero-cost handles (`size_of == 4`), single-pass `O(N)` validator + 128-bit streaming content hash (`IrModuleHash`), `moirai_sync`-backed bounded `CompiledKernelCache`, and zero-sized `KernelDialect` + `DialectScalar` targets emitting direct binary SPIR-V 1.3 (`SpirvTarget` with structural binary verifier), WGSL (`WgslIrTarget`), Apple Metal MSL 2.3 (`MslTarget`), DX12 HLSL SM 6.0 (`HlslTarget`), and NVIDIA PTX 7.8 (`PtxTarget`), plus reusable compute kernel builders (`build_saxpy_f32_kernel`, `build_unary_map_f32_kernel`, `build_workgroup_reduce_sum_f32_kernel`, `build_box_filter_2d_f32_kernel`).
+- [patch] wgpu (`ir_dispatch`): integrate `hephaestus-ir` (`WgpuIrCompiler`, `WgpuIrPipeline`, `pub use hephaestus_ir as ir`) to lower and dispatch typed IR compute pipelines directly on `WgpuDevice` with `CompiledKernelCache` reuse; cross-validate direct SPIR-V 1.3 binaries through `naga::front::spv` + `naga::valid::Validator` and live GPU execution of SAXPY, tiled shared-memory reduction, and 2-D box filter kernels.
+- [patch] facade (`hephaestus-compute`): add opt-in `ir` feature re-exporting `hephaestus_ir as ir` (forwarded by `wgpu`).
+
 ## [0.53.2] - 2026-12-30
 
 `hephaestus-core` 0.53.2, `hephaestus-host` 0.50.2, `hephaestus-wgpu` 0.51.4, `hephaestus-cuda` 0.51.2, `hephaestus-rocm` 0.51.2, `hephaestus-metal` 0.51.4.

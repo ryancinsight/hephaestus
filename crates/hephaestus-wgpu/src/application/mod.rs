@@ -60,6 +60,8 @@ pub mod index_put_seam;
 pub mod index_select_seam;
 /// Device-neutral rank-2 axis resampling (nearest / linear) seam.
 pub mod interpolation_seam;
+/// Zero-copy `hephaestus-ir` compute pipeline compilation and dispatch.
+pub mod ir_dispatch;
 /// Device-neutral fused linear-attention seam implementation.
 pub mod linear_attn_seam;
 pub mod llm_seam;
