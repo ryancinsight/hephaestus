@@ -24,17 +24,17 @@ name = "hephaestus"
 # Declared directly rather than inherited: `default-features = false` cannot
 # override a workspace dependency, and the facade must be able to strip the
 # contract layer's defaults so `--no-default-features` means what it says.
-hephaestus-core = { path = "../hephaestus-core", version = "0.53.1", default-features = false }
+hephaestus-core = { path = "../hephaestus-core", version = "0.53.2", default-features = false }
 
 # Backends are optional so a consumer pays for only the devices it targets, and
 # so `cuda`/`rocm` -- which need a vendor toolkit present at build time -- are
 # never pulled in by default. Runtime backend selection still probes the actual
 # machine; these features govern what is compiled in, not what is chosen.
-hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.2", default-features = false, optional = true }
-hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.1", default-features = false, optional = true }
-hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.1", default-features = false, optional = true }
-hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.2", default-features = false, optional = true }
-hephaestus-host = { path = "../hephaestus-host", version = "0.50.1", optional = true }
+hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.4", default-features = false, optional = true }
+hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.2", default-features = false, optional = true }
+hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.2", default-features = false, optional = true }
+hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.4", default-features = false, optional = true }
+hephaestus-host = { path = "../hephaestus-host", version = "0.50.2", optional = true }
 eunomia = { workspace = true }
 themis = { workspace = true }
 
@@ -60,6 +60,10 @@ mnemosyne-memory = [
 ## Portable compute backend over `wgpu`. The only backend with no vendor
 ## toolkit requirement, so it is the usual starting point.
 wgpu = ["dep:hephaestus-wgpu"]
+## Enable DirectX 12 compute backend on Windows through `hephaestus-wgpu/dx12`.
+wgpu-dx12 = ["wgpu", "hephaestus-wgpu/dx12"]
+## Enable offline WGSL validation and SPIR-V / HLSL / MSL lowering through `hephaestus-wgpu/shader-validation`.
+shader-validation = ["wgpu", "hephaestus-wgpu/shader-validation"]
 ## NVIDIA backend. Loads the CUDA driver and compiler dynamically at runtime.
 cuda = ["dep:hephaestus-cuda", "hephaestus-cuda/cuda"]
 ## AMD backend. Loads the HIP runtime and hipRTC compiler dynamically at runtime.

@@ -173,6 +173,12 @@ pub use domain::regulation::{
     SystemMemoryRegulator, WorkloadSpec,
 };
 pub use domain::roll::{RollOps, plan_roll_shifts, validate_roll_shape};
+pub use domain::routing::{
+    AcceleratorRouteRegistry, DEFAULT_ROUTE_CACHE_CAPACITY, DeviceKindSet, ExecutionModelSet,
+    HeterogeneousRouter, LocalityFirstPolicy, LowLatencyPolicy, LowPowerPolicy, PipelineRoutePlan,
+    RouteCacheKey, RouteCacheStats, RouteConstraints, RouteDecisionCache, RoutingPolicy,
+    StageAssignment, StageSpec, ThroughputPolicy,
+};
 pub use domain::scan::{AxisScanDispatch, AxisScanMeta, ScanDirection, ScanOps, plan_axis_scan};
 pub use domain::scatter::{ScatterOps, validate_scatter_shape};
 pub use domain::sliding_window::{

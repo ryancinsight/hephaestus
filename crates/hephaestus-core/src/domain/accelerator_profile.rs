@@ -867,6 +867,21 @@ impl DeviceProfile {
             Some(AcceleratorTopology::Cpu(cpu)) => (cpu.logical_processors() as u64)
                 .saturating_mul(25)
                 .clamp(50, 400),
+            Some(AcceleratorTopology::Custom(custom)) => custom.compute_units().map_or_else(
+                || {
+                    self.info
+                        .relative_compute_weight(None, self.limits.as_ref())
+                },
+                |units| {
+                    let scale = match self.info.kind {
+                        DeviceKind::Asic => 256_u64,
+                        DeviceKind::Fpga => 128_u64,
+                        DeviceKind::Dsp => 32_u64,
+                        _ => 64_u64,
+                    };
+                    u64::from(units.get()).saturating_mul(scale).max(1)
+                },
+            ),
             _ => self
                 .info
                 .relative_compute_weight(None, self.limits.as_ref()),
@@ -937,6 +952,25 @@ impl TransferPlan {
             };
         }
 
+        // Same-vendor TPU pods and custom AI ASIC meshes typically expose
+        // dedicated chip-to-chip fabrics (e.g. ICI, NeuronLink, wafer mesh).
+        if src.info.vendor == dst.info.vendor
+            && src.info.kind == dst.info.kind
+            && matches!(src.info.kind, DeviceKind::Tpu | DeviceKind::Asic)
+        {
+            return Self {
+                path: InterconnectKind::DirectPeer,
+                requires_host_staging: false,
+                preferred_staging_tier: src.memory.primary_tier,
+                staging_numa_node: src
+                    .memory
+                    .locality
+                    .numa_node
+                    .or(dst.memory.locality.numa_node),
+                estimated_overhead_tier: 1,
+            };
+        }
+
         let pinned =
             src.memory.supports_host_pinned_staging || dst.memory.supports_host_pinned_staging;
         let preferred_staging_tier = if pinned {
@@ -958,6 +992,30 @@ impl TransferPlan {
                 .numa_node
                 .or(dst.memory.locality.numa_node),
             estimated_overhead_tier,
+        }
+    }
+
+    /// Derive a [`TransferPlan`] between `src` and `dst`, honoring an explicit
+    /// topology-reported direct peer link (e.g. NVLink, xGMI, ICI, or CXL).
+    #[must_use]
+    pub fn between_with_peer_link(
+        src: &DeviceProfile,
+        dst: &DeviceProfile,
+        direct_peer: bool,
+    ) -> Self {
+        if src.same_physical_device(dst) || !direct_peer {
+            return Self::between(src, dst);
+        }
+        Self {
+            path: InterconnectKind::DirectPeer,
+            requires_host_staging: false,
+            preferred_staging_tier: src.memory.primary_tier,
+            staging_numa_node: src
+                .memory
+                .locality
+                .numa_node
+                .or(dst.memory.locality.numa_node),
+            estimated_overhead_tier: 1,
         }
     }
 }
@@ -1140,5 +1198,111 @@ mod tests {
             Some(themis::NumaNodeId::new(0))
         );
         assert_eq!(pcie_pinned.estimated_overhead_tier, 3);
+    }
+
+    #[test]
+    fn custom_accelerator_compute_weight_scales_by_kind() {
+        let make = |kind: DeviceKind, vendor: DeviceVendor, units: Option<u32>| {
+            let info = device_info("custom", "Accel", vendor, kind, None, 0);
+            let memory = MemoryProfile::from_device_info(&info, None);
+            let dispatch = DispatchProfile::from_device_info(&info, None);
+            let topology = Some(AcceleratorTopology::Custom(
+                CustomAcceleratorTopology::from_provider(CustomAcceleratorProperties {
+                    compute_units: units.and_then(NonZeroU32::new),
+                    on_chip_sram_bytes: NonZeroU64::new(64 * 1024 * 1024),
+                    memory_tier: themis::MemoryTier::Hbm,
+                    memory_bytes: None,
+                }),
+            ));
+            DeviceProfile {
+                info,
+                topology,
+                memory,
+                dispatch,
+                limits: None,
+            }
+        };
+
+        let asic = make(DeviceKind::Asic, DeviceVendor::Groq, Some(4));
+        let fpga = make(DeviceKind::Fpga, DeviceVendor::Xilinx, Some(4));
+        let dsp = make(DeviceKind::Dsp, DeviceVendor::Qualcomm, Some(4));
+        let unknown = make(DeviceKind::Asic, DeviceVendor::Groq, None);
+
+        assert_eq!(asic.relative_compute_weight(), 4 * 256);
+        assert_eq!(fpga.relative_compute_weight(), 4 * 128);
+        assert_eq!(dsp.relative_compute_weight(), 4 * 32);
+        assert_eq!(
+            unknown.relative_compute_weight(),
+            unknown.info.relative_compute_weight(None, None)
+        );
+    }
+
+    #[test]
+    fn transfer_plan_emits_direct_peer_for_mesh_and_explicit_links() {
+        let make = |backend: &'static str,
+                    vendor: DeviceVendor,
+                    kind: DeviceKind,
+                    pci: Option<&str>,
+                    ordinal: usize| {
+            let info = device_info(backend, "Accel", vendor, kind, pci, ordinal);
+            let memory = MemoryProfile::from_device_info(&info, None);
+            let dispatch = DispatchProfile::from_device_info(&info, None);
+            DeviceProfile {
+                info,
+                topology: None,
+                memory,
+                dispatch,
+                limits: None,
+            }
+        };
+
+        let tpu0 = make("pjrt", DeviceVendor::Google, DeviceKind::Tpu, None, 0);
+        let tpu1 = make("pjrt", DeviceVendor::Google, DeviceKind::Tpu, None, 1);
+        let asic0 = make("neuron", DeviceVendor::Amazon, DeviceKind::Asic, None, 0);
+        let asic1 = make("neuron", DeviceVendor::Amazon, DeviceKind::Asic, None, 1);
+        let gpu0 = make(
+            "cuda",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:01:00.0"),
+            0,
+        );
+        let gpu1 = make(
+            "cuda",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:02:00.0"),
+            1,
+        );
+
+        let tpu_mesh = TransferPlan::between(&tpu0, &tpu1);
+        assert_eq!(tpu_mesh.path, InterconnectKind::DirectPeer);
+        assert!(!tpu_mesh.requires_host_staging);
+        assert_eq!(tpu_mesh.estimated_overhead_tier, 1);
+
+        let asic_mesh = TransferPlan::between(&asic0, &asic1);
+        assert_eq!(asic_mesh.path, InterconnectKind::DirectPeer);
+        assert!(!asic_mesh.requires_host_staging);
+
+        // Cross-vendor TPU <-> ASIC must NOT assume direct mesh fabric.
+        assert_eq!(
+            TransferPlan::between(&tpu0, &asic0).path,
+            InterconnectKind::PcieHostStaged
+        );
+
+        // Explicit NVLink/xGMI/CXL peer link promotes GPU<->GPU to DirectPeer.
+        assert_eq!(
+            TransferPlan::between_with_peer_link(&gpu0, &gpu1, false).path,
+            InterconnectKind::PcieHostStaged
+        );
+        let nvlink = TransferPlan::between_with_peer_link(&gpu0, &gpu1, true);
+        assert_eq!(nvlink.path, InterconnectKind::DirectPeer);
+        assert!(!nvlink.requires_host_staging);
+        assert_eq!(nvlink.estimated_overhead_tier, 1);
+        // Same physical device always remains SameDevice even if direct_peer = true.
+        assert_eq!(
+            TransferPlan::between_with_peer_link(&gpu0, &gpu0, true).path,
+            InterconnectKind::SameDevice
+        );
     }
 }
