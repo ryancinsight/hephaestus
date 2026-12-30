@@ -2,7 +2,7 @@
 //! 128-bit streaming content hash (`IrModuleHash`).
 
 use crate::error::{IrError, Result};
-use crate::ir::{BinaryOp, BindingKind, BufferAccess, ComputeModule, Inst, UnaryOp};
+use crate::ir::{BinaryOp, BindingKind, BufferAccess, CompareOp, ComputeModule, Inst, UnaryOp};
 use crate::scalar::{IrType, ScalarType, ValueId};
 
 /// Default maximum threads per workgroup accepted during validation (Vulkan/Metal/DX12/CUDA portable floor).
@@ -171,6 +171,18 @@ enum ControlFrame {
     Loop,
 }
 
+fn is_reserved_ir_identifier(name: &str) -> bool {
+    matches!(name, "_gid" | "_lid" | "_wid" | "_nwg" | "_lidx")
+        || name.starts_with("_UniformBlock")
+        || name.starts_with("_StorageElem")
+        || name
+            .strip_prefix("_v")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        || name
+            .strip_prefix("_l")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn validate_identifier(name: &str) -> Result<()> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -189,6 +201,12 @@ fn validate_identifier(name: &str) -> Result<()> {
         return Err(IrError::InvalidIdentifier {
             name: name.to_owned(),
             reason: "identifier must contain only ASCII alphanumeric characters or '_'",
+        });
+    }
+    if is_reserved_ir_identifier(name) {
+        return Err(IrError::InvalidIdentifier {
+            name: name.to_owned(),
+            reason: "identifier collides with internal codegen symbol",
         });
     }
     Ok(())
@@ -237,9 +255,17 @@ pub fn validate_module(
     hasher.mix_u64((u64::from(wg.x) << 32) | u64::from(wg.y));
     hasher.mix_u64(u64::from(wg.z));
 
-    // Validate bindings & check for duplicate (group, binding) slots.
+    // Validate bindings & check for duplicate (group, binding) slots and duplicate symbol names.
+    let entry_name = module.entry_point();
     for (i, b) in module.bindings.iter().enumerate() {
-        validate_identifier(module.str(b.name))?;
+        let bname = module.str(b.name);
+        validate_identifier(bname)?;
+        if bname == entry_name {
+            return Err(IrError::InvalidIdentifier {
+                name: bname.to_owned(),
+                reason: "binding name collides with entry point name",
+            });
+        }
         for prev in &module.bindings[..i] {
             if prev.group == b.group && prev.binding == b.binding {
                 return Err(IrError::DuplicateBinding {
@@ -247,11 +273,25 @@ pub fn validate_module(
                     binding: b.binding,
                 });
             }
+            if module.str(prev.name) == bname {
+                return Err(IrError::InvalidIdentifier {
+                    name: bname.to_owned(),
+                    reason: "duplicate binding identifier",
+                });
+            }
         }
-        hasher.mix_bytes(module.str(b.name).as_bytes());
+        hasher.mix_bytes(bname.as_bytes());
         hasher.mix_u64((u64::from(b.group) << 32) | u64::from(b.binding));
         match b.kind {
             BindingKind::Storage { elem_type, access } => {
+                if elem_type.scalar() == ScalarType::Bool {
+                    return Err(IrError::TypeMismatch {
+                        inst_index: 0,
+                        detail: format!(
+                            "storage binding '{bname}' cannot use non-host-shareable bool type"
+                        ),
+                    });
+                }
                 caps.record_type(elem_type);
                 hasher.mix_u64(
                     0x0100_0000
@@ -265,6 +305,13 @@ pub fn validate_module(
                 field_count,
                 byte_size,
             } => {
+                if field_count == 0 {
+                    return Err(IrError::InvalidResourceRef {
+                        inst_index: 0,
+                        kind: "uniform block (empty)",
+                        handle: u32::try_from(i).unwrap_or(u32::MAX),
+                    });
+                }
                 let start = field_start as usize;
                 let end = start + (field_count as usize);
                 if end > module.uniform_fields.len() {
@@ -275,10 +322,28 @@ pub fn validate_module(
                     });
                 }
                 hasher.mix_u64(0x0200_0000 | u64::from(byte_size));
-                for f in &module.uniform_fields[start..end] {
-                    validate_identifier(module.str(f.name))?;
+                let fields = &module.uniform_fields[start..end];
+                for (fi, f) in fields.iter().enumerate() {
+                    let fname = module.str(f.name);
+                    validate_identifier(fname)?;
+                    for prev_f in &fields[..fi] {
+                        if module.str(prev_f.name) == fname {
+                            return Err(IrError::InvalidIdentifier {
+                                name: fname.to_owned(),
+                                reason: "duplicate uniform field identifier",
+                            });
+                        }
+                    }
+                    if f.ty.scalar() == ScalarType::Bool {
+                        return Err(IrError::TypeMismatch {
+                            inst_index: 0,
+                            detail: format!(
+                                "uniform field '{bname}.{fname}' cannot use non-host-shareable bool type"
+                            ),
+                        });
+                    }
                     caps.record_type(f.ty);
-                    hasher.mix_bytes(module.str(f.name).as_bytes());
+                    hasher.mix_bytes(fname.as_bytes());
                     hasher.mix_u64(
                         (u64::from(f.offset) << 16)
                             | (u64::from(f.ty.scalar() as u8) << 8)
@@ -291,8 +356,23 @@ pub fn validate_module(
 
     // Validate shared memory declarations.
     let mut shared_bytes = 0u32;
-    for s in &module.shared {
-        validate_identifier(module.str(s.name))?;
+    for (si, s) in module.shared.iter().enumerate() {
+        let sname = module.str(s.name);
+        validate_identifier(sname)?;
+        if sname == entry_name || module.bindings.iter().any(|b| module.str(b.name) == sname) {
+            return Err(IrError::InvalidIdentifier {
+                name: sname.to_owned(),
+                reason: "shared array identifier collides with entry point or binding",
+            });
+        }
+        for prev_s in &module.shared[..si] {
+            if module.str(prev_s.name) == sname {
+                return Err(IrError::InvalidIdentifier {
+                    name: sname.to_owned(),
+                    reason: "duplicate shared array identifier",
+                });
+            }
+        }
         if s.len == 0 {
             return Err(IrError::InvalidResourceRef {
                 inst_index: 0,
@@ -300,10 +380,16 @@ pub fn validate_module(
                 handle: 0,
             });
         }
+        if s.elem_type == ScalarType::Bool {
+            return Err(IrError::TypeMismatch {
+                inst_index: 0,
+                detail: format!("shared array '{sname}' cannot use non-host-shareable bool type"),
+            });
+        }
         caps.bits |= IrCapabilities::SHARED_MEMORY;
         caps.record_type(IrType::Scalar(s.elem_type));
         shared_bytes = shared_bytes.saturating_add(s.len.saturating_mul(s.elem_type.byte_size()));
-        hasher.mix_bytes(module.str(s.name).as_bytes());
+        hasher.mix_bytes(sname.as_bytes());
         hasher.mix_u64((u64::from(s.len) << 8) | u64::from(s.elem_type as u8));
     }
 
@@ -313,104 +399,105 @@ pub fn validate_module(
         hasher.mix_u64((u64::from(v.ty.scalar() as u8) << 8) | u64::from(v.ty.lanes()));
     }
 
-    // Single-pass instruction validation: track defined SSA values via bitset-free
-    // monotonic array (or Vec<bool> sized to value_types.len()).
-    let mut defined = vec![false; module.value_types.len()];
+    struct ValidateState<'a> {
+        module: &'a ComputeModule,
+        ever_defined: Vec<bool>,
+        in_scope: Vec<bool>,
+        scope_defs: Vec<usize>,
+        scope_marks: Vec<usize>,
+        caps: IrCapabilities,
+    }
+
+    impl ValidateState<'_> {
+        #[inline]
+        fn check_val(&self, inst_index: usize, id: ValueId) -> Result<IrType> {
+            let idx = id.0 as usize;
+            if idx >= self.in_scope.len() || !self.in_scope[idx] {
+                return Err(IrError::InvalidValueRef {
+                    inst_index,
+                    value_id: id.0,
+                });
+            }
+            Ok(self.module.value_types[idx])
+        }
+
+        #[inline]
+        fn define_val(&mut self, inst_index: usize, id: ValueId, expected: IrType) -> Result<()> {
+            let idx = id.0 as usize;
+            if idx >= self.ever_defined.len() || self.ever_defined[idx] {
+                return Err(IrError::InvalidValueRef {
+                    inst_index,
+                    value_id: id.0,
+                });
+            }
+            if self.module.value_types[idx] != expected {
+                return Err(IrError::TypeMismatch {
+                    inst_index,
+                    detail: format!(
+                        "value v{} declared as {:?}, instruction produces {:?}",
+                        id.0, self.module.value_types[idx], expected
+                    ),
+                });
+            }
+            self.ever_defined[idx] = true;
+            self.in_scope[idx] = true;
+            if !self.scope_marks.is_empty() {
+                self.scope_defs.push(idx);
+            }
+            self.caps.record_type(expected);
+            Ok(())
+        }
+
+        #[inline]
+        fn enter_scope(&mut self) {
+            self.scope_marks.push(self.scope_defs.len());
+        }
+
+        #[inline]
+        fn exit_scope(&mut self) {
+            if let Some(mark) = self.scope_marks.pop() {
+                for v in self.scope_defs.drain(mark..) {
+                    self.in_scope[v] = false;
+                }
+            }
+        }
+    }
+
+    let mut st = ValidateState {
+        module,
+        ever_defined: vec![false; module.value_types.len()],
+        in_scope: vec![false; module.value_types.len()],
+        scope_defs: Vec::with_capacity(32),
+        scope_marks: Vec::with_capacity(8),
+        caps,
+    };
     let mut cf_stack: Vec<ControlFrame> = Vec::with_capacity(8);
     let mut max_depth: u16 = 0;
-
-    let check_val = |inst_index: usize, id: ValueId, defined: &[bool]| -> Result<IrType> {
-        let idx = id.0 as usize;
-        if idx >= defined.len() || !defined[idx] {
-            return Err(IrError::InvalidValueRef {
-                inst_index,
-                value_id: id.0,
-            });
-        }
-        Ok(module.value_types[idx])
-    };
-
-    let define_val = |inst_index: usize,
-                      id: ValueId,
-                      expected: IrType,
-                      defined: &mut [bool],
-                      caps: &mut IrCapabilities|
-     -> Result<()> {
-        let idx = id.0 as usize;
-        if idx >= defined.len() || defined[idx] {
-            return Err(IrError::InvalidValueRef {
-                inst_index,
-                value_id: id.0,
-            });
-        }
-        if module.value_types[idx] != expected {
-            return Err(IrError::TypeMismatch {
-                inst_index,
-                detail: format!(
-                    "value v{} declared as {:?}, instruction produces {:?}",
-                    id.0, module.value_types[idx], expected
-                ),
-            });
-        }
-        defined[idx] = true;
-        caps.record_type(expected);
-        Ok(())
-    };
 
     for (idx, &inst) in module.insts.iter().enumerate() {
         hash_inst(&mut hasher, inst);
         match inst {
             Inst::ConstBool { dst, .. } => {
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::Bool),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::Bool))?;
             }
             Inst::ConstI32 { dst, .. } => {
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::I32),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::I32))?;
             }
             Inst::ConstU32 { dst, .. } | Inst::Builtin { dst, .. } => {
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::U32),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::U32))?;
             }
             Inst::ConstF32 { dst, .. } => {
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::F32),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::F32))?;
             }
             Inst::ConstF64 { dst, .. } => {
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::F64),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::F64))?;
             }
             Inst::LoadStorage {
                 dst,
                 binding,
                 index,
             } => {
-                let idx_ty = check_val(idx, index, &defined)?;
+                let idx_ty = st.check_val(idx, index)?;
                 if !matches!(idx_ty, IrType::Scalar(ScalarType::U32 | ScalarType::I32)) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -430,21 +517,21 @@ pub fn validate_module(
                         detail: format!("binding {} is not a storage buffer", binding.0),
                     });
                 };
-                define_val(idx, dst, elem_type, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, elem_type)?;
             }
             Inst::StoreStorage {
                 binding,
                 index,
                 value,
             } => {
-                let idx_ty = check_val(idx, index, &defined)?;
+                let idx_ty = st.check_val(idx, index)?;
                 if !matches!(idx_ty, IrType::Scalar(ScalarType::U32 | ScalarType::I32)) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("storage index must be u32 or i32, got {idx_ty:?}"),
                     });
                 }
-                let val_ty = check_val(idx, value, &defined)?;
+                let val_ty = st.check_val(idx, value)?;
                 let Some(decl) = module.bindings.get(binding.0 as usize) else {
                     return Err(IrError::InvalidResourceRef {
                         inst_index: idx,
@@ -492,10 +579,10 @@ pub fn validate_module(
                     });
                 }
                 let fty = module.uniform_fields[fidx].ty;
-                define_val(idx, dst, fty, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, fty)?;
             }
             Inst::LoadShared { dst, shared, index } => {
-                let idx_ty = check_val(idx, index, &defined)?;
+                let idx_ty = st.check_val(idx, index)?;
                 if !matches!(idx_ty, IrType::Scalar(ScalarType::U32 | ScalarType::I32)) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -509,27 +596,21 @@ pub fn validate_module(
                         handle: u32::from(shared.0),
                     });
                 };
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(sdecl.elem_type),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(sdecl.elem_type))?;
             }
             Inst::StoreShared {
                 shared,
                 index,
                 value,
             } => {
-                let idx_ty = check_val(idx, index, &defined)?;
+                let idx_ty = st.check_val(idx, index)?;
                 if !matches!(idx_ty, IrType::Scalar(ScalarType::U32 | ScalarType::I32)) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("shared index must be u32 or i32, got {idx_ty:?}"),
                     });
                 }
-                let val_ty = check_val(idx, value, &defined)?;
+                let val_ty = st.check_val(idx, value)?;
                 let Some(sdecl) = module.shared.get(shared.0 as usize) else {
                     return Err(IrError::InvalidResourceRef {
                         inst_index: idx,
@@ -548,7 +629,7 @@ pub fn validate_module(
                 }
             }
             Inst::StoreVar { var, value } => {
-                let val_ty = check_val(idx, value, &defined)?;
+                let val_ty = st.check_val(idx, value)?;
                 let Some(vdecl) = module.vars.get(var.0 as usize) else {
                     return Err(IrError::InvalidResourceRef {
                         inst_index: idx,
@@ -571,11 +652,11 @@ pub fn validate_module(
                         handle: u32::from(var.0),
                     });
                 };
-                define_val(idx, dst, vdecl.ty, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, vdecl.ty)?;
             }
             Inst::Binary { dst, op, lhs, rhs } => {
-                let lty = check_val(idx, lhs, &defined)?;
-                let rty = check_val(idx, rhs, &defined)?;
+                let lty = st.check_val(idx, lhs)?;
+                let rty = st.check_val(idx, rhs)?;
                 if lty != rty {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -602,10 +683,10 @@ pub fn validate_module(
                         detail: format!("bitwise {op:?} requires integer operands, got {lty:?}"),
                     });
                 }
-                define_val(idx, dst, lty, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, lty)?;
             }
             Inst::Unary { dst, op, src } => {
-                let sty = check_val(idx, src, &defined)?;
+                let sty = st.check_val(idx, src)?;
                 let ok = match op {
                     UnaryOp::Neg | UnaryOp::Abs => {
                         sty.scalar().is_float() || sty.scalar().is_signed_int()
@@ -633,12 +714,12 @@ pub fn validate_module(
                         detail: format!("unary {op:?} does not accept {sty:?}"),
                     });
                 }
-                define_val(idx, dst, sty, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, sty)?;
             }
             Inst::Fma { dst, a, b, c } => {
-                let ta = check_val(idx, a, &defined)?;
-                let tb = check_val(idx, b, &defined)?;
-                let tc = check_val(idx, c, &defined)?;
+                let ta = st.check_val(idx, a)?;
+                let tb = st.check_val(idx, b)?;
+                let tc = st.check_val(idx, c)?;
                 if ta != tb || ta != tc || !ta.scalar().is_float() {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -647,12 +728,12 @@ pub fn validate_module(
                         ),
                     });
                 }
-                define_val(idx, dst, ta, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, ta)?;
             }
             Inst::Clamp { dst, x, lo, hi } => {
-                let tx = check_val(idx, x, &defined)?;
-                let tlo = check_val(idx, lo, &defined)?;
-                let thi = check_val(idx, hi, &defined)?;
+                let tx = st.check_val(idx, x)?;
+                let tlo = st.check_val(idx, lo)?;
+                let thi = st.check_val(idx, hi)?;
                 if tx != tlo || tx != thi || !tx.scalar().is_numeric() {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -661,7 +742,7 @@ pub fn validate_module(
                         ),
                     });
                 }
-                define_val(idx, dst, tx, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, tx)?;
             }
             Inst::Select {
                 dst,
@@ -669,26 +750,26 @@ pub fn validate_module(
                 on_true,
                 on_false,
             } => {
-                let tc = check_val(idx, cond, &defined)?;
+                let tc = st.check_val(idx, cond)?;
                 if tc != IrType::Scalar(ScalarType::Bool) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("select condition must be bool, got {tc:?}"),
                     });
                 }
-                let tt = check_val(idx, on_true, &defined)?;
-                let tf = check_val(idx, on_false, &defined)?;
+                let tt = st.check_val(idx, on_true)?;
+                let tf = st.check_val(idx, on_false)?;
                 if tt != tf {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("select arms mismatch: {tt:?} vs {tf:?}"),
                     });
                 }
-                define_val(idx, dst, tt, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, tt)?;
             }
-            Inst::Compare { dst, lhs, rhs, .. } => {
-                let lty = check_val(idx, lhs, &defined)?;
-                let rty = check_val(idx, rhs, &defined)?;
+            Inst::Compare { dst, op, lhs, rhs } => {
+                let lty = st.check_val(idx, lhs)?;
+                let rty = st.check_val(idx, rhs)?;
                 if lty != rty || lty.lanes() != 1 {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -697,17 +778,18 @@ pub fn validate_module(
                         ),
                     });
                 }
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::Bool),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                if lty.scalar() == ScalarType::Bool && !matches!(op, CompareOp::Eq | CompareOp::Ne)
+                {
+                    return Err(IrError::TypeMismatch {
+                        inst_index: idx,
+                        detail: format!("ordering comparison {op:?} is not valid on bool"),
+                    });
+                }
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::Bool))?;
             }
             Inst::Logical { dst, lhs, rhs, .. } => {
-                let lty = check_val(idx, lhs, &defined)?;
-                let rty = check_val(idx, rhs, &defined)?;
+                let lty = st.check_val(idx, lhs)?;
+                let rty = st.check_val(idx, rhs)?;
                 if lty != IrType::Scalar(ScalarType::Bool)
                     || rty != IrType::Scalar(ScalarType::Bool)
                 {
@@ -716,33 +798,33 @@ pub fn validate_module(
                         detail: format!("logical op requires bool operands, got {lty:?}, {rty:?}"),
                     });
                 }
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(ScalarType::Bool),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(ScalarType::Bool))?;
             }
             Inst::Cast { dst, src, to } => {
-                let sty = check_val(idx, src, &defined)?;
+                let sty = st.check_val(idx, src)?;
                 if sty.lanes() != 1 || !sty.scalar().is_numeric() || !to.is_numeric() {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("cast requires numeric scalars: {sty:?} -> {to:?}"),
                     });
                 }
-                define_val(idx, dst, IrType::Scalar(to), &mut defined, &mut caps)?;
+                st.define_val(idx, dst, IrType::Scalar(to))?;
             }
             Inst::Bitcast { dst, src, to } => {
-                let sty = check_val(idx, src, &defined)?;
-                if sty.lanes() != 1 || sty.scalar().byte_size() != to.byte_size() {
+                let sty = st.check_val(idx, src)?;
+                if sty.lanes() != 1
+                    || !sty.scalar().is_numeric()
+                    || !to.is_numeric()
+                    || sty.scalar().byte_size() != to.byte_size()
+                {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
-                        detail: format!("bitcast requires equal-width scalars: {sty:?} -> {to:?}"),
+                        detail: format!(
+                            "bitcast requires equal-width numeric scalars: {sty:?} -> {to:?}"
+                        ),
                     });
                 }
-                define_val(idx, dst, IrType::Scalar(to), &mut defined, &mut caps)?;
+                st.define_val(idx, dst, IrType::Scalar(to))?;
             }
             Inst::VecConstruct { dst, ty, elems } => {
                 let lanes = ty.lanes();
@@ -754,7 +836,7 @@ pub fn validate_module(
                 }
                 let expected_elem = IrType::Scalar(ty.scalar());
                 for &e in &elems[..usize::from(lanes)] {
-                    let ety = check_val(idx, e, &defined)?;
+                    let ety = st.check_val(idx, e)?;
                     if ety != expected_elem {
                         return Err(IrError::TypeMismatch {
                             inst_index: idx,
@@ -762,29 +844,23 @@ pub fn validate_module(
                         });
                     }
                 }
-                define_val(idx, dst, ty, &mut defined, &mut caps)?;
+                st.define_val(idx, dst, ty)?;
             }
             Inst::VecExtract { dst, vec, lane } => {
-                let vty = check_val(idx, vec, &defined)?;
+                let vty = st.check_val(idx, vec)?;
                 if vty.lanes() < 2 || lane >= vty.lanes() {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("VecExtract lane {lane} out of bounds for {vty:?}"),
                     });
                 }
-                define_val(
-                    idx,
-                    dst,
-                    IrType::Scalar(vty.scalar()),
-                    &mut defined,
-                    &mut caps,
-                )?;
+                st.define_val(idx, dst, IrType::Scalar(vty.scalar()))?;
             }
             Inst::WorkgroupBarrier => {
-                caps.bits |= IrCapabilities::BARRIER;
+                st.caps.bits |= IrCapabilities::BARRIER;
             }
             Inst::If { cond } => {
-                let cty = check_val(idx, cond, &defined)?;
+                let cty = st.check_val(idx, cond)?;
                 if cty != IrType::Scalar(ScalarType::Bool) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -792,11 +868,14 @@ pub fn validate_module(
                     });
                 }
                 cf_stack.push(ControlFrame::If { seen_else: false });
+                st.enter_scope();
                 max_depth = max_depth.max(u16::try_from(cf_stack.len()).unwrap_or(u16::MAX));
             }
             Inst::Else => match cf_stack.last_mut() {
                 Some(ControlFrame::If { seen_else }) if !*seen_else => {
                     *seen_else = true;
+                    st.exit_scope();
+                    st.enter_scope();
                 }
                 _ => {
                     return Err(IrError::UnbalancedControlFlow {
@@ -806,7 +885,9 @@ pub fn validate_module(
                 }
             },
             Inst::EndIf => match cf_stack.pop() {
-                Some(ControlFrame::If { .. }) => {}
+                Some(ControlFrame::If { .. }) => {
+                    st.exit_scope();
+                }
                 _ => {
                     return Err(IrError::UnbalancedControlFlow {
                         inst_index: idx,
@@ -836,9 +917,9 @@ pub fn validate_module(
                         ),
                     });
                 }
-                let ts = check_val(idx, start, &defined)?;
-                let te = check_val(idx, end, &defined)?;
-                let tp = check_val(idx, step, &defined)?;
+                let ts = st.check_val(idx, start)?;
+                let te = st.check_val(idx, end)?;
+                let tp = st.check_val(idx, step)?;
                 if ts != vdecl.ty || te != vdecl.ty || tp != vdecl.ty {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
@@ -849,10 +930,13 @@ pub fn validate_module(
                     });
                 }
                 cf_stack.push(ControlFrame::For);
+                st.enter_scope();
                 max_depth = max_depth.max(u16::try_from(cf_stack.len()).unwrap_or(u16::MAX));
             }
             Inst::EndFor => match cf_stack.pop() {
-                Some(ControlFrame::For) => {}
+                Some(ControlFrame::For) => {
+                    st.exit_scope();
+                }
                 _ => {
                     return Err(IrError::UnbalancedControlFlow {
                         inst_index: idx,
@@ -862,25 +946,32 @@ pub fn validate_module(
             },
             Inst::Loop => {
                 cf_stack.push(ControlFrame::Loop);
+                st.enter_scope();
                 max_depth = max_depth.max(u16::try_from(cf_stack.len()).unwrap_or(u16::MAX));
             }
             Inst::BreakIf { cond } => {
-                let cty = check_val(idx, cond, &defined)?;
+                let cty = st.check_val(idx, cond)?;
                 if cty != IrType::Scalar(ScalarType::Bool) {
                     return Err(IrError::TypeMismatch {
                         inst_index: idx,
                         detail: format!("BreakIf condition must be bool, got {cty:?}"),
                     });
                 }
-                if !cf_stack.contains(&ControlFrame::Loop) {
+                let innermost_loop = cf_stack
+                    .iter()
+                    .rev()
+                    .find(|f| matches!(f, ControlFrame::Loop | ControlFrame::For));
+                if !matches!(innermost_loop, Some(ControlFrame::Loop)) {
                     return Err(IrError::UnbalancedControlFlow {
                         inst_index: idx,
-                        detail: "BreakIf outside Loop",
+                        detail: "BreakIf must target an enclosing Loop (not ForRange)",
                     });
                 }
             }
             Inst::EndLoop => match cf_stack.pop() {
-                Some(ControlFrame::Loop) => {}
+                Some(ControlFrame::Loop) => {
+                    st.exit_scope();
+                }
                 _ => {
                     return Err(IrError::UnbalancedControlFlow {
                         inst_index: idx,
@@ -907,7 +998,7 @@ pub fn validate_module(
         max_control_depth: max_depth,
     };
 
-    Ok((caps, metrics, hasher.finish()))
+    Ok((st.caps, metrics, hasher.finish()))
 }
 
 fn hash_inst(h: &mut Hasher128, inst: Inst) {
@@ -955,11 +1046,8 @@ fn hash_inst(h: &mut Hasher128, inst: Inst) {
             binding,
             field,
         } => {
-            h.mix_u64(
-                0x09 | (u64::from(binding.0) << 16)
-                    | (u64::from(field) << 32)
-                    | (u64::from(dst.0) << 48),
-            );
+            h.mix_u64(0x09 | (u64::from(binding.0) << 16) | (u64::from(field) << 32));
+            h.mix_u64(u64::from(dst.0));
         }
         Inst::LoadShared { dst, shared, index } => {
             h.mix_u64(0x0a | (u64::from(shared.0) << 16) | (u64::from(dst.0) << 32));

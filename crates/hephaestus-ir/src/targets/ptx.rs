@@ -121,12 +121,14 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
     }
     w.push_str(")\n{\n");
 
-    // 2. Shared memory declarations
+    // 2. Shared memory declarations (kernel-scoped via `$` separator, which is forbidden
+    //    in IR identifiers, guaranteeing zero PTX keyword or multi-kernel link collisions)
+    let entry = module.entry_point();
     for s in module.shared_arrays() {
         let bytes = s.len.saturating_mul(s.elem_type.byte_size());
         writeln!(
             w,
-            "    .shared .align {} .b8 {}[{bytes}];",
+            "    .shared .align {} .b8 smem${entry}${}[{bytes}];",
             s.elem_type.alignment().max(4),
             module.str(s.name)
         )
@@ -134,9 +136,10 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
     }
 
     // 3. Scratch registers + pointer registers + SSA/local registers
-    w.push_str("    .reg .pred %p_tmp;\n");
+    w.push_str("    .reg .pred %p_tmp, %p_tmp1;\n");
     w.push_str("    .reg .u32 %u_tmp0, %u_tmp1, %u_tmp2;\n");
     w.push_str("    .reg .u64 %rd_addr, %rd_off;\n");
+    w.push_str("    .reg .s64 %rd_soff;\n");
     w.push_str("    .reg .f32 %f_tmp0, %f_tmp1;\n");
     w.push_str("    .reg .f64 %d_tmp0;\n");
 
@@ -167,7 +170,31 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
         .map_err(fmt_err)?;
     }
     for (i, s) in module.shared_arrays().iter().enumerate() {
-        writeln!(w, "    mov.u64 %rd_s{i}, {};", module.str(s.name)).map_err(fmt_err)?;
+        writeln!(
+            w,
+            "    mov.u64 %rd_s{i}, smem${entry}${};",
+            module.str(s.name)
+        )
+        .map_err(fmt_err)?;
+    }
+
+    // 4b. Deterministically zero-initialize all local variable registers
+    for (li, vdecl) in module.vars().iter().enumerate() {
+        let s = require_scalar(vdecl.ty)?;
+        match s {
+            ScalarType::Bool => writeln!(w, "    setp.ne.u32 %p_l{li}, 0, 0;"),
+            ScalarType::I32 => writeln!(w, "    mov.s32 %s_l{li}, 0;"),
+            ScalarType::U32 => writeln!(w, "    mov.u32 %u_l{li}, 0;"),
+            ScalarType::F32 => writeln!(w, "    mov.f32 %f_l{li}, 0f00000000;"),
+            ScalarType::F64 => writeln!(w, "    mov.f64 %d_l{li}, 0d0000000000000000;"),
+            ScalarType::F16 | ScalarType::Bf16 => {
+                return Err(IrError::UnsupportedByTarget {
+                    target: "ptx-7.8",
+                    detail: format!("scalar {s:?} register lowering in baseline PTX emitter"),
+                });
+            }
+        }
+        .map_err(fmt_err)?;
     }
 
     let val_reg = |id: ValueId| -> (&'static str, u32) {
@@ -271,14 +298,24 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 let s = require_scalar(module.value_type(dst))?;
                 let rty = ptx_reg_ty(s)?;
                 let stride = s.byte_size();
+                let idx_s = module.value_type(index).scalar();
                 let (ip, ii) = val_reg(index);
                 let (dp, di) = val_reg(dst);
-                writeln!(
-                    w,
-                    "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_b{}, %rd_off;\n    ld.global{rty} {dp}{di}, [%rd_addr];",
-                    binding.0
-                )
-                .map_err(fmt_err)?;
+                if idx_s.is_signed_int() {
+                    writeln!(
+                        w,
+                        "    mul.wide.s32 %rd_soff, {ip}{ii}, {stride};\n    mov.b64 %rd_off, %rd_soff;\n    add.u64 %rd_addr, %rd_b{}, %rd_off;\n    ld.global{rty} {dp}{di}, [%rd_addr];",
+                        binding.0
+                    )
+                    .map_err(fmt_err)?;
+                } else {
+                    writeln!(
+                        w,
+                        "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_b{}, %rd_off;\n    ld.global{rty} {dp}{di}, [%rd_addr];",
+                        binding.0
+                    )
+                    .map_err(fmt_err)?;
+                }
             }
             Inst::StoreStorage {
                 binding,
@@ -288,14 +325,24 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 let s = require_scalar(module.value_type(value))?;
                 let rty = ptx_reg_ty(s)?;
                 let stride = s.byte_size();
+                let idx_s = module.value_type(index).scalar();
                 let (ip, ii) = val_reg(index);
                 let (vp, vi) = val_reg(value);
-                writeln!(
-                    w,
-                    "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_b{}, %rd_off;\n    st.global{rty} [%rd_addr], {vp}{vi};",
-                    binding.0
-                )
-                .map_err(fmt_err)?;
+                if idx_s.is_signed_int() {
+                    writeln!(
+                        w,
+                        "    mul.wide.s32 %rd_soff, {ip}{ii}, {stride};\n    mov.b64 %rd_off, %rd_soff;\n    add.u64 %rd_addr, %rd_b{}, %rd_off;\n    st.global{rty} [%rd_addr], {vp}{vi};",
+                        binding.0
+                    )
+                    .map_err(fmt_err)?;
+                } else {
+                    writeln!(
+                        w,
+                        "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_b{}, %rd_off;\n    st.global{rty} [%rd_addr], {vp}{vi};",
+                        binding.0
+                    )
+                    .map_err(fmt_err)?;
+                }
             }
             Inst::LoadUniform {
                 dst,
@@ -317,14 +364,24 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 let s = require_scalar(module.value_type(dst))?;
                 let rty = ptx_reg_ty(s)?;
                 let stride = s.byte_size();
+                let idx_s = module.value_type(index).scalar();
                 let (ip, ii) = val_reg(index);
                 let (dp, di) = val_reg(dst);
-                writeln!(
-                    w,
-                    "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_s{}, %rd_off;\n    ld.shared{rty} {dp}{di}, [%rd_addr];",
-                    shared.0
-                )
-                .map_err(fmt_err)?;
+                if idx_s.is_signed_int() {
+                    writeln!(
+                        w,
+                        "    mul.wide.s32 %rd_soff, {ip}{ii}, {stride};\n    mov.b64 %rd_off, %rd_soff;\n    add.u64 %rd_addr, %rd_s{}, %rd_off;\n    ld.shared{rty} {dp}{di}, [%rd_addr];",
+                        shared.0
+                    )
+                    .map_err(fmt_err)?;
+                } else {
+                    writeln!(
+                        w,
+                        "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_s{}, %rd_off;\n    ld.shared{rty} {dp}{di}, [%rd_addr];",
+                        shared.0
+                    )
+                    .map_err(fmt_err)?;
+                }
             }
             Inst::StoreShared {
                 shared,
@@ -334,14 +391,24 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 let s = require_scalar(module.value_type(value))?;
                 let rty = ptx_reg_ty(s)?;
                 let stride = s.byte_size();
+                let idx_s = module.value_type(index).scalar();
                 let (ip, ii) = val_reg(index);
                 let (vp, vi) = val_reg(value);
-                writeln!(
-                    w,
-                    "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_s{}, %rd_off;\n    st.shared{rty} [%rd_addr], {vp}{vi};",
-                    shared.0
-                )
-                .map_err(fmt_err)?;
+                if idx_s.is_signed_int() {
+                    writeln!(
+                        w,
+                        "    mul.wide.s32 %rd_soff, {ip}{ii}, {stride};\n    mov.b64 %rd_off, %rd_soff;\n    add.u64 %rd_addr, %rd_s{}, %rd_off;\n    st.shared{rty} [%rd_addr], {vp}{vi};",
+                        shared.0
+                    )
+                    .map_err(fmt_err)?;
+                } else {
+                    writeln!(
+                        w,
+                        "    mul.wide.u32 %rd_off, {ip}{ii}, {stride};\n    add.u64 %rd_addr, %rd_s{}, %rd_off;\n    st.shared{rty} [%rd_addr], {vp}{vi};",
+                        shared.0
+                    )
+                    .map_err(fmt_err)?;
+                }
             }
             Inst::StoreVar { var, value } => {
                 let s = require_scalar(module.value_type(value))?;
@@ -390,7 +457,22 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                             writeln!(w, "    div{rty} {dp}{di}, {lp}{li}, {rp}{ri};")
                         }
                     }
-                    BinaryOp::Rem => writeln!(w, "    rem{rty} {dp}{di}, {lp}{li}, {rp}{ri};"),
+                    BinaryOp::Rem => {
+                        if s.is_float() {
+                            // PTX `rem` is integer-only; compute IEEE fmod(a, b) = a - trunc(a / b) * b.
+                            let tmp = if s == ScalarType::F64 {
+                                "%d_tmp0"
+                            } else {
+                                "%f_tmp0"
+                            };
+                            writeln!(
+                                w,
+                                "    div.rn{rty} {tmp}, {lp}{li}, {rp}{ri};\n    cvt.rzi{rty}{rty} {tmp}, {tmp};\n    neg{rty} {tmp}, {tmp};\n    fma.rn{rty} {dp}{di}, {tmp}, {rp}{ri}, {lp}{li};"
+                            )
+                        } else {
+                            writeln!(w, "    rem{rty} {dp}{di}, {lp}{li}, {rp}{ri};")
+                        }
+                    }
                     BinaryOp::BitAnd => {
                         writeln!(w, "    and.b32 {dp}{di}, {lp}{li}, {rp}{ri};")
                     }
@@ -398,10 +480,24 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                     BinaryOp::BitXor => {
                         writeln!(w, "    xor.b32 {dp}{di}, {lp}{li}, {rp}{ri};")
                     }
-                    BinaryOp::Shl => writeln!(w, "    shl.b32 {dp}{di}, {lp}{li}, {rp}{ri};"),
+                    BinaryOp::Shl => {
+                        if s.is_signed_int() {
+                            // PTX `shl` requires a `.u32` shift amount operand.
+                            writeln!(
+                                w,
+                                "    mov.b32 %u_tmp0, {rp}{ri};\n    shl.b32 {dp}{di}, {lp}{li}, %u_tmp0;"
+                            )
+                        } else {
+                            writeln!(w, "    shl.b32 {dp}{di}, {lp}{li}, {rp}{ri};")
+                        }
+                    }
                     BinaryOp::Shr => {
                         if s.is_signed_int() {
-                            writeln!(w, "    shr.s32 {dp}{di}, {lp}{li}, {rp}{ri};")
+                            // PTX `shr.s32` requires a `.u32` shift amount operand.
+                            writeln!(
+                                w,
+                                "    mov.b32 %u_tmp0, {rp}{ri};\n    shr.s32 {dp}{di}, {lp}{li}, %u_tmp0;"
+                            )
                         } else {
                             writeln!(w, "    shr.u32 {dp}{di}, {lp}{li}, {rp}{ri};")
                         }
@@ -413,6 +509,26 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
             }
             Inst::Unary { dst, op, src } => {
                 let s = require_scalar(module.value_type(dst))?;
+                if s == ScalarType::F64
+                    && matches!(
+                        op,
+                        UnaryOp::Exp
+                            | UnaryOp::Exp2
+                            | UnaryOp::Ln
+                            | UnaryOp::Log2
+                            | UnaryOp::Sin
+                            | UnaryOp::Cos
+                            | UnaryOp::Tan
+                            | UnaryOp::Tanh
+                    )
+                {
+                    return Err(IrError::UnsupportedByTarget {
+                        target: "ptx-7.8",
+                        detail: format!(
+                            "f64 transcendental {op:?} has no native PTX instruction (requires libdevice)"
+                        ),
+                    });
+                }
                 let rty = ptx_reg_ty(s)?;
                 let (dp, di) = val_reg(dst);
                 let (sp, si) = val_reg(src);
@@ -428,8 +544,8 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                     UnaryOp::Abs => writeln!(w, "    abs{rty} {dp}{di}, {sp}{si};"),
                     UnaryOp::Sqrt => writeln!(w, "    sqrt.rn{rty} {dp}{di}, {sp}{si};"),
                     UnaryOp::Rsqrt => writeln!(w, "    rsqrt.approx{rty} {dp}{di}, {sp}{si};"),
-                    UnaryOp::Exp2 => writeln!(w, "    ex2.approx{rty} {dp}{di}, {sp}{si};"),
-                    UnaryOp::Log2 => writeln!(w, "    lg2.approx{rty} {dp}{di}, {sp}{si};"),
+                    UnaryOp::Exp2 => writeln!(w, "    ex2.approx.f32 {dp}{di}, {sp}{si};"),
+                    UnaryOp::Log2 => writeln!(w, "    lg2.approx.f32 {dp}{di}, {sp}{si};"),
                     UnaryOp::Exp => {
                         // exp(x) = exp2(x * log2(e))
                         writeln!(
@@ -444,8 +560,8 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                             "    lg2.approx.f32 %f_tmp0, {sp}{si};\n    mul.f32 {dp}{di}, %f_tmp0, 0f3F317218;"
                         )
                     }
-                    UnaryOp::Sin => writeln!(w, "    sin.approx{rty} {dp}{di}, {sp}{si};"),
-                    UnaryOp::Cos => writeln!(w, "    cos.approx{rty} {dp}{di}, {sp}{si};"),
+                    UnaryOp::Sin => writeln!(w, "    sin.approx.f32 {dp}{di}, {sp}{si};"),
+                    UnaryOp::Cos => writeln!(w, "    cos.approx.f32 {dp}{di}, {sp}{si};"),
                     UnaryOp::Tan => writeln!(
                         w,
                         "    sin.approx.f32 %f_tmp0, {sp}{si};\n    cos.approx.f32 %f_tmp1, {sp}{si};\n    div.rn.f32 {dp}{di}, %f_tmp0, %f_tmp1;"
@@ -455,10 +571,17 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                     UnaryOp::Ceil => writeln!(w, "    cvt.rpi{rty}{rty} {dp}{di}, {sp}{si};"),
                     UnaryOp::Round => writeln!(w, "    cvt.rni{rty}{rty} {dp}{di}, {sp}{si};"),
                     UnaryOp::Trunc => writeln!(w, "    cvt.rzi{rty}{rty} {dp}{di}, {sp}{si};"),
-                    UnaryOp::Fract => writeln!(
-                        w,
-                        "    cvt.rmi{rty}{rty} %f_tmp0, {sp}{si};\n    sub{rty} {dp}{di}, {sp}{si}, %f_tmp0;"
-                    ),
+                    UnaryOp::Fract => {
+                        let tmp = if s == ScalarType::F64 {
+                            "%d_tmp0"
+                        } else {
+                            "%f_tmp0"
+                        };
+                        writeln!(
+                            w,
+                            "    cvt.rmi{rty}{rty} {tmp}, {sp}{si};\n    sub{rty} {dp}{di}, {sp}{si}, {tmp};"
+                        )
+                    }
                 }
                 .map_err(fmt_err)?;
             }
@@ -492,32 +615,66 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 on_false,
             } => {
                 let s = require_scalar(module.value_type(dst))?;
-                let rty = ptx_reg_ty(s)?;
                 let (dp, di) = val_reg(dst);
                 let (tp, ti) = val_reg(on_true);
                 let (fp, fi) = val_reg(on_false);
-                writeln!(
-                    w,
-                    "    selp{rty} {dp}{di}, {tp}{ti}, {fp}{fi}, %p_v{};",
-                    cond.0
-                )
-                .map_err(fmt_err)?;
+                if s == ScalarType::Bool {
+                    // PTX `selp` does not accept `.pred`; lower via boolean predicate algebra.
+                    writeln!(
+                        w,
+                        "    and.pred %p_tmp, %p_v{}, {tp}{ti};\n    not.pred %p_tmp1, %p_v{};\n    and.pred %p_tmp1, %p_tmp1, {fp}{fi};\n    or.pred {dp}{di}, %p_tmp, %p_tmp1;",
+                        cond.0, cond.0
+                    )
+                    .map_err(fmt_err)?;
+                } else {
+                    let rty = ptx_reg_ty(s)?;
+                    writeln!(
+                        w,
+                        "    selp{rty} {dp}{di}, {tp}{ti}, {fp}{fi}, %p_v{};",
+                        cond.0
+                    )
+                    .map_err(fmt_err)?;
+                }
             }
             Inst::Compare { dst, op, lhs, rhs } => {
                 let s = require_scalar(module.value_type(lhs))?;
-                let rty = ptx_reg_ty(s)?;
-                let cmp = match op {
-                    CompareOp::Eq => "eq",
-                    CompareOp::Ne => "ne",
-                    CompareOp::Lt => "lt",
-                    CompareOp::Le => "le",
-                    CompareOp::Gt => "gt",
-                    CompareOp::Ge => "ge",
-                };
                 let (lp, li) = val_reg(lhs);
                 let (rp, ri) = val_reg(rhs);
-                writeln!(w, "    setp.{cmp}{rty} %p_v{}, {lp}{li}, {rp}{ri};", dst.0)
-                    .map_err(fmt_err)?;
+                if s == ScalarType::Bool {
+                    // PTX `setp` does not accept `.pred`; use predicate XOR (+ NOT for Eq).
+                    match op {
+                        CompareOp::Eq => writeln!(
+                            w,
+                            "    xor.pred %p_tmp, {lp}{li}, {rp}{ri};\n    not.pred %p_v{}, %p_tmp;",
+                            dst.0
+                        )
+                        .map_err(fmt_err)?,
+                        CompareOp::Ne => {
+                            writeln!(w, "    xor.pred %p_v{}, {lp}{li}, {rp}{ri};", dst.0)
+                                .map_err(fmt_err)?;
+                        }
+                        _ => {
+                            return Err(IrError::TypeMismatch {
+                                inst_index: 0,
+                                detail: format!("ordering compare {op:?} on bool in PTX"),
+                            });
+                        }
+                    }
+                } else {
+                    let rty = ptx_reg_ty(s)?;
+                    let cmp = match op {
+                        CompareOp::Eq => "eq",
+                        // IEEE 754 float `!=` is unordered (`neu` returns true when either operand is NaN).
+                        CompareOp::Ne if s.is_float() => "neu",
+                        CompareOp::Ne => "ne",
+                        CompareOp::Lt => "lt",
+                        CompareOp::Le => "le",
+                        CompareOp::Gt => "gt",
+                        CompareOp::Ge => "ge",
+                    };
+                    writeln!(w, "    setp.{cmp}{rty} %p_v{}, {lp}{li}, {rp}{ri};", dst.0)
+                        .map_err(fmt_err)?;
+                }
             }
             Inst::Logical { dst, op, lhs, rhs } => {
                 let opc = match op {
@@ -536,7 +693,15 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 if from == to {
                     writeln!(w, "    mov{to_ty} {dp}{di}, {sp}{si};").map_err(fmt_err)?;
                 } else {
-                    let round = if to.is_float() {
+                    // PTX forbids rounding modifiers on widening float-to-float (`f32 -> f64`)
+                    // and requires `.rn` on int->float and narrowing float->float (`f64 -> f32`).
+                    let round = if to.is_float() && from.is_float() {
+                        if to.byte_size() < from.byte_size() {
+                            ".rn"
+                        } else {
+                            ""
+                        }
+                    } else if to.is_float() {
                         ".rn"
                     } else if from.is_float() {
                         ".rzi"

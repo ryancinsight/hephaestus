@@ -83,7 +83,23 @@ pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
             writeln!(w, "struct _UniformBlock{i} {{").map_err(fmt_err)?;
             for field in module.uniform_fields(BindingId(u16::try_from(i).unwrap_or(0))) {
                 w.push_str("    ");
-                write_msl_type(&mut w, field.ty)?;
+                match field.ty {
+                    IrType::Vec3(
+                        s @ (ScalarType::F32 | ScalarType::I32 | ScalarType::U32 | ScalarType::F16),
+                    ) => {
+                        // MSL `float3` has `sizeof == 16`, whereas std140/WGSL/SPIR-V place a
+                        // following scalar at offset +12. `alignas(align) packed_<T>3` matches
+                        // exact `UniformField::offset` bytes across all targets.
+                        write!(
+                            w,
+                            "alignas({}) packed_{}3",
+                            field.ty.alignment(),
+                            s.msl_token()
+                        )
+                        .map_err(fmt_err)?;
+                    }
+                    _ => write_msl_type(&mut w, field.ty)?,
+                }
                 writeln!(w, " {};", module.str(field.name)).map_err(fmt_err)?;
             }
             w.push_str("};\n\n");
@@ -147,11 +163,13 @@ pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
         writeln!(w, " {}[{}];", module.str(s.name), s.len).map_err(fmt_err)?;
     }
 
-    // 4. Local variables
+    // 4. Local variables (deterministically zero-initialized)
     for (vi, vdecl) in module.vars().iter().enumerate() {
         w.push_str("    ");
         write_msl_type(&mut w, vdecl.ty)?;
-        writeln!(w, " _l{vi};").map_err(fmt_err)?;
+        write!(w, " _l{vi} = ").map_err(fmt_err)?;
+        write_msl_type(&mut w, vdecl.ty)?;
+        w.push_str("(0);\n");
     }
 
     // 5. Flat instruction stream
@@ -164,7 +182,11 @@ pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
             }
             Inst::ConstI32 { dst, val } => {
                 write_indent(&mut w, indent);
-                writeln!(w, "const int _v{} = {val};", dst.0).map_err(fmt_err)?;
+                if val == i32::MIN {
+                    writeln!(w, "const int _v{} = (-2147483647 - 1);", dst.0).map_err(fmt_err)?;
+                } else {
+                    writeln!(w, "const int _v{} = {val};", dst.0).map_err(fmt_err)?;
+                }
             }
             Inst::ConstU32 { dst, val } => {
                 write_indent(&mut w, indent);
@@ -229,9 +251,21 @@ pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 write_indent(&mut w, indent);
                 let bname = module.str(module.bindings()[binding.0 as usize].name);
                 let fname = module.str(module.uniform_fields(binding)[usize::from(field)].name);
+                let dst_ty = module.value_type(dst);
                 w.push_str("const ");
-                write_msl_type(&mut w, module.value_type(dst))?;
-                writeln!(w, " _v{} = {bname}.{fname};", dst.0).map_err(fmt_err)?;
+                write_msl_type(&mut w, dst_ty)?;
+                match dst_ty {
+                    IrType::Vec3(
+                        ScalarType::F32 | ScalarType::I32 | ScalarType::U32 | ScalarType::F16,
+                    ) => {
+                        write!(w, " _v{} = ", dst.0).map_err(fmt_err)?;
+                        write_msl_type(&mut w, dst_ty)?;
+                        writeln!(w, "({bname}.{fname});").map_err(fmt_err)?;
+                    }
+                    _ => {
+                        writeln!(w, " _v{} = {bname}.{fname};", dst.0).map_err(fmt_err)?;
+                    }
+                }
             }
             Inst::LoadShared { dst, shared, index } => {
                 write_indent(&mut w, indent);
