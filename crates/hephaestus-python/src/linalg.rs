@@ -28,6 +28,11 @@ impl PyArray {
             Layout::c_contiguous([m, k]).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let layout_b =
             Layout::c_contiguous([k, n]).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if !self.device.same_device(&other.device) {
+            return Err(PyRuntimeError::new_err(
+                "array operands belong to different devices",
+            ));
+        }
         let dev = self.device.clone();
         let buf_a = self.buffer.clone();
         let buf_b = other.buffer.clone();
@@ -103,6 +108,11 @@ impl PyArray {
             Layout::c_contiguous([len]).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let layout_b =
             Layout::c_contiguous([len]).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if !self.device.same_device(&other.device) {
+            return Err(PyRuntimeError::new_err(
+                "array operands belong to different devices",
+            ));
+        }
         let dev = self.device.clone();
         let buf_a = self.buffer.clone();
         let buf_b = other.buffer.clone();
@@ -231,7 +241,18 @@ impl PyArray {
             Layout::c_contiguous([r1, c1]).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let layout_b =
             Layout::c_contiguous([r2, c2]).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if !self.device.same_device(&other.device) {
+            return Err(PyRuntimeError::new_err(
+                "array operands belong to different devices",
+            ));
+        }
         let dev = self.device.clone();
+        let out_rows = r1
+            .checked_mul(r2)
+            .ok_or_else(|| PyValueError::new_err("kron output row count overflow"))?;
+        let out_cols = c1
+            .checked_mul(c2)
+            .ok_or_else(|| PyValueError::new_err("kron output column count overflow"))?;
         let buf_a = self.buffer.clone();
         let buf_b = other.buffer.clone();
         let out_buf = py
@@ -286,7 +307,7 @@ impl PyArray {
         Ok(Self {
             buffer: out_buf,
             device: self.device.clone(),
-            shape: vec![r1 * r2, c1 * c2],
+            shape: vec![out_rows, out_cols],
         })
     }
 
@@ -309,6 +330,11 @@ impl PyArray {
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let layout_b = Layout::c_contiguous([batch, k, n])
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if !self.device.same_device(&other.device) {
+            return Err(PyRuntimeError::new_err(
+                "array operands belong to different devices",
+            ));
+        }
         let dev = self.device.clone();
         let buf_a = self.buffer.clone();
         let buf_b = other.buffer.clone();

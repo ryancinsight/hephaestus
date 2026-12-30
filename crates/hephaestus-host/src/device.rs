@@ -243,10 +243,18 @@ impl ComputeDevice for HostDevice {
         if Arc::ptr_eq(&src.cells, &dst.cells) {
             return Ok(());
         }
-        let source = src.read();
-        let mut destination = dst.write();
-        Self::require_matching_len(destination.len(), source.len())?;
-        destination.copy_from_slice(&source);
+        let (len_src, len_dst, src_data, mut dst_data);
+        if (Arc::as_ptr(&src.cells) as usize) < (Arc::as_ptr(&dst.cells) as usize) {
+            src_data = src.read();
+            dst_data = dst.write();
+        } else {
+            dst_data = dst.write();
+            src_data = src.read();
+        }
+        len_src = src_data.len();
+        len_dst = dst_data.len();
+        Self::require_matching_len(len_dst, len_src)?;
+        dst_data.copy_from_slice(&src_data);
         Ok(())
     }
 

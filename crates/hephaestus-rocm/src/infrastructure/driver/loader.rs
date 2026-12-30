@@ -110,24 +110,36 @@ impl HipDriver {
         HIP_DRIVER
             .get_or_init(|| {
                 let mut tried = Vec::new();
+                let mut first_error = None;
                 for candidate in hip_candidates() {
                     let name = candidate.to_string_lossy().into_owned();
                     match open_system(&candidate) {
                         Ok(library) => return Self::from_library(library),
                         Err(source) => {
-                            if is_absent(&name, &source) {
+                            let absent = is_absent(&name, &source);
+                            if absent {
                                 tried.push(name);
                             } else {
-                                return Err(LoadError::Library {
-                                    name,
-                                    source,
-                                    absent: false,
-                                });
+                                // Keep probing remaining candidates so localized
+                                // or musl dlopen ENOENT strings on an earlier
+                                // soname do not abort discovery.
+                                tried.push(name.clone());
+                                if first_error.is_none() {
+                                    first_error = Some(LoadError::Library {
+                                        name,
+                                        source,
+                                        absent: false,
+                                    });
+                                }
                             }
                         }
                     }
                 }
-                Err(LoadError::AllAbsent(tried))
+                if let Some(error) = first_error {
+                    Err(error)
+                } else {
+                    Err(LoadError::AllAbsent(tried))
+                }
             })
             .as_ref()
             .map_err(LoadError::report)

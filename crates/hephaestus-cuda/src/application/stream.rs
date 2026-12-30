@@ -222,6 +222,11 @@ impl<'d> CommandStream<'d, CudaDevice> for CudaCommandStream<'d> {
                 device_len: dst.len(),
             });
         }
+        if !src.belongs_to(self.device) || !dst.belongs_to(self.device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA stream copy buffer belongs to a different device context".to_owned(),
+            });
+        }
         let byte_len = byte_len::<T>(src.len())?;
         if byte_len == 0 {
             return Ok(());
@@ -263,6 +268,12 @@ impl<'d> CommandStream<'d, CudaDevice> for CudaCommandStream<'d> {
                 device_len: src.len().min(dst.len()),
             });
         }
+        if !src.belongs_to(self.device) || !dst.belongs_to(self.device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA stream copy_prefix buffer belongs to a different device context"
+                    .to_owned(),
+            });
+        }
         let byte_len = byte_len::<T>(elements)?;
         if byte_len == 0 {
             return Ok(());
@@ -292,6 +303,12 @@ impl<'d> CommandStream<'d, CudaDevice> for CudaCommandStream<'d> {
 
     fn fill_zero<T: Pod>(&mut self, dst: &CudaBuffer<T>) -> Result<()> {
         use hephaestus_core::DeviceBuffer;
+        if !dst.belongs_to(self.device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA stream fill_zero buffer belongs to a different device context"
+                    .to_owned(),
+            });
+        }
         let byte_len = byte_len::<T>(dst.len())?;
         if byte_len == 0 {
             return Ok(());

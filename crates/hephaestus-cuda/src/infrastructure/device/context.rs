@@ -144,7 +144,18 @@ impl CurrentContext {
         // error status, not undefined behavior. Setting a context current
         // does not transfer ownership.
         let status = unsafe { (self.1.context.bind)(self.0) };
-        if status != 0 {
+        if status == 201 {
+            // CUDA_ERROR_INVALID_CONTEXT: the previously current context was
+            // destroyed on another thread. Clear thread-current state instead
+            // of aborting the process.
+            // SAFETY: null legally clears the calling thread's current context.
+            let _ = unsafe { (self.1.context.bind)(core::ptr::null_mut()) };
+            tracing::error!(
+                operation = "cuCtxSetCurrent",
+                status,
+                "previously current CUDA context was destroyed; cleared thread-current context"
+            );
+        } else if status != 0 {
             tracing::error!(
                 operation = "cuCtxSetCurrent",
                 status,

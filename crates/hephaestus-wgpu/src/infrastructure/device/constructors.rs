@@ -421,6 +421,7 @@ impl WgpuDevice {
             .with_required_limits(required_limits)
             .with_vendors(vec![vendor])
             .with_kinds(vec![kind])
+            .with_software_gpus(kind == hephaestus_core::DeviceKind::SoftwareGpu)
             .with_max_devices_per_backend(1);
         let (mut devices, _, notes) = Self::try_enumerate_system_devices(&config, None);
         devices

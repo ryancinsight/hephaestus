@@ -282,7 +282,9 @@ fn is_nvrtc_library(path: &Path) -> std::io::Result<bool> {
             && !lowered.contains("builtins")
             && extension.is_some_and(|value| value.eq_ignore_ascii_case("dll"))
     } else {
-        filename.starts_with("libnvrtc") && (extension == Some("so") || filename.contains(".so."))
+        filename.starts_with("libnvrtc")
+            && !filename.contains("builtins")
+            && (extension == Some("so") || filename.contains(".so."))
     })
 }
 
@@ -384,5 +386,27 @@ mod tests {
         assert_eq!(directories.len(), 1);
         assert_eq!(directories[0].directory, directory);
         assert_eq!(directories[0].source.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn is_nvrtc_library_excludes_builtins_on_unix() {
+        let dir = std::env::temp_dir().join(format!("atlas-nvrtc-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let builtins = dir.join("libnvrtc-builtins.so.12.4");
+        let main_lib = dir.join("libnvrtc.so.12.4");
+        std::fs::write(&builtins, b"").expect("create builtins fixture");
+        std::fs::write(&main_lib, b"").expect("create main fixture");
+
+        assert!(
+            !super::is_nvrtc_library(&builtins).expect("stat builtins"),
+            "libnvrtc-builtins.so must never be selected ahead of libnvrtc.so"
+        );
+        assert!(
+            super::is_nvrtc_library(&main_lib).expect("stat main lib"),
+            "libnvrtc.so must match"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

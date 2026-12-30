@@ -57,6 +57,11 @@ impl CudaDevice {
         })
     }
 
+    /// Report the CUDA backend unavailable in a `cuda`-feature-less build.
+    pub fn try_with_ordinal(_device_ordinal: usize) -> Result<Self> {
+        Self::try_default()
+    }
+
     /// The device topology snapshot captured at acquisition, when available.
     #[must_use]
     #[inline]

@@ -73,6 +73,13 @@ impl<'d> CommandStream<'d, WgpuDevice> for WgpuCommandStream<'d> {
                 device_len: dst.len(),
             });
         }
+        if !src.belongs_to(&self.device.pipeline_cache)
+            || !dst.belongs_to(&self.device.pipeline_cache)
+        {
+            return Err(HephaestusError::DispatchFailed {
+                message: "WGPU stream copy buffer belongs to a different device".to_owned(),
+            });
+        }
         // Copy only the logical copy-aligned prefix so copies between buffers
         // backed by different-sized slab allocations never overrun the shorter slab.
         let copy_bytes = WgpuDevice::padded_size::<T>(src.len())?;
@@ -96,11 +103,23 @@ impl<'d> CommandStream<'d, WgpuDevice> for WgpuCommandStream<'d> {
                 device_len: src.len().min(dst.len()),
             });
         }
+        if !src.belongs_to(&self.device.pipeline_cache)
+            || !dst.belongs_to(&self.device.pipeline_cache)
+        {
+            return Err(HephaestusError::DispatchFailed {
+                message: "WGPU stream copy_prefix buffer belongs to a different device".to_owned(),
+            });
+        }
         let byte_len = WgpuDevice::byte_size::<T>(elements)?;
         self.copy_prefix_bytes(src, dst, byte_len)
     }
 
     fn fill_zero<T: Pod>(&mut self, dst: &WgpuBuffer<T>) -> Result<()> {
+        if !dst.belongs_to(&self.device.pipeline_cache) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "WGPU stream fill_zero buffer belongs to a different device".to_owned(),
+            });
+        }
         // Clear the logical copy-aligned prefix (including any sub-word tail
         // bytes for `F16` / sub-4B scalars) without touching unused slab capacity.
         let clear_bytes = WgpuDevice::padded_size::<T>(dst.len)?;

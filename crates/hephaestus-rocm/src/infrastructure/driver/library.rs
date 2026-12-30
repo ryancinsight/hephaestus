@@ -31,8 +31,16 @@ pub(super) fn open_system(name: &Path) -> Result<Library, libloading::Error> {
             }
         } else {
             // SAFETY: explicit full paths come from ROCM_PATH / HIP_PATH scans
-            // or caller-supplied test fixtures.
-            unsafe { Library::new(name) }
+            // or caller-supplied test fixtures; DLL_LOAD_DIR lets sibling DLLs
+            // such as `amd_comgr*.dll` resolve from the same directory.
+            unsafe {
+                libloading::os::windows::Library::load_with_flags(
+                    name,
+                    libloading::os::windows::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                        | libloading::os::windows::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+                .map(Into::into)
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]

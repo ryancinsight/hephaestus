@@ -29,6 +29,15 @@ pub(crate) enum BackendDevice {
 }
 
 impl BackendDevice {
+    pub(crate) fn same_device(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Wgpu(a), Self::Wgpu(b)) => Arc::ptr_eq(a.device(), b.device()),
+            (Self::Cuda(a), Self::Cuda(b)) => hephaestus_core::DeviceApi::same_device(a, b),
+            (Self::Rocm(a), Self::Rocm(b)) => hephaestus_core::DeviceApi::same_device(a, b),
+            _ => false,
+        }
+    }
+
     pub(crate) fn try_default(backend: Option<&str>) -> PyResult<Self> {
         match backend.unwrap_or("wgpu").to_ascii_lowercase().as_str() {
             "wgpu" => WgpuDevice::try_default("hephaestus-py-device")

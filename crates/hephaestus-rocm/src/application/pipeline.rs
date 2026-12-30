@@ -335,6 +335,11 @@ mod native {
         config: LaunchConfig,
         args: &mut [*mut c_void],
     ) -> hephaestus_core::Result<()> {
+        if !Arc::ptr_eq(&kernel.context, &device.context) {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "ROCm kernel belongs to a different device context".to_owned(),
+            });
+        }
         device.context.set_current()?;
         let driver = device.context.driver();
         // SAFETY: the module entry point belongs to this current HIP context;

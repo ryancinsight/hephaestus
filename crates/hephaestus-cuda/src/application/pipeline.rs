@@ -249,6 +249,11 @@ pub(crate) fn launch_kernel(
     config: LaunchConfig,
     args: &mut [*mut core::ffi::c_void],
 ) -> Result<()> {
+    if !kernel.belongs_to(device.context()) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "CUDA kernel belongs to a different device context".to_owned(),
+        });
+    }
     device.bind()?;
     // SAFETY: this device's context is current on this thread (`bind` above);
     // `kernel.func` is a live function handle whose module the caller keeps

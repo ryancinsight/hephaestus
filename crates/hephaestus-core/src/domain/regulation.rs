@@ -623,11 +623,24 @@ impl DispatchRegulator for AdaptiveDispatchRegulator {
         }
 
         // Launch-overhead gating: avoid dispatching tiny workloads onto
-        // high-overhead accelerators when a lower-overhead capable device exists.
+        // high-overhead accelerators when a lower-overhead non-Critical device exists.
         let meets_min_work =
             |idx: usize| spec.total_items >= devices[idx].dispatch.min_efficient_work_items;
-        let has_efficient = capable.iter().any(|&i| meets_min_work(i));
-        let min_overhead = capable
+        let non_critical: Vec<usize> = capable
+            .iter()
+            .copied()
+            .filter(|&i| {
+                memory.domain_pressure(devices[i].memory.locality.memory_domain)
+                    != MemoryPressure::Critical
+            })
+            .collect();
+        let has_efficient = non_critical.iter().any(|&i| meets_min_work(i));
+        let participating: Vec<usize> = non_critical
+            .iter()
+            .copied()
+            .filter(|&i| !has_efficient || meets_min_work(i))
+            .collect();
+        let min_overhead = participating
             .iter()
             .map(|&i| devices[i].dispatch.launch_overhead)
             .min();
@@ -635,11 +648,11 @@ impl DispatchRegulator for AdaptiveDispatchRegulator {
         let telemetry_guard = self.read_telemetry();
         let kind_code = spec.kind.code();
 
-        // Compute a dimensionless normalization factor so measured items/sec
-        // shares the same units and scale as `base_weights`.
+        // Compute a dimensionless normalization factor across participating
+        // devices so measured items/sec shares the same scale as `base_weights`.
         let mut sum_base = 0.0_f64;
         let mut sum_ewma = 0.0_f64;
-        for &idx in &capable {
+        for &idx in &participating {
             if let Some(state) = telemetry_guard.get(&(idx, kind_code))
                 && state.samples > 0
                 && state.ewma_items_per_sec.is_finite()
@@ -663,11 +676,8 @@ impl DispatchRegulator for AdaptiveDispatchRegulator {
         let mut weights = vec![0_u64; devices.len()];
         let mut any_nonzero = false;
 
-        for &idx in &capable {
+        for &idx in &participating {
             let profile = &devices[idx];
-            if has_efficient && !meets_min_work(idx) {
-                continue;
-            }
             let mut factor = match memory.domain_pressure(profile.memory.locality.memory_domain) {
                 MemoryPressure::Normal => 1.0,
                 MemoryPressure::Elevated => 0.75,
@@ -742,10 +752,12 @@ impl DispatchRegulator for AdaptiveDispatchRegulator {
         // pressure or latency gating, fall back minimally to the lowest-overhead
         // capable device so work still makes progress.
         if !any_nonzero {
-            let fallback = capable
-                .iter()
-                .copied()
-                .min_by_key(|&i| devices[i].dispatch.launch_overhead);
+            let fallback = capable.iter().copied().min_by_key(|&i| {
+                (
+                    memory.domain_pressure(devices[i].memory.locality.memory_domain),
+                    devices[i].dispatch.launch_overhead,
+                )
+            });
             if let Some(idx) = fallback {
                 weights[idx] = 1;
             }
@@ -1117,5 +1129,61 @@ mod tests {
             lat_cpu > normal_cpu,
             "latency-sensitive dispatch should favor lower-overhead CPU ({lat_cpu} vs {normal_cpu})"
         );
+    }
+
+    #[test]
+    fn adaptive_regulator_sheds_critical_low_threshold_device_to_normal_gpu() {
+        let mut cpu_profile = mock_profile(
+            "host",
+            DeviceVendor::HostCpu,
+            DeviceKind::Cpu,
+            None,
+            Some(100_000),
+        );
+        cpu_profile.dispatch.min_efficient_work_items = 1;
+        cpu_profile.dispatch.launch_overhead = crate::LaunchOverhead::DirectCpu;
+        let mut gpu_profile = mock_profile(
+            "cuda",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:01:00.0"),
+            Some(100_000),
+        );
+        gpu_profile.dispatch.min_efficient_work_items = 4096;
+        gpu_profile.dispatch.launch_overhead = crate::LaunchOverhead::DriverQueued;
+
+        let mem = SystemMemoryRegulator::new();
+        mem.register_domain(
+            cpu_profile.memory.locality.memory_domain,
+            MemoryDomainPolicy {
+                soft_limit_bytes: 100,
+                hard_limit_bytes: 100,
+            },
+        );
+        mem.register_domain(
+            gpu_profile.memory.locality.memory_domain,
+            MemoryDomainPolicy {
+                soft_limit_bytes: 1_000_000,
+                hard_limit_bytes: 1_000_000,
+            },
+        );
+        let _full = mem
+            .admit_allocation(
+                cpu_profile.memory.locality.memory_domain,
+                themis::MemoryTier::Dram,
+                100,
+            )
+            .expect("fill cpu domain to critical");
+        assert_eq!(
+            mem.domain_pressure(cpu_profile.memory.locality.memory_domain),
+            MemoryPressure::Critical
+        );
+
+        let reg = AdaptiveDispatchRegulator::new();
+        let spec = WorkloadSpec::new(WorkloadKind::GeneralCompute, PrecisionSet::F32, 100);
+        let slices = reg.plan_dispatch(&[gpu_profile, cpu_profile], &[1000, 100], &mem, &spec);
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].device_index, 0);
+        assert_eq!(slices[0].range, 0..100);
     }
 }

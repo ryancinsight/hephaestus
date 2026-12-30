@@ -17,6 +17,10 @@ impl CudaDevice {
         self.context.driver
     }
 
+    pub(crate) fn context(&self) -> &Arc<CudaContext> {
+        &self.context
+    }
+
     pub(crate) fn same_context(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.context, &other.context)
     }

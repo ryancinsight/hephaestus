@@ -7,6 +7,11 @@ use pyo3::prelude::*;
 impl PyArray {
     pub(crate) fn __add__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(other_arr) = other.extract::<PyRef<'_, PyArray>>() {
+            if !self.device.same_device(&other_arr.device) {
+                return Err(PyRuntimeError::new_err(
+                    "array operands belong to different devices",
+                ));
+            }
             if self.shape != other_arr.shape {
                 return Err(PyValueError::new_err(format!(
                     "shape mismatch: {:?} vs {:?}",
@@ -46,6 +51,11 @@ impl PyArray {
 
     pub(crate) fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(other_arr) = other.extract::<PyRef<'_, PyArray>>() {
+            if !self.device.same_device(&other_arr.device) {
+                return Err(PyRuntimeError::new_err(
+                    "array operands belong to different devices",
+                ));
+            }
             if self.shape != other_arr.shape {
                 return Err(PyValueError::new_err(format!(
                     "shape mismatch: {:?} vs {:?}",
@@ -101,6 +111,11 @@ impl PyArray {
 
     pub(crate) fn __mul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(other_arr) = other.extract::<PyRef<'_, PyArray>>() {
+            if !self.device.same_device(&other_arr.device) {
+                return Err(PyRuntimeError::new_err(
+                    "array operands belong to different devices",
+                ));
+            }
             if self.shape != other_arr.shape {
                 return Err(PyValueError::new_err(format!(
                     "shape mismatch: {:?} vs {:?}",
@@ -140,6 +155,11 @@ impl PyArray {
 
     pub(crate) fn __truediv__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(other_arr) = other.extract::<PyRef<'_, PyArray>>() {
+            if !self.device.same_device(&other_arr.device) {
+                return Err(PyRuntimeError::new_err(
+                    "array operands belong to different devices",
+                ));
+            }
             if self.shape != other_arr.shape {
                 return Err(PyValueError::new_err(format!(
                     "shape mismatch: {:?} vs {:?}",
@@ -203,6 +223,11 @@ impl PyArray {
             return Err(PyTypeError::new_err("pow() with a modulo is not supported"));
         }
         if let Ok(other_arr) = other.extract::<PyRef<'_, PyArray>>() {
+            if !self.device.same_device(&other_arr.device) {
+                return Err(PyRuntimeError::new_err(
+                    "array operands belong to different devices",
+                ));
+            }
             if self.shape != other_arr.shape {
                 return Err(PyValueError::new_err(format!(
                     "shape mismatch: {:?} vs {:?}",
