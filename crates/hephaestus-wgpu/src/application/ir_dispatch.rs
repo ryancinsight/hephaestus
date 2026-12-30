@@ -626,4 +626,140 @@ mod tests {
             naga_us / ir_us.max(1e-6)
         );
     }
+
+    #[test]
+    fn edge_cases_pass_naga_spv_and_wgsl_validators_and_live_gpu() {
+        use hephaestus_ir::{BinaryOp, Inst, TypedValue, ValueId};
+
+        // 1. i32 shifts + i32::MIN + bool equality + f32 remainder + dead nested If with Else
+        let mut b = ComputeBuilder::new("edge_case_ops", WorkgroupSize::new_1d(32));
+        let dst_i = b.storage_buffer::<i32>("dst_i", 0, 0, BufferAccess::ReadWrite);
+        let dst_f = b.storage_buffer::<f32>("dst_f", 0, 1, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let thirty_two = b.const_u32(32);
+        let oob = b.compare(CompareOp::Ge, gid, thirty_two);
+        let never = b.const_bool(false);
+        b.if_else(
+            oob,
+            |b| {
+                b.ret();
+                // Dead nested If after Return must not corrupt outer Else in SPIR-V
+                b.if_then(never, |b| {
+                    let _ = b.const_u32(999);
+                });
+            },
+            |b| {
+                let min_i = b.const_i32(i32::MIN);
+                let two_i = b.const_i32(2);
+                let shifted = b.binary(BinaryOp::Shr, min_i, two_i); // -536870912
+                let shl = b.binary(BinaryOp::Shl, two_i, two_i); // 8
+                let sum_i = b.add(shifted, shl); // -536870904
+                let t = b.const_bool(true);
+                let eq_b = b.compare(CompareOp::Eq, t, t);
+                let chosen_i = b.select(eq_b, sum_i, min_i);
+                b.store_storage(dst_i, gid, chosen_i);
+
+                let a_f = b.const_f32(7.5);
+                let b_f = b.const_f32(2.0);
+                let rem_f = b.binary(BinaryOp::Rem, a_f, b_f); // 1.5
+                b.store_storage(dst_f, gid, rem_f);
+            },
+        );
+        let edge_mod = b.build().unwrap();
+
+        // 2. Vector Select (Vec2<f32>) in SPIR-V 1.3 + WGSL (uses splatted vec2<bool> in SPIR-V 1.3)
+        let mut vb = ComputeBuilder::new("vec2_select", WorkgroupSize::new_1d(32));
+        let vdst = vb.storage_buffer_ty(
+            "dst",
+            0,
+            0,
+            IrType::Vec2(ScalarType::F32),
+            BufferAccess::ReadWrite,
+        );
+        let vgid = vb.builtin(BuiltinId::GlobalIdX);
+        let z = vb.const_f32(0.0);
+        let o = vb.const_f32(1.0);
+        let v1 = vb.vec_construct(IrType::Vec2(ScalarType::F32), &[z.raw(), o.raw()]);
+        let v2 = vb.vec_construct(IrType::Vec2(ScalarType::F32), &[o.raw(), z.raw()]);
+        let c = vb.const_bool(true);
+        let vsel = vb.select_raw(c.raw(), v1, v2);
+        vb.store_storage_raw(vdst, vgid.raw(), vsel);
+        let vec_sel_mod = vb.build().unwrap();
+
+        // 3. BreakIf inside If inside Loop (strict SPIR-V OpSelectionMerge + WGSL)
+        let mut lb = ComputeBuilder::new("break_in_if_in_loop", WorkgroupSize::new_1d(32));
+        let c1 = lb.const_bool(true);
+        let c2 = lb.const_bool(true);
+        lb.loop_block(|b| {
+            b.if_then(c1, |b| {
+                b.break_if(c2);
+            });
+        });
+        let loop_mod = lb.build().unwrap();
+
+        let mut ws = EmitWorkspace::new();
+        let mut validator = ::naga::valid::Validator::new(
+            ::naga::valid::ValidationFlags::all(),
+            ::naga::valid::Capabilities::all(),
+        );
+        let spv_opts = ::naga::front::spv::Options {
+            adjust_coordinate_space: false,
+            strict_capabilities: true,
+            block_ctx_dump_prefix: None,
+        };
+
+        for kernel in [&edge_mod, &vec_sel_mod, &loop_mod] {
+            // Validate SPIR-V 1.3 through independent naga spv-in + validator
+            let words = SpirvTarget::emit(kernel, &mut ws).unwrap();
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let spv_nm =
+                ::naga::front::spv::parse_u8_slice(&bytes, &spv_opts).unwrap_or_else(|e| {
+                    panic!("naga spv-in rejected '{}': {e:?}", kernel.entry_point())
+                });
+            validator.reset();
+            validator.validate(&spv_nm).unwrap_or_else(|e| {
+                panic!(
+                    "naga SPV validator rejected '{}': {e:?}",
+                    kernel.entry_point()
+                )
+            });
+
+            // Validate WGSL through independent naga wgsl-in + validator
+            let wgsl = WgslIrTarget::emit(kernel, &mut ws).unwrap();
+            let wgsl_nm = ::naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|e| {
+                panic!(
+                    "naga wgsl-in rejected '{}': {e:?}\n{wgsl}",
+                    kernel.entry_point()
+                )
+            });
+            validator.reset();
+            validator.validate(&wgsl_nm).unwrap_or_else(|e| {
+                panic!(
+                    "naga WGSL validator rejected '{}': {e:?}\n{wgsl}",
+                    kernel.entry_point()
+                )
+            });
+        }
+
+        // Execute `edge_mod` live on GPU to verify i32::MIN, signed Shr/Shl, bool Eq, f32 Rem, dead nested If
+        if let Ok(device) = WgpuDevice::try_default("hephaestus-ir-edge-live") {
+            let mut compiler = WgpuIrCompiler::new();
+            let pipe = compiler.compile(&device, &edge_mod).unwrap();
+            let buf_i = device.alloc_zeroed::<i32>(32).unwrap();
+            let buf_f = device.alloc_zeroed::<f32>(32).unwrap();
+            pipe.dispatch_sync(&device, &[buf_i.raw(), buf_f.raw()], [1, 1, 1])
+                .unwrap();
+            let got_i = device.download_owned(&buf_i).unwrap();
+            let got_f = device.download_owned(&buf_f).unwrap();
+            let expected_i = (i32::MIN >> 2) + (2 << 2);
+            for (idx, (&gi, &gf)) in got_i.iter().zip(&got_f).enumerate() {
+                assert_eq!(gi, expected_i, "edge_case_ops i32 mismatch at {idx}");
+                assert!(
+                    (gf - 1.5).abs() < 1e-6,
+                    "edge_case_ops f32 rem mismatch at {idx}: got {gf}"
+                );
+            }
+        }
+        let _ = (Inst::Return, TypedValue::<f32>::from_raw(ValueId(0)));
+    }
 }

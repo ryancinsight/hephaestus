@@ -176,7 +176,11 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
             }
             Inst::ConstI32 { dst, val } => {
                 write_indent(&mut w, indent);
-                writeln!(w, "const int _v{} = {val};", dst.0).map_err(fmt_err)?;
+                if val == i32::MIN {
+                    writeln!(w, "const int _v{} = (-2147483647 - 1);", dst.0).map_err(fmt_err)?;
+                } else {
+                    writeln!(w, "const int _v{} = {val};", dst.0).map_err(fmt_err)?;
+                }
             }
             Inst::ConstU32 { dst, val } => {
                 write_indent(&mut w, indent);
@@ -191,7 +195,24 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
             Inst::ConstF64 { dst, bits } => {
                 write_indent(&mut w, indent);
                 let v = f64::from_bits(bits);
-                writeln!(w, "const double _v{} = {v:?};", dst.0).map_err(fmt_err)?;
+                if !v.is_finite() {
+                    let lo = bits as u32;
+                    let hi = (bits >> 32) as u32;
+                    writeln!(
+                        w,
+                        "const double _v{} = asdouble(0x{lo:08x}u, 0x{hi:08x}u);",
+                        dst.0
+                    )
+                    .map_err(fmt_err)?;
+                } else if v == 0.0 {
+                    if bits == 0x8000_0000_0000_0000 {
+                        writeln!(w, "const double _v{} = -0.0;", dst.0).map_err(fmt_err)?;
+                    } else {
+                        writeln!(w, "const double _v{} = 0.0;", dst.0).map_err(fmt_err)?;
+                    }
+                } else {
+                    writeln!(w, "const double _v{} = {v:?};", dst.0).map_err(fmt_err)?;
+                }
             }
             Inst::Builtin { dst, builtin } => {
                 write_indent(&mut w, indent);
@@ -308,8 +329,30 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                 }
             }
             Inst::Unary { dst, op, src } => {
-                write_indent(&mut w, indent);
                 let sty = module.value_type(src);
+                if sty.scalar() == ScalarType::F64
+                    && matches!(
+                        op,
+                        UnaryOp::Sqrt
+                            | UnaryOp::Rsqrt
+                            | UnaryOp::Exp
+                            | UnaryOp::Exp2
+                            | UnaryOp::Ln
+                            | UnaryOp::Log2
+                            | UnaryOp::Sin
+                            | UnaryOp::Cos
+                            | UnaryOp::Tan
+                            | UnaryOp::Tanh
+                    )
+                {
+                    return Err(IrError::UnsupportedByTarget {
+                        target: "hlsl-sm6.0",
+                        detail: format!(
+                            "f64 transcendental/root intrinsic {op:?} is not supported natively in HLSL SM 6.0"
+                        ),
+                    });
+                }
+                write_indent(&mut w, indent);
                 w.push_str("const ");
                 write_hlsl_type(&mut w, sty)?;
                 match op {

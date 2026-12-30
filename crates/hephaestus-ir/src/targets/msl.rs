@@ -164,7 +164,11 @@ pub fn emit_msl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
             }
             Inst::ConstI32 { dst, val } => {
                 write_indent(&mut w, indent);
-                writeln!(w, "const int _v{} = {val};", dst.0).map_err(fmt_err)?;
+                if val == i32::MIN {
+                    writeln!(w, "const int _v{} = (-2147483647 - 1);", dst.0).map_err(fmt_err)?;
+                } else {
+                    writeln!(w, "const int _v{} = {val};", dst.0).map_err(fmt_err)?;
+                }
             }
             Inst::ConstU32 { dst, val } => {
                 write_indent(&mut w, indent);

@@ -72,6 +72,8 @@ const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_S_REM: u16 = 138;
 const OP_F_REM: u16 = 140;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
 const OP_LOGICAL_AND: u16 = 167;
 const OP_LOGICAL_NOT: u16 = 168;
@@ -709,16 +711,31 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     let mut val_ids = vec![0u32; module.value_count()];
     let mut cf_stack: Vec<SpvControl> = Vec::with_capacity(8);
     let mut block_terminated = false;
+    let mut dead_depth: usize = 0;
 
     for &inst in module.instructions() {
         // After an early Return inside a structured block, skip dead instructions
-        // until the next control-flow delimiter re-opens a reachable block.
-        let is_cf_delim = matches!(
-            inst,
-            Inst::Else | Inst::EndIf | Inst::EndFor | Inst::EndLoop
-        );
-        if block_terminated && !is_cf_delim {
-            continue;
+        // while tracking nested control-flow depth so inner EndIf/EndFor/EndLoop
+        // never pop live outer frames from `cf_stack`.
+        if block_terminated {
+            match inst {
+                Inst::If { .. } | Inst::ForRange { .. } | Inst::Loop => {
+                    dead_depth += 1;
+                    continue;
+                }
+                Inst::Else => {
+                    if dead_depth > 0 {
+                        continue;
+                    }
+                }
+                Inst::EndIf | Inst::EndFor | Inst::EndLoop => {
+                    if dead_depth > 0 {
+                        dead_depth -= 1;
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
         }
 
         match inst {
@@ -1066,7 +1083,28 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 on_true,
                 on_false,
             } => {
-                let spv_ty = em.ir_ty(module.value_type(dst))?;
+                let dst_ir_ty = module.value_type(dst);
+                let spv_ty = em.ir_ty(dst_ir_ty)?;
+                let cond_id = if dst_ir_ty.lanes() > 1 {
+                    // SPIR-V 1.3 requires OpSelect's Condition to be a boolean vector
+                    // matching the lane width of vector Object 1 / Object 2.
+                    let lanes = usize::from(dst_ir_ty.lanes());
+                    let bvec_ir_ty = IrType::from_lanes(ScalarType::Bool, dst_ir_ty.lanes())
+                        .unwrap_or(IrType::Scalar(ScalarType::Bool));
+                    let bvec_spv_ty = em.ir_ty(bvec_ir_ty)?;
+                    let splat_id = em.fresh_id();
+                    let c = val_ids[cond.0 as usize];
+                    let mut ops = [0u32; 6];
+                    ops[0] = bvec_spv_ty;
+                    ops[1] = splat_id;
+                    for lane in 0..lanes {
+                        ops[2 + lane] = c;
+                    }
+                    encode_op(em.sec_body, OP_COMPOSITE_CONSTRUCT, &ops[..2 + lanes]);
+                    splat_id
+                } else {
+                    val_ids[cond.0 as usize]
+                };
                 let res_id = em.fresh_id();
                 encode_op(
                     em.sec_body,
@@ -1074,7 +1112,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                     &[
                         spv_ty,
                         res_id,
-                        val_ids[cond.0 as usize],
+                        cond_id,
                         val_ids[on_true.0 as usize],
                         val_ids[on_false.0 as usize],
                     ],
@@ -1084,23 +1122,36 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
             Inst::Compare { dst, op, lhs, rhs } => {
                 let bool_ty = em.scalar_ty(ScalarType::Bool)?;
                 let s = module.value_type(lhs).scalar();
-                let opc = match (s.is_float(), s.is_signed_int(), op) {
-                    (true, _, CompareOp::Eq) => OP_F_ORD_EQUAL,
-                    (true, _, CompareOp::Ne) => OP_F_UNORD_NOT_EQUAL,
-                    (true, _, CompareOp::Lt) => OP_F_ORD_LESS_THAN,
-                    (true, _, CompareOp::Le) => OP_F_ORD_LESS_THAN_EQUAL,
-                    (true, _, CompareOp::Gt) => OP_F_ORD_GREATER_THAN,
-                    (true, _, CompareOp::Ge) => OP_F_ORD_GREATER_THAN_EQUAL,
-                    (false, _, CompareOp::Eq) => OP_I_EQUAL,
-                    (false, _, CompareOp::Ne) => OP_I_NOT_EQUAL,
-                    (false, true, CompareOp::Lt) => OP_S_LESS_THAN,
-                    (false, true, CompareOp::Le) => OP_S_LESS_THAN_EQUAL,
-                    (false, true, CompareOp::Gt) => OP_S_GREATER_THAN,
-                    (false, true, CompareOp::Ge) => OP_S_GREATER_THAN_EQUAL,
-                    (false, false, CompareOp::Lt) => OP_U_LESS_THAN,
-                    (false, false, CompareOp::Le) => OP_U_LESS_THAN_EQUAL,
-                    (false, false, CompareOp::Gt) => OP_U_GREATER_THAN,
-                    (false, false, CompareOp::Ge) => OP_U_GREATER_THAN_EQUAL,
+                let opc = if s == ScalarType::Bool {
+                    match op {
+                        CompareOp::Eq => OP_LOGICAL_EQUAL,
+                        CompareOp::Ne => OP_LOGICAL_NOT_EQUAL,
+                        _ => {
+                            return Err(IrError::TypeMismatch {
+                                inst_index: 0,
+                                detail: format!("ordering compare {op:?} on bool in SPIR-V"),
+                            });
+                        }
+                    }
+                } else {
+                    match (s.is_float(), s.is_signed_int(), op) {
+                        (true, _, CompareOp::Eq) => OP_F_ORD_EQUAL,
+                        (true, _, CompareOp::Ne) => OP_F_UNORD_NOT_EQUAL,
+                        (true, _, CompareOp::Lt) => OP_F_ORD_LESS_THAN,
+                        (true, _, CompareOp::Le) => OP_F_ORD_LESS_THAN_EQUAL,
+                        (true, _, CompareOp::Gt) => OP_F_ORD_GREATER_THAN,
+                        (true, _, CompareOp::Ge) => OP_F_ORD_GREATER_THAN_EQUAL,
+                        (false, _, CompareOp::Eq) => OP_I_EQUAL,
+                        (false, _, CompareOp::Ne) => OP_I_NOT_EQUAL,
+                        (false, true, CompareOp::Lt) => OP_S_LESS_THAN,
+                        (false, true, CompareOp::Le) => OP_S_LESS_THAN_EQUAL,
+                        (false, true, CompareOp::Gt) => OP_S_GREATER_THAN,
+                        (false, true, CompareOp::Ge) => OP_S_GREATER_THAN_EQUAL,
+                        (false, false, CompareOp::Lt) => OP_U_LESS_THAN,
+                        (false, false, CompareOp::Le) => OP_U_LESS_THAN_EQUAL,
+                        (false, false, CompareOp::Gt) => OP_U_GREATER_THAN,
+                        (false, false, CompareOp::Ge) => OP_U_GREATER_THAN_EQUAL,
+                    }
                 };
                 let res_id = em.fresh_id();
                 encode_op(
@@ -1161,14 +1212,16 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 }
             }
             Inst::Bitcast { dst, src, to } => {
-                let dst_ty = em.scalar_ty(to)?;
-                let res_id = em.fresh_id();
-                encode_op(
-                    em.sec_body,
-                    OP_BITCAST,
-                    &[dst_ty, res_id, val_ids[src.0 as usize]],
-                );
-                val_ids[dst.0 as usize] = res_id;
+                let from = module.value_type(src).scalar();
+                let src_id = val_ids[src.0 as usize];
+                if from == to {
+                    val_ids[dst.0 as usize] = src_id;
+                } else {
+                    let dst_ty = em.scalar_ty(to)?;
+                    let res_id = em.fresh_id();
+                    encode_op(em.sec_body, OP_BITCAST, &[dst_ty, res_id, src_id]);
+                    val_ids[dst.0 as usize] = res_id;
+                }
             }
             Inst::VecConstruct { dst, ty, elems } => {
                 let dst_ty = em.ir_ty(ty)?;
@@ -1352,6 +1405,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 });
                 if let Some(merge_label) = target_merge {
                     let after_label = em.fresh_id();
+                    encode_op(em.sec_body, OP_SELECTION_MERGE, &[after_label, 0]);
                     encode_op(
                         em.sec_body,
                         OP_BRANCH_CONDITIONAL,
@@ -1587,6 +1641,8 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
             | OP_U_MOD
             | OP_S_REM
             | OP_F_REM
+            | OP_LOGICAL_EQUAL
+            | OP_LOGICAL_NOT_EQUAL
             | OP_LOGICAL_OR
             | OP_LOGICAL_AND
             | OP_LOGICAL_NOT

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.51.6] - 2026-12-30
+
+`hephaestus-ir` 0.1.1, `hephaestus-wgpu` 0.51.6, `hephaestus-metal` 0.51.6.
+
+### Fixed
+
+- [patch] ir (`validate`): enforce lexical SSA scope dominance across `If`/`Else`/`ForRange`/`Loop` blocks; reject non-host-shareable `bool` in storage/uniform/shared declarations, ordering comparisons on `bool`, `Bitcast` involving `bool`, empty uniform structs, duplicate binding/shared/field identifiers, reserved codegen symbol collisions, and `BreakIf` nested inside `ForRange` inside `Loop`; fix `LoadUniform` `dst` bit truncation in `IrModuleHash`.
+- [patch] ir (`targets/spirv`): emit `OpLogicalEqual`/`OpLogicalNotEqual` for `bool` equality, splat scalar `bool` conditions into `vecN<bool>` for vector `OpSelect` (SPIR-V 1.3 §3.32.16), emit `OpSelectionMerge` before `BreakIf` conditional branch (SPIR-V 1.3 §2.11.1), pass through same-type `Bitcast`, and track nested dead control-flow depth after `Return` so `cf_stack` never desynchronizes.
+- [patch] ir (`targets/wgsl`, `msl`, `hlsl`): cast `i32` shift counts to `u32`/`vecN<u32>` in WGSL (`Shl`/`Shr`), emit `(-2147483647i - 1i)` / `(-2147483647 - 1)` for `i32::MIN`, reject unsupported `f64` cleanly in WGSL instead of emitting invalid `enable f64;`, emit `asdouble` for non-finite `f64` constants in HLSL, and reject unsupported `f64` transcendentals in HLSL SM 6.0.
+- [patch] ir (`targets/ptx`): fix 7 PTX 7.8 ISA violations — signed `i32` storage/shared indexing (`mul.wide.s32` + `mov.b64`), float `BinaryOp::Rem` (`fmod` via `div.rn`/`cvt.rzi`/`neg`/`fma.rn`), `i32` shift count `.u32` register coercion, predicate `Select` via boolean logic (no `selp.pred`), predicate `Compare` via `xor.pred`/`not.pred` (no `setp.*.pred`), unordered float `Ne` (`setp.neu`), exact widening `cvt.f64.f32` (no `.rn`), `f64` `Fract` scratch register (`%d_tmp0`), and explicit `UnsupportedByTarget` for `f64` transcendentals.
+- [patch] ir (`ir`, `tests`): add `ComputeBuilder::select_raw` for untyped/vector select and add live Apple Metal 2.3 (`Metal.framework`) compilation fallback when offline `xcrun metal` CLI is unavailable.
+- [patch] wgpu (`ir_dispatch`): add independent `naga` SPIR-V/WGSL validation and live GPU execution regression tests for `i32::MIN`, signed shifts, `bool` equality, `f32` remainder, vector `Select`, `BreakIf` inside `If` inside `Loop`, and dead nested `If` with `Else`.
+
 ## [0.51.5] - 2026-12-30
 
 `hephaestus-ir` 0.1.0, `hephaestus-wgpu` 0.51.5, `hephaestus-metal` 0.51.5.

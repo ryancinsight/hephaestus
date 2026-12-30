@@ -276,22 +276,31 @@ mod tests {
 
     #[test]
     fn target_capability_errors_are_explicit() {
-        // f64 kernel works on SPIR-V / WGSL / HLSL / PTX, explicitly rejected on MSL 2.3
+        // f64 arithmetic works on SPIR-V / HLSL / PTX, explicitly rejected on WGSL and MSL 2.3
         let mut b = ComputeBuilder::new("f64_scale", WorkgroupSize::new_1d(32));
         let buf = b.storage_buffer::<f64>("buf", 0, 0, BufferAccess::ReadWrite);
         let gid = b.builtin(BuiltinId::GlobalIdX);
         let two = b.const_f64(2.0);
         let v = b.load_storage::<f64>(buf, gid);
         let r = b.mul(v, two);
-        b.store_storage(buf, gid, r);
+        let fr = b.unary(UnaryOp::Fract, r);
+        b.store_storage(buf, gid, fr);
         let m = b.build().unwrap();
         assert!(m.capabilities().uses_f64());
 
         let mut ws = EmitWorkspace::new();
         assert!(SpirvTarget::emit(&m, &mut ws).is_ok());
-        assert!(WgslIrTarget::emit(&m, &mut ws).is_ok());
         assert!(HlslTarget::emit(&m, &mut ws).is_ok());
-        assert!(PtxTarget::emit(&m, &mut ws).is_ok());
+        let ptx = PtxTarget::emit(&m, &mut ws).unwrap();
+        assert!(ptx.contains("cvt.rmi.f64.f64 %d_tmp0"));
+        assert!(!ptx.contains("cvt.rmi.f64.f64 %f_tmp0"));
+        assert!(matches!(
+            WgslIrTarget::emit(&m, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "wgsl-ir",
+                ..
+            })
+        ));
         assert!(matches!(
             MslTarget::emit(&m, &mut ws),
             Err(IrError::UnsupportedByTarget {
@@ -299,6 +308,199 @@ mod tests {
                 ..
             })
         ));
+
+        // f64 transcendentals are explicitly rejected by PTX and HLSL rather than emitting invalid ops
+        let mut b2 = ComputeBuilder::new("f64_exp", WorkgroupSize::new_1d(32));
+        let buf2 = b2.storage_buffer::<f64>("buf", 0, 0, BufferAccess::ReadWrite);
+        let gid2 = b2.builtin(BuiltinId::GlobalIdX);
+        let v2 = b2.load_storage::<f64>(buf2, gid2);
+        let e2 = b2.unary(UnaryOp::Exp, v2);
+        b2.store_storage(buf2, gid2, e2);
+        let m2 = b2.build().unwrap();
+        assert!(SpirvTarget::emit(&m2, &mut ws).is_ok());
+        assert!(matches!(
+            PtxTarget::emit(&m2, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "ptx-7.8",
+                ..
+            })
+        ));
+        assert!(matches!(
+            HlslTarget::emit(&m2, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "hlsl-sm6.0",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn validator_enforces_ssa_scope_dominance_and_host_shareable_contracts() {
+        // 1. Value defined inside If cannot escape past EndIf
+        let mut b = ComputeBuilder::new("escape_if", WorkgroupSize::new_1d(32));
+        let dst = b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let c = b.const_bool(true);
+        let mut leaked = ValueId(0);
+        b.if_then(c, |b| {
+            leaked = b.const_f32(1.0).raw();
+        });
+        b.store_storage_raw(dst, gid.raw(), leaked);
+        assert!(matches!(b.build(), Err(IrError::InvalidValueRef { .. })));
+
+        // 2. Value defined inside Then branch cannot be used in Else branch
+        let mut b = ComputeBuilder::new("escape_then_to_else", WorkgroupSize::new_1d(32));
+        let dst = b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let c = b.const_bool(true);
+        let leaked = core::cell::Cell::new(ValueId(0));
+        b.if_else(
+            c,
+            |b| {
+                leaked.set(b.const_f32(1.0).raw());
+            },
+            |b| {
+                b.store_storage_raw(dst, gid.raw(), leaked.get());
+            },
+        );
+        assert!(matches!(b.build(), Err(IrError::InvalidValueRef { .. })));
+
+        // 3. Value defined inside ForRange cannot escape past EndFor
+        let mut b = ComputeBuilder::new("escape_for", WorkgroupSize::new_1d(32));
+        let dst = b.storage_buffer::<u32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let z = b.const_u32(0);
+        let n = b.const_u32(4);
+        let one = b.const_u32(1);
+        let mut leaked = ValueId(0);
+        b.for_range(z, n, one, |_b, iv| {
+            leaked = iv.raw();
+        });
+        b.store_storage_raw(dst, gid.raw(), leaked);
+        assert!(matches!(b.build(), Err(IrError::InvalidValueRef { .. })));
+
+        // 4. Non-host-shareable bool rejected in storage, uniform, and shared memory
+        let mut b = ComputeBuilder::new("bool_buf", WorkgroupSize::new_1d(32));
+        let _ = b.storage_buffer::<bool>("flags", 0, 0, BufferAccess::ReadWrite);
+        assert!(matches!(b.build(), Err(IrError::TypeMismatch { .. })));
+
+        let mut b = ComputeBuilder::new("bool_uni", WorkgroupSize::new_1d(32));
+        let _ = b.uniform_buffer("u", 0, 0, &[("flag", IrType::Scalar(ScalarType::Bool))]);
+        assert!(matches!(b.build(), Err(IrError::TypeMismatch { .. })));
+
+        let mut b = ComputeBuilder::new("bool_smem", WorkgroupSize::new_1d(32));
+        let _ = b.shared_array::<bool>("s", 32);
+        assert!(matches!(b.build(), Err(IrError::TypeMismatch { .. })));
+
+        // 5. Ordering compare on bool rejected; bitcast involving bool rejected
+        let mut b = ComputeBuilder::new("bool_lt", WorkgroupSize::new_1d(32));
+        let t = b.const_bool(true);
+        let f = b.const_bool(false);
+        let _ = b.compare(CompareOp::Lt, t, f);
+        assert!(matches!(b.build(), Err(IrError::TypeMismatch { .. })));
+
+        let mut b = ComputeBuilder::new("bool_bitcast", WorkgroupSize::new_1d(32));
+        let t = b.const_bool(true);
+        let _ = b.bitcast::<bool, u32>(t);
+        assert!(matches!(b.build(), Err(IrError::TypeMismatch { .. })));
+
+        // 6. Duplicate binding name, empty uniform block, reserved identifier rejected
+        let mut b = ComputeBuilder::new("dup_names", WorkgroupSize::new_1d(32));
+        let _ = b.storage_buffer::<f32>("buf", 0, 0, BufferAccess::ReadOnly);
+        let _ = b.storage_buffer::<f32>("buf", 0, 1, BufferAccess::ReadWrite);
+        assert!(matches!(b.build(), Err(IrError::InvalidIdentifier { .. })));
+
+        let mut b = ComputeBuilder::new("empty_uni", WorkgroupSize::new_1d(32));
+        let _ = b.uniform_buffer("u", 0, 0, &[]);
+        assert!(matches!(b.build(), Err(IrError::InvalidResourceRef { .. })));
+
+        let mut b = ComputeBuilder::new("reserved_ident", WorkgroupSize::new_1d(32));
+        let _ = b.storage_buffer::<f32>("_gid", 0, 0, BufferAccess::ReadOnly);
+        assert!(matches!(b.build(), Err(IrError::InvalidIdentifier { .. })));
+
+        // 7. BreakIf inside ForRange nested inside Loop rejected (prevents cross-target divergence)
+        let mut b = ComputeBuilder::new("break_in_for", WorkgroupSize::new_1d(32));
+        let z = b.const_u32(0);
+        let n = b.const_u32(4);
+        let one = b.const_u32(1);
+        let c = b.const_bool(true);
+        b.loop_block(|b| {
+            b.for_range(z, n, one, |b, _| {
+                b.break_if(c);
+            });
+            b.break_if(c);
+        });
+        assert!(matches!(
+            b.build(),
+            Err(IrError::UnbalancedControlFlow { .. })
+        ));
+    }
+
+    #[test]
+    fn target_isa_edge_cases_lower_accurately() {
+        let mut b = ComputeBuilder::new("isa_edges", WorkgroupSize::new_1d(32));
+        let src = b.storage_buffer::<f32>("src", 0, 0, BufferAccess::ReadOnly);
+        let dst = b.storage_buffer::<f32>("dst", 0, 1, BufferAccess::ReadWrite);
+        let dst_i = b.storage_buffer::<i32>("dst_i", 0, 2, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let idx_i = b.cast::<u32, i32>(gid);
+        let x = b.load_storage_raw(src, idx_i.raw());
+        let three = b.const_f32(3.0);
+        let rem = b.binary_raw(BinaryOp::Rem, x, three.raw());
+        let ne_f = b.compare_raw(CompareOp::Ne, x, three.raw());
+        let t = b.const_bool(true);
+        let eq_b = b.compare(CompareOp::Eq, TypedValue::<bool>::from_raw(ne_f), t);
+        let sel_b = b.select(eq_b, t, TypedValue::<bool>::from_raw(ne_f));
+        let min_i = b.const_i32(i32::MIN);
+        let two_i = b.const_i32(2);
+        let shl_i = b.binary(BinaryOp::Shl, min_i, two_i);
+        let shr_i = b.binary(BinaryOp::Shr, shl_i, two_i);
+        let out_i = b.select(sel_b, shr_i, min_i);
+        b.store_storage_raw(dst, idx_i.raw(), rem);
+        b.store_storage(dst_i, gid, out_i);
+        let m = b.build().unwrap();
+
+        let mut ws = EmitWorkspace::new();
+        let spv = SpirvTarget::emit(&m, &mut ws).unwrap();
+        verify_spirv_binary(spv).unwrap();
+
+        let wgsl = WgslIrTarget::emit(&m, &mut ws).unwrap();
+        assert!(wgsl.contains("(-2147483647i - 1i)"));
+        assert!(wgsl.contains("<< u32("));
+        assert!(wgsl.contains(">> u32("));
+
+        let msl = MslTarget::emit(&m, &mut ws).unwrap();
+        assert!(msl.contains("(-2147483647 - 1)"));
+
+        let hlsl = HlslTarget::emit(&m, &mut ws).unwrap();
+        assert!(hlsl.contains("(-2147483647 - 1)"));
+        assert!(hlsl.contains("fmod("));
+
+        let ptx = PtxTarget::emit(&m, &mut ws).unwrap();
+        assert!(ptx.contains("mul.wide.s32 %rd_soff"));
+        assert!(!ptx.contains("mul.wide.u32 %rd_off, %s_v"));
+        assert!(!ptx.contains("rem.f32"));
+        assert!(!ptx.contains("selp.pred"));
+        assert!(!ptx.contains("setp.eq.pred"));
+        assert!(ptx.contains("setp.neu.f32"));
+        assert!(ptx.contains("xor.pred"));
+        assert!(ptx.contains("shl.b32"));
+        assert!(ptx.contains("shr.s32"));
+
+        // Widening f32 -> f64 must NOT emit `.rn` in PTX; HLSL NaN must emit `asdouble`
+        let mut b64 = ComputeBuilder::new("f64_cast_nan", WorkgroupSize::new_1d(32));
+        let f_in = b64.const_f32(1.5);
+        let d_up = b64.cast::<f32, f64>(f_in);
+        let _f_dn = b64.cast::<f64, f32>(d_up);
+        let _nan64 = b64.const_f64(f64::NAN);
+        let m64 = b64.build().unwrap();
+        let ptx64 = PtxTarget::emit(&m64, &mut ws).unwrap();
+        assert!(ptx64.contains("cvt.f64.f32 "));
+        assert!(!ptx64.contains("cvt.rn.f64.f32"));
+        assert!(ptx64.contains("cvt.rn.f32.f64 "));
+        let hlsl64 = HlslTarget::emit(&m64, &mut ws).unwrap();
+        assert!(hlsl64.contains("asdouble("));
+        assert!(!hlsl64.contains("= NaN;"));
     }
 
     #[test]
@@ -340,25 +542,87 @@ mod tests {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
 
-        let metal_ok = Command::new("xcrun")
+        let xcrun_metal_ok = Command::new("xcrun")
             .args(["metal", "--version"])
             .output()
             .is_ok_and(|o| o.status.success());
-        if !metal_ok {
-            return;
+
+        // Fallback to Apple's live Metal.framework compiler (`MTLDevice::newLibraryWithSource`)
+        // when the offline `xcrun metal` CLI toolchain component is not installed.
+        let runtime_checker = if xcrun_metal_ok {
+            None
+        } else {
+            let tmp = std::env::temp_dir();
+            let src_path = tmp.join(format!("hephaestus_ir_msl_check_{}.m", std::process::id()));
+            let bin_path = tmp.join(format!("hephaestus_ir_msl_check_{}", std::process::id()));
+            let objc_src = r#"
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+int main(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { return 2; }
+        NSData *data = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
+        NSString *msl = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion2_3;
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:msl options:opts error:&err];
+        if (!lib) {
+            fprintf(stderr, "%s\n", [[err localizedDescription] UTF8String]);
+            return 1;
         }
+        return 0;
+    }
+}
+"#;
+            let compiled = std::fs::write(&src_path, objc_src).is_ok()
+                && Command::new("clang")
+                    .args([
+                        "-fobjc-arc",
+                        "-framework",
+                        "Foundation",
+                        "-framework",
+                        "Metal",
+                    ])
+                    .arg(&src_path)
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+            let _ = std::fs::remove_file(&src_path);
+            if compiled {
+                Some(bin_path)
+            } else {
+                let _ = std::fs::remove_file(&bin_path);
+                return;
+            }
+        };
+
+        let mut edge_b = ComputeBuilder::new("msl_edge_ops", WorkgroupSize::new_1d(32));
+        let dst_i = edge_b.storage_buffer::<i32>("dst_i", 0, 0, BufferAccess::ReadWrite);
+        let gid = edge_b.builtin(BuiltinId::GlobalIdX);
+        let min_i = edge_b.const_i32(i32::MIN);
+        let two = edge_b.const_i32(2);
+        let sh = edge_b.binary(BinaryOp::Shr, min_i, two);
+        edge_b.store_storage(dst_i, gid, sh);
+        let edge_mod = edge_b.build().unwrap();
 
         let kernels = [
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
             build_workgroup_reduce_sum_f32_kernel(64).unwrap(),
             build_box_filter_2d_f32_kernel(8, 8).unwrap(),
+            edge_mod,
         ];
         let mut ws = EmitWorkspace::new();
         for kernel in &kernels {
             let msl = MslTarget::emit(kernel, &mut ws).unwrap();
-            let mut child = Command::new("xcrun")
-                .args([
+            let mut cmd = if let Some(ref checker) = runtime_checker {
+                Command::new(checker)
+            } else {
+                let mut c = Command::new("xcrun");
+                c.args([
                     "metal",
                     "-std=macos-metal2.3",
                     "-c",
@@ -367,7 +631,10 @@ mod tests {
                     "-",
                     "-o",
                     "/dev/null",
-                ])
+                ]);
+                c
+            };
+            let mut child = cmd
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -380,12 +647,19 @@ mod tests {
                 .write_all(msl.as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
+            if out.status.code() == Some(2) {
+                // Headless macOS VM without a Metal device
+                break;
+            }
             assert!(
                 out.status.success(),
-                "xcrun metal failed for '{}':\n{}\n--- MSL ---\n{msl}",
+                "Apple Metal MSL 2.3 compilation failed for '{}':\n{}\n--- MSL ---\n{msl}",
                 kernel.entry_point(),
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+        if let Some(ref checker) = runtime_checker {
+            let _ = std::fs::remove_file(checker);
         }
     }
 }

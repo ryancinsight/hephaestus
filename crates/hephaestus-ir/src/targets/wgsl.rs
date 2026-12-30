@@ -61,26 +61,21 @@ fn write_f32_lit(w: &mut AlignedTextWriter<'_>, bits: u32) -> Result<()> {
     }
 }
 
-fn write_f64_lit(w: &mut AlignedTextWriter<'_>, bits: u64) -> Result<()> {
-    let v = f64::from_bits(bits);
-    if !v.is_finite() {
-        return Err(IrError::UnsupportedByTarget {
-            target: "wgsl-ir",
-            detail: "non-finite f64 literal in WGSL".to_owned(),
-        });
-    }
-    write!(w, "{v:?}").map_err(fmt_err)
-}
-
 /// Emit `module` directly to WGSL inside `ws.text_out`, returning a zero-copy `&str`.
 ///
 /// # Errors
-/// Returns [`IrError`] if `module` uses a scalar unsupported by WGSL (such as `bf16`).
+/// Returns [`IrError`] if `module` uses a scalar unsupported by standard WGSL (such as `bf16` or `f64`).
 pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result<&'a str> {
     if module.capabilities().uses_bf16() {
         return Err(IrError::UnsupportedByTarget {
             target: "wgsl-ir",
             detail: "bf16 is not supported in WGSL".to_owned(),
+        });
+    }
+    if module.capabilities().uses_f64() {
+        return Err(IrError::UnsupportedByTarget {
+            target: "wgsl-ir",
+            detail: "f64 is not supported in standard WGSL".to_owned(),
         });
     }
 
@@ -89,9 +84,6 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
 
     if module.capabilities().uses_f16() {
         w.push_str("enable f16;\n");
-    }
-    if module.capabilities().uses_f64() {
-        w.push_str("enable f64;\n");
     }
 
     // 1. Uniform structs & bindings
@@ -189,7 +181,11 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
             }
             Inst::ConstI32 { dst, val } => {
                 write_indent(&mut w, indent);
-                writeln!(w, "let _v{}: i32 = {val}i;", dst.0).map_err(fmt_err)?;
+                if val == i32::MIN {
+                    writeln!(w, "let _v{}: i32 = (-2147483647i - 1i);", dst.0).map_err(fmt_err)?;
+                } else {
+                    writeln!(w, "let _v{}: i32 = {val}i;", dst.0).map_err(fmt_err)?;
+                }
             }
             Inst::ConstU32 { dst, val } => {
                 write_indent(&mut w, indent);
@@ -201,11 +197,11 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                 write_f32_lit(&mut w, bits)?;
                 w.push_str(";\n");
             }
-            Inst::ConstF64 { dst, bits } => {
-                write_indent(&mut w, indent);
-                write!(w, "let _v{}: f64 = ", dst.0).map_err(fmt_err)?;
-                write_f64_lit(&mut w, bits)?;
-                w.push_str(";\n");
+            Inst::ConstF64 { .. } => {
+                return Err(IrError::UnsupportedByTarget {
+                    target: "wgsl-ir",
+                    detail: "f64 constant is not supported in standard WGSL".to_owned(),
+                });
             }
             Inst::Builtin { dst, builtin } => {
                 write_indent(&mut w, indent);
@@ -278,6 +274,7 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
             }
             Inst::Binary { dst, op, lhs, rhs } => {
                 write_indent(&mut w, indent);
+                let ty = module.value_type(dst);
                 match op {
                     BinaryOp::Min => {
                         writeln!(w, "let _v{} = min(_v{}, _v{});", dst.0, lhs.0, rhs.0)
@@ -286,6 +283,15 @@ pub fn emit_wgsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                     BinaryOp::Max => {
                         writeln!(w, "let _v{} = max(_v{}, _v{});", dst.0, lhs.0, rhs.0)
                             .map_err(fmt_err)?;
+                    }
+                    BinaryOp::Shl | BinaryOp::Shr if ty.scalar() == ScalarType::I32 => {
+                        // WGSL requires unsigned shift counts (`u32` / `vecN<u32>`) even for `i32` LHS.
+                        let sym = if op == BinaryOp::Shl { "<<" } else { ">>" };
+                        let u_ty = IrType::from_lanes(ScalarType::U32, ty.lanes())
+                            .unwrap_or(IrType::Scalar(ScalarType::U32));
+                        write!(w, "let _v{} = (_v{} {sym} ", dst.0, lhs.0).map_err(fmt_err)?;
+                        write_wgsl_type(&mut w, u_ty)?;
+                        writeln!(w, "(_v{}));", rhs.0).map_err(fmt_err)?;
                     }
                     _ => {
                         let sym = match op {
