@@ -1057,7 +1057,8 @@ int main(void) {
         let hlsl16 = HlslTarget::emit(&m16, &mut ws).unwrap();
         assert!(hlsl16.contains("float16_t _UniformBlock0_a : packoffset(c0);"));
         assert!(hlsl16.contains("float16_t _UniformBlock0_b : packoffset(c0.y);"));
-        assert!(hlsl16.contains("float16_t3 _UniformBlock0_c : packoffset(c0.z);"));
+        assert!(hlsl16.contains("uint _UniformBlock0_c_0 : packoffset(c0.z);"));
+        assert!(hlsl16.contains("uint _UniformBlock0_c_1 : packoffset(c0.w);"));
         assert!(hlsl16.contains("float16_t _UniformBlock0_d : packoffset(c1);"));
 
         // f64 Vec3 storage (32B stride) and mixed (f32, f64) uniform packoffset

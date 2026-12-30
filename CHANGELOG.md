@@ -7,6 +7,7 @@
 ### Fixed
 
 - [patch] ir (`targets/spirv.rs`): emit `OpLoopMerge` immediately before `OpBranchConditional` in `Inst::ForRange` (SPIR-V 1.3 §2.11.1), caught by Khronos `spirv-val --target-env vulkan1.1`.
+- [patch] ir (`targets/hlsl.rs`): pack `f16` vector uniform fields whose `packoffset` component index + lane count exceeds 4 (e.g. `float16_t3` at `c0.z`) into 32-bit `uint` slots unpacked bit-exactly via `asfloat16((uint16_t)...)`, fixing the error caught by Microsoft Windows SDK `dxc.exe` (`cs_6_2 -enable-16bit-types`).
 
 ### Added
 
