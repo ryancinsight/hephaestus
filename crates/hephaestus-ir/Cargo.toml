@@ -1,0 +1,25 @@
+[package]
+name = "hephaestus-ir"
+version = "0.1.0"
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Compute-only typed SSA IR over mnemosyne-arena and DialectScalar emitting SPIR-V 1.3, Metal MSL 2.3, DX12 HLSL SM 6.0, NVIDIA PTX 7.8, and WGSL directly with zero naga or GPU driver dependencies."
+readme = "README.md"
+keywords = ["gpu", "compute", "spirv", "shader", "compiler"]
+categories.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+hephaestus-core = { workspace = true }
+eunomia = { workspace = true }
+mnemosyne-arena = { workspace = true }
+moirai-sync = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

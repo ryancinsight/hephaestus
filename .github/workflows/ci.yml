@@ -127,7 +127,7 @@ jobs:
       # Only the packages no other workflow runs. The device packages' tests
       # belong to the runners that have the hardware.
       - name: Host-side tests
-        run: cargo nextest run --locked -p hephaestus-core -p hephaestus-host -p hephaestus-compute
+        run: cargo nextest run --locked -p hephaestus-core -p hephaestus-ir -p hephaestus-host -p hephaestus-compute
 
       # Default Cargo builds embed Python; extension-only linking is selected
       # by Maturin for wheel builds. Doctests therefore cover every workspace crate.

@@ -4,6 +4,7 @@ members = [
     "crates/hephaestus",
     "crates/hephaestus-conformance", "crates/hephaestus-host",
     "crates/hephaestus-core",
+    "crates/hephaestus-ir",
     "crates/hephaestus-wgpu",
     "crates/hephaestus-cuda",
     "crates/hephaestus-rocm",
@@ -27,10 +28,11 @@ categories = ["science", "hardware-support"]
 # â”€â”€ Local Workspace Crates â”€â”€
 hephaestus-conformance = { path = "crates/hephaestus-conformance" }
 hephaestus-core = { version = "0.53.2", path = "crates/hephaestus-core" }
-hephaestus-wgpu = { version = "0.51.4", path = "crates/hephaestus-wgpu" }
+hephaestus-ir = { version = "0.1.0", path = "crates/hephaestus-ir" }
+hephaestus-wgpu = { version = "0.51.5", path = "crates/hephaestus-wgpu" }
 hephaestus-cuda = { version = "0.51.2", path = "crates/hephaestus-cuda", default-features = false }
 hephaestus-rocm = { version = "0.51.2", path = "crates/hephaestus-rocm", default-features = false }
-hephaestus-metal = { version = "0.51.4", path = "crates/hephaestus-metal" }
+hephaestus-metal = { version = "0.51.5", path = "crates/hephaestus-metal" }
 
 # â”€â”€ GPU â”€â”€
 # Hephaestus owns the Atlas WGPU ABI; consumers pin this exact major.
@@ -83,6 +85,7 @@ leto-ops = { version = "0.63.0", default-features = false, features = ["std", "m
 # until they move, so the graph carries one Mnemosyne Memory.
 moirai-executor = { version = "0.12.1", default-features = false }
 moirai-sync = { version = "0.12.0" }
+mnemosyne-arena = { version = "0.13.0", default-features = false, features = ["std"] }
 # â”€â”€ Python FFI â”€â”€
 # Rust tests embed Python; Maturin >= 1.9.4 selects extension-only linking
 # through PYO3_BUILD_EXTENSION_MODULE for wheel builds.

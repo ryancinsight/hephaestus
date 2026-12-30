@@ -58,6 +58,7 @@ pub use application::gather_seam::{WgpuGatherOps, gather_into};
 pub use application::index_put_seam::{WgpuIndexPutOps, index_put_into};
 pub use application::index_select_seam::{WgpuIndexSelectOps, index_select_into};
 pub use application::interpolation_seam::WgpuInterpolationOps;
+pub use application::ir_dispatch::{WgpuIrCompiler, WgpuIrPipeline};
 #[cfg(feature = "decomposition")]
 pub use application::linalg::MatrixDecompose;
 pub use application::linalg::{
@@ -158,6 +159,7 @@ pub use application::window::{
     PreparedPoolingBackward, PreparedPoolingForward, PreparedSlidingWindowFold,
     PreparedSlidingWindowUnfold, WgpuPoolingOps, WgpuSlidingWindowOps, WgpuWindowScalar,
 };
+pub use hephaestus_ir as ir;
 pub use wgpu;
 
 pub use infrastructure::bind_group_cache::BindGroupCacheStats;
