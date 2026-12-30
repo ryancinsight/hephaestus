@@ -232,6 +232,7 @@ impl SystemDevice {
     }
 
     fn same_device(&self, other: &Self) -> bool {
+        #[allow(unreachable_patterns)]
         match (self, other) {
             #[cfg(feature = "wgpu")]
             (Self::Wgpu(a), Self::Wgpu(b)) => std::sync::Arc::ptr_eq(a.device(), b.device()),
@@ -1527,7 +1528,7 @@ fn probe_host(_config: &SystemDiscoveryConfig, _out: &mut Vec<SystemDevice>) -> 
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
 const fn permissive_limits() -> DeviceLimits {
     DeviceLimits {
         max_buffer_size: 0,
