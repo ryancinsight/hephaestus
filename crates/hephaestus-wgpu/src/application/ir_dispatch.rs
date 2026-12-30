@@ -870,4 +870,108 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn f16_uniform_layout_matches_compute_builder_in_naga_wgsl_and_spirv() {
+        let mut b = ComputeBuilder::new("f16_uniform_parity", WorkgroupSize::new_1d(32));
+        let dst = b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let u = b.uniform_buffer(
+            "u",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F16)),
+                ("b", IrType::Scalar(ScalarType::F16)),
+                ("c", IrType::Vec3(ScalarType::F16)),
+                ("d", IrType::Scalar(ScalarType::F16)),
+            ],
+        );
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let vh = b.alloc_var_ty(IrType::Scalar(ScalarType::F16));
+        let vh3 = b.alloc_var_ty(IrType::Vec3(ScalarType::F16));
+        let zh = b.load_var_raw(vh);
+        let zh3 = b.load_var_raw(vh3);
+        let zh3_y = b.vec_extract(zh3, 1);
+        let ua = b.load_uniform_raw(u, 0);
+        let ub = b.load_uniform_raw(u, 1);
+        let uc = b.load_uniform_raw(u, 2);
+        let ud = b.load_uniform_raw(u, 3);
+        let uc_z = b.vec_extract(uc, 2);
+        let fa = b.cast_raw(ua, ScalarType::F32);
+        let fb = b.cast_raw(ub, ScalarType::F32);
+        let fc = b.cast_raw(uc_z, ScalarType::F32);
+        let fd = b.cast_raw(ud, ScalarType::F32);
+        let fzh = b.cast_raw(zh, ScalarType::F32);
+        let fzh3 = b.cast_raw(zh3_y, ScalarType::F32);
+        let s0 = b.binary_raw(hephaestus_ir::BinaryOp::Add, fa, fb);
+        let s1 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s0, fc);
+        let s2 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s1, fd);
+        let s3 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s2, fzh);
+        let s4 = b.binary_raw(hephaestus_ir::BinaryOp::Add, s3, fzh3);
+        b.store_storage_raw(dst, gid.raw(), s4);
+        let module = b.build().unwrap();
+
+        let expected_offsets: Vec<u32> =
+            module.uniform_fields(u).iter().map(|f| f.offset).collect();
+        assert_eq!(expected_offsets, vec![0, 4, 8, 16]);
+
+        let mut ws = EmitWorkspace::new();
+        let mut validator = ::naga::valid::Validator::new(
+            ::naga::valid::ValidationFlags::all(),
+            ::naga::valid::Capabilities::all(),
+        );
+        let spv_opts = ::naga::front::spv::Options {
+            adjust_coordinate_space: false,
+            strict_capabilities: true,
+            block_ctx_dump_prefix: None,
+        };
+
+        // 1. Validate SPIR-V 1.3 and verify exact member offsets
+        let words = SpirvTarget::emit(&module, &mut ws).unwrap();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let spv_nm = ::naga::front::spv::parse_u8_slice(&bytes, &spv_opts).unwrap_or_else(|e| {
+            panic!("naga spv-in rejected f16 uniform kernel: {e:?}");
+        });
+        validator.validate(&spv_nm).unwrap_or_else(|e| {
+            panic!("naga SPV validator rejected f16 uniform kernel: {e:?}");
+        });
+        let spv_offsets: Vec<u32> = spv_nm
+            .types
+            .iter()
+            .find_map(|(_, ty)| match &ty.inner {
+                ::naga::TypeInner::Struct { members, .. } if members.len() == 4 => {
+                    Some(members.iter().map(|m| m.offset).collect())
+                }
+                _ => None,
+            })
+            .expect("SPIR-V uniform struct with 4 members");
+        assert_eq!(
+            spv_offsets, expected_offsets,
+            "SPIR-V f16 uniform offsets mismatch"
+        );
+
+        // 2. Validate WGSL and verify exact member offsets match ComputeBuilder & SPIR-V
+        let wgsl = WgslIrTarget::emit(&module, &mut ws).unwrap();
+        let wgsl_nm = ::naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|e| {
+            panic!("naga wgsl-in rejected f16 uniform kernel: {e:?}\n{wgsl}");
+        });
+        validator.reset();
+        validator.validate(&wgsl_nm).unwrap_or_else(|e| {
+            panic!("naga WGSL validator rejected f16 uniform kernel: {e:?}\n{wgsl}");
+        });
+        let wgsl_offsets: Vec<u32> = wgsl_nm
+            .types
+            .iter()
+            .find_map(|(_, ty)| match &ty.inner {
+                ::naga::TypeInner::Struct { members, .. } if members.len() == 4 => {
+                    Some(members.iter().map(|m| m.offset).collect())
+                }
+                _ => None,
+            })
+            .expect("WGSL uniform struct with 4 members");
+        assert_eq!(
+            wgsl_offsets, expected_offsets,
+            "WGSL f16 uniform offsets mismatch\n--- WGSL ---\n{wgsl}"
+        );
+    }
 }
