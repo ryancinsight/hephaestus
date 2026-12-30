@@ -61,6 +61,11 @@ where
     T: DialectScalar<HipC> + Pod + OpIdentity<Op> + IdentityToken<Op, HipC>,
 {
     validate_reduction_width(width)?;
+    if !input.belongs_to(device) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "reduction input buffer belongs to a different ROCm device".to_string(),
+        });
+    }
 
     if input.is_empty() {
         return device.upload(&[T::IDENTITY]);

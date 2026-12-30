@@ -32,8 +32,27 @@ fn arg_reduce_into<T: Pod + PartialOrd>(
         validate_arg_reduce_shape(axis, input.layout.shape(), output.layout.shape())?;
     let other = 1 - axis;
 
+    if input.buffer.aliases(output.buffer) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "arg_reduce output buffer must not alias the input buffer".to_string(),
+        });
+    }
+    if output.layout.has_zero_stride_aliasing() {
+        return Err(HephaestusError::DispatchFailed {
+            message: "arg_reduce output layout must not contain zero-stride aliasing".to_string(),
+        });
+    }
+
     let in_cells = input.buffer.read();
     let mut out_cells = output.buffer.write();
+    input
+        .layout
+        .validate_storage_len(in_cells.len())
+        .map_err(map_leto_error)?;
+    output
+        .layout
+        .validate_storage_len(out_cells.len())
+        .map_err(map_leto_error)?;
     for lane in 0..lanes {
         let mut coord = [0usize; 2];
         coord[other] = lane;
@@ -82,5 +101,48 @@ where
         output: StridedView<'_, HostBuffer<u32>, 2>,
     ) -> Result<()> {
         arg_reduce_into(input, axis, output, |best, candidate| candidate < best)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostArgReduceOps;
+    use crate::HostDevice;
+    use hephaestus_core::{ArgReduceOps, ComputeDevice, StridedView};
+    use leto::Layout;
+
+    #[test]
+    fn arg_reduce_rejects_alias_and_short_output_without_deadlock_or_poison() {
+        let dev = HostDevice::new();
+        let buf = dev.upload(&[1u32, 2]).expect("upload");
+        let in_layout = Layout::c_contiguous([1, 2]).expect("in layout");
+        let out_layout = Layout::c_contiguous([1, 1]).expect("out layout");
+
+        let err = HostArgReduceOps
+            .argmax_axis_into(
+                &dev,
+                StridedView::new(&buf, &in_layout),
+                1,
+                StridedView::new(&buf, &out_layout),
+            )
+            .expect_err("aliased input/output must fail without self-deadlock");
+        assert!(matches!(
+            err,
+            hephaestus_core::HephaestusError::DispatchFailed { .. }
+        ));
+
+        let short_out = dev.alloc_zeroed::<u32>(0).expect("empty out");
+        assert!(
+            HostArgReduceOps
+                .argmax_axis_into(
+                    &dev,
+                    StridedView::new(&buf, &in_layout),
+                    1,
+                    StridedView::new(&short_out, &out_layout),
+                )
+                .is_err()
+        );
+        // Buffer lock must remain unpoisoned and readable.
+        assert_eq!(dev.download_owned(&buf).expect("download"), vec![1, 2]);
     }
 }

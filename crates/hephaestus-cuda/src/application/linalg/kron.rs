@@ -77,6 +77,14 @@ pub fn kron_into<T>(
 where
     T: DialectScalar<CudaC> + Pod,
 {
+    if !lhs.buffer.belongs_to(device)
+        || !rhs.buffer.belongs_to(device)
+        || !out.buffer.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "kron operand or output buffer belongs to a different CUDA device".to_string(),
+        });
+    }
     let [lhs_rows, lhs_cols] = lhs.layout.shape();
     let [rhs_rows, rhs_cols] = rhs.layout.shape();
     let expected_rows =
@@ -184,6 +192,11 @@ pub fn kron<T>(
 where
     T: DialectScalar<CudaC> + Pod,
 {
+    if !lhs.buffer.belongs_to(device) || !rhs.buffer.belongs_to(device) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "kron operand buffer belongs to a different CUDA device".to_string(),
+        });
+    }
     let [lhs_rows, lhs_cols] = lhs.layout.shape();
     let [rhs_rows, rhs_cols] = rhs.layout.shape();
     let expected_rows =

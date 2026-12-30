@@ -310,7 +310,7 @@ mod tests {
             })
         ));
 
-        // f64 transcendentals are explicitly rejected by PTX and HLSL rather than emitting invalid ops
+        // f64 transcendentals are explicitly rejected by SPIR-V, PTX, and HLSL rather than emitting invalid ops
         let mut b2 = ComputeBuilder::new("f64_exp", WorkgroupSize::new_1d(32));
         let buf2 = b2.storage_buffer::<f64>("buf", 0, 0, BufferAccess::ReadWrite);
         let gid2 = b2.builtin(BuiltinId::GlobalIdX);
@@ -318,7 +318,13 @@ mod tests {
         let e2 = b2.unary(UnaryOp::Exp, v2);
         b2.store_storage(buf2, gid2, e2);
         let m2 = b2.build().unwrap();
-        assert!(SpirvTarget::emit(&m2, &mut ws).is_ok());
+        assert!(matches!(
+            SpirvTarget::emit(&m2, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "spirv-1.3",
+                ..
+            })
+        ));
         assert!(matches!(
             PtxTarget::emit(&m2, &mut ws),
             Err(IrError::UnsupportedByTarget {

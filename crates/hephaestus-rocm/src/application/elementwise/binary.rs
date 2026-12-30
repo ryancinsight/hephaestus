@@ -59,6 +59,13 @@ where
             device_len: lhs.len(),
         });
     }
+    if !lhs.belongs_to(device) || !rhs.belongs_to(device) || !out.belongs_to(device) {
+        return Err(HephaestusError::DispatchFailed {
+            message:
+                "binary elementwise operand or output buffer belongs to a different ROCm device"
+                    .to_string(),
+        });
+    }
     reject_output_alias("binary left", lhs, out)?;
     reject_output_alias("binary right", rhs, out)?;
     if out.is_empty() {

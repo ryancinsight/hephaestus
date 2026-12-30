@@ -34,6 +34,15 @@ where
         });
     }
 
+    if !lhs.buffer.belongs_to(device)
+        || !rhs.buffer.belongs_to(device)
+        || !out.buffer.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "matmul operand or output buffer belongs to a different CUDA device"
+                .to_string(),
+        });
+    }
     if lhs.buffer.aliases(out.buffer) || rhs.buffer.aliases(out.buffer) {
         return Err(HephaestusError::DispatchFailed {
             message: "output buffer must not alias either input buffer".to_string(),

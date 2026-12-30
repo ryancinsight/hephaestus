@@ -102,10 +102,11 @@ impl PyArray {
         let slice = arr
             .as_slice()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let len = slice.len();
+        let owned = slice.to_vec();
+        let len = owned.len();
         let dev = device.inner.clone();
         let buffer = py
-            .detach(move || dev.upload(slice))
+            .detach(move || dev.upload(&owned))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
             buffer,

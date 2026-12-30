@@ -53,11 +53,11 @@ impl ComputeDevice for RocmDevice {
         len: usize,
         hint: themis::PlacementHint,
     ) -> Result<Self::Buffer<T>> {
+        let bytes = checked_bytes::<T>(len)?;
         let buffer = self.alloc_uninitialized_with_hint::<T>(len, hint)?;
-        if len == 0 {
+        if bytes == 0 {
             return Ok(buffer);
         }
-        let bytes = checked_bytes::<T>(len)?;
         self.context.set_current()?;
         let driver = self.context.driver();
         // SAFETY: `buffer.raw()` is the live HIP allocation created above and

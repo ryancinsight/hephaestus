@@ -47,6 +47,20 @@ where
         });
     }
 
+    if !lhs.buffer.belongs_to(device)
+        || !rhs.buffer.belongs_to(device)
+        || !out.buffer.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "batched matmul operand or output buffer belongs to a different CUDA device"
+                .to_string(),
+        });
+    }
+    if lhs.buffer.aliases(out.buffer) || rhs.buffer.aliases(out.buffer) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "batched matmul output buffer must not alias either input buffer".to_string(),
+        });
+    }
     lhs.layout
         .validate_storage_len(lhs.buffer.len())
         .map_err(map_layout_err)?;
@@ -56,6 +70,12 @@ where
     out.layout
         .validate_storage_len(out.buffer.len())
         .map_err(map_layout_err)?;
+    if out.layout.has_zero_stride_aliasing() {
+        return Err(HephaestusError::DispatchFailed {
+            message: "batched matmul output layout must not contain zero-stride aliasing"
+                .to_string(),
+        });
+    }
 
     // Empty output is a no-op. A zero shared extent still dispatches: the
     // kernel runs zero tiles and writes the additive identity to every

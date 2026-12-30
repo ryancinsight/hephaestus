@@ -68,6 +68,16 @@ pub fn spmv_into<T: DialectScalar<HipC> + leto_ops::Scalar + Pod>(
             device_len: y.len(),
         });
     }
+    if !matrix.values().belongs_to(device)
+        || !matrix.col_indices().belongs_to(device)
+        || !matrix.row_ptr().belongs_to(device)
+        || !x.belongs_to(device)
+        || !y.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "SpMV operand or output buffer belongs to a different ROCm device".to_string(),
+        });
+    }
     if nrows == 0 {
         return Ok(());
     }

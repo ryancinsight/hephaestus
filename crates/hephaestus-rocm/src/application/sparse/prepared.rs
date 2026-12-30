@@ -33,6 +33,9 @@ impl<T: DialectScalar<HipC> + leto_ops::Scalar + Pod> PreparedSpmv<'_, T> {
     ///
     /// Returns a typed native HIP launch error.
     pub fn dispatch(&self) -> Result<()> {
+        if self.nrows == 0 {
+            return Ok(());
+        }
         let mut values_ptr: DevicePtr = self.matrix.values().raw();
         let mut col_indices_ptr: DevicePtr = self.matrix.col_indices().raw();
         let mut row_ptr_ptr: DevicePtr = self.matrix.row_ptr().raw();
@@ -97,6 +100,9 @@ impl<T: DialectScalar<HipC> + leto_ops::Scalar + Pod> PreparedSpmm<'_, T> {
     ///
     /// Returns a typed native HIP launch error.
     pub fn dispatch(&self) -> Result<()> {
+        if self.meta.rows == 0 || self.meta.cols == 0 {
+            return Ok(());
+        }
         let mut meta = self.meta;
         let mut values_ptr: DevicePtr = self.matrix.values().raw();
         let mut col_indices_ptr: DevicePtr = self.matrix.col_indices().raw();
@@ -203,8 +209,32 @@ pub fn prepare_spmv<'a, T: DialectScalar<HipC> + leto_ops::Scalar + Pod>(
             device_len: output.len(),
         });
     }
+    if !matrix.values().belongs_to(device)
+        || !matrix.col_indices().belongs_to(device)
+        || !matrix.row_ptr().belongs_to(device)
+        || !x.belongs_to(device)
+        || !output.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "prepared SpMV operand or output buffer belongs to a different ROCm device"
+                .to_string(),
+        });
+    }
+    if x.aliases(output)
+        || matrix.values().aliases(output)
+        || matrix.col_indices().aliases(output)
+        || matrix.row_ptr().aliases(output)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "prepared SpMV output buffer must not alias an input buffer".to_string(),
+        });
+    }
     let width = BlockWidth::DEFAULT;
-    let grid = grid_size(nrows, width)?;
+    let grid = if nrows == 0 {
+        0
+    } else {
+        grid_size(nrows, width)?
+    };
     let nrows = super::spmm::to_u32(nrows, "CSR row count")?;
     let kernel = cached_kernel(
         device,
@@ -259,6 +289,26 @@ where
             device_len: output.len(),
         });
     }
+    if !matrix.values().belongs_to(device)
+        || !matrix.col_indices().belongs_to(device)
+        || !matrix.row_ptr().belongs_to(device)
+        || !rhs.buffer.belongs_to(device)
+        || !output.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "prepared SpMM operand or output buffer belongs to a different ROCm device"
+                .to_string(),
+        });
+    }
+    if rhs.buffer.aliases(output)
+        || matrix.values().aliases(output)
+        || matrix.col_indices().aliases(output)
+        || matrix.row_ptr().aliases(output)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "prepared SpMM output buffer must not alias an input buffer".to_string(),
+        });
+    }
     rhs.layout
         .validate_storage_len(rhs.buffer.len())
         .map_err(super::spmm::map_layout_err)?;
@@ -270,7 +320,14 @@ where
         b_offset: super::spmm::to_u32(rhs.layout.offset(), "dense RHS offset")?,
     };
     let width = BlockWidth::DEFAULT;
-    let grid = grid_size(output_len, width)?;
+    let grid = if output_len == 0 {
+        0
+    } else {
+        u32::try_from(output_len).map_err(|_| HephaestusError::DispatchFailed {
+            message: format!("prepared SpMM output length {output_len} exceeds u32 range"),
+        })?;
+        grid_size(output_len, width)?
+    };
     let kernel = cached_kernel(
         device,
         PipelineKey::Spmm {

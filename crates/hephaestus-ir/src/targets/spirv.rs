@@ -114,6 +114,8 @@ const OP_RETURN: u16 = 253;
 const CAP_SHADER: u32 = 1;
 const CAP_FLOAT64: u32 = 10;
 const CAP_FLOAT16: u32 = 9;
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
+const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const ADDRESSING_LOGICAL: u32 = 0;
@@ -475,6 +477,40 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     encode_op(em.sec_header, OP_CAPABILITY, &[CAP_SHADER]);
     if module.capabilities().uses_f16() {
         encode_op(em.sec_header, OP_CAPABILITY, &[CAP_FLOAT16]);
+        let mut needs_storage_16 = false;
+        let mut needs_uniform_16 = false;
+        for (i, b) in module.bindings().iter().enumerate() {
+            match b.kind {
+                BindingKind::Storage { elem_type, .. } if elem_type.scalar() == ScalarType::F16 => {
+                    needs_storage_16 = true;
+                }
+                BindingKind::Uniform { .. } => {
+                    let bid = BindingId(u16::try_from(i).unwrap_or(0));
+                    if module
+                        .uniform_fields(bid)
+                        .iter()
+                        .any(|f| f.ty.scalar() == ScalarType::F16)
+                    {
+                        needs_uniform_16 = true;
+                    }
+                }
+                BindingKind::Storage { .. } => {}
+            }
+        }
+        if needs_storage_16 {
+            encode_op(
+                em.sec_header,
+                OP_CAPABILITY,
+                &[CAP_STORAGE_BUFFER_16BIT_ACCESS],
+            );
+        }
+        if needs_uniform_16 {
+            encode_op(
+                em.sec_header,
+                OP_CAPABILITY,
+                &[CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS],
+            );
+        }
     }
     if module.capabilities().uses_f64() {
         encode_op(em.sec_header, OP_CAPABILITY, &[CAP_FLOAT64]);
@@ -1023,6 +1059,26 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                         encode_op(em.sec_body, opc, &[spv_ty, res_id, x]);
                     }
                     _ => {
+                        if s == ScalarType::F64
+                            && matches!(
+                                op,
+                                UnaryOp::Exp
+                                    | UnaryOp::Exp2
+                                    | UnaryOp::Ln
+                                    | UnaryOp::Log2
+                                    | UnaryOp::Sin
+                                    | UnaryOp::Cos
+                                    | UnaryOp::Tan
+                                    | UnaryOp::Tanh
+                            )
+                        {
+                            return Err(IrError::UnsupportedByTarget {
+                                target: "spirv-1.3",
+                                detail: format!(
+                                    "GLSL.std.450 transcendental {op:?} does not support f64"
+                                ),
+                            });
+                        }
                         let ext = match op {
                             UnaryOp::Abs => {
                                 if s.is_float() {
@@ -1530,6 +1586,7 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
     let mut seen_memory_model = false;
     let mut in_function = false;
     let mut in_block = false;
+    let mut pending_merge: Option<u16> = None;
     let mut defined_ids = vec![false; bound as usize];
 
     while pos < words.len() {
@@ -1710,6 +1767,20 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
             defined_ids[id as usize] = true;
         }
 
+        if let Some(merge_op) = pending_merge.take()
+            && !matches!(opcode, OP_BRANCH | OP_BRANCH_CONDITIONAL)
+        {
+            return Err(IrError::EmitFailed {
+                target: "spirv-1.3",
+                detail: format!(
+                    "merge instruction {merge_op} must immediately precede OpBranch or OpBranchConditional (found opcode {opcode} at word {pos})"
+                ),
+            });
+        }
+        if matches!(opcode, OP_LOOP_MERGE | OP_SELECTION_MERGE) {
+            pending_merge = Some(opcode);
+        }
+
         if opcode == OP_LABEL {
             if in_block {
                 return Err(IrError::EmitFailed {
@@ -1731,7 +1802,8 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
         pos += word_count;
     }
 
-    if in_function || in_block || !seen_entry_point || !seen_memory_model {
+    if in_function || in_block || pending_merge.is_some() || !seen_entry_point || !seen_memory_model
+    {
         return Err(IrError::EmitFailed {
             target: "spirv-1.3",
             detail:

@@ -744,7 +744,7 @@ where
         });
     }
 
-    if rows == 0 || cols == 0 || lhs_shared == 0 {
+    if rows == 0 || cols == 0 {
         return Ok(());
     }
 
@@ -805,7 +805,7 @@ where
             1,
             "hephaestus-gemv-rm",
         )
-    } else if T::IS_F32_OR_F16 && rows > GEMV_MAX_ROWS && non_negative_strides {
+    } else if T::IS_F32_OR_F16 && rows > GEMV_MAX_ROWS && lhs_shared > 0 && non_negative_strides {
         if rows <= 32 && cols <= 32 {
             let key = (
                 TypeId::of::<TiledMatmul32Kernel<T>>(),
@@ -881,16 +881,37 @@ where
 
     let layout_binding = stage_binary_op_layouts(device, lhs.layout, rhs.layout, out.layout)?;
     let (u_buf, u_size, u_off, cacheable) = layout_binding.dynamic_binding();
+    // WebGPU forbids zero-size storage buffer bindings; substitute a tiny
+    // unpooled dummy buffer when K == 0 so the generic kernel still runs 0
+    // iterations and writes zero to every logical output cell.
+    let dummy_in = (lhs.buffer.buffer.size() == 0 || rhs.buffer.buffer.size() == 0).then(|| {
+        device.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hephaestus-empty-matmul-input"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    });
+    let lhs_buf = if lhs.buffer.buffer.size() == 0 {
+        dummy_in.as_ref().unwrap_or(&lhs.buffer.buffer)
+    } else {
+        &lhs.buffer.buffer
+    };
+    let rhs_buf = if rhs.buffer.buffer.size() == 0 {
+        dummy_in.as_ref().unwrap_or(&rhs.buffer.buffer)
+    } else {
+        &rhs.buffer.buffer
+    };
     let bind_group = device.cached_dynamic_bind_group(
         DynamicLayoutKind::Matmul,
         label,
         &[
-            (&lhs.buffer.buffer, None),
-            (&rhs.buffer.buffer, None),
+            (lhs_buf, None),
+            (rhs_buf, None),
             (&out.buffer.buffer, None),
             (u_buf, u_size),
         ],
-        cacheable,
+        cacheable && dummy_in.is_none(),
     );
 
     device.submit_pass_or_batch_retained(label, layout_binding.into_retained(), |pass| {
@@ -987,6 +1008,15 @@ where
         .validate_storage_len(out.buffer.len)
         .map_err(map_layout_err)?;
 
+    if !lhs.buffer.belongs_to(&device.pipeline_cache)
+        || !rhs.buffer.belongs_to(&device.pipeline_cache)
+        || !out.buffer.belongs_to(&device.pipeline_cache)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "batched matmul operand or output buffer belongs to a different WGPU device"
+                .to_string(),
+        });
+    }
     if lhs.buffer.aliases(out.buffer) || rhs.buffer.aliases(out.buffer) {
         return Err(HephaestusError::DispatchFailed {
             message: "output buffer must not alias either input buffer".to_string(),
@@ -1001,7 +1031,7 @@ where
         });
     }
 
-    if batch == 0 || m == 0 || n == 0 || lhs_k == 0 {
+    if batch == 0 || m == 0 || n == 0 {
         return Ok(());
     }
 
@@ -1099,7 +1129,7 @@ where
             || (lhs_batch_stride >= 0 && rhs_batch_stride >= 0 && out_batch_stride >= 0));
 
     let (pipeline, groups_x, groups_y, label) =
-        if T::IS_F32_OR_F16 && m > GEMV_MAX_ROWS && non_negative_strides {
+        if T::IS_F32_OR_F16 && m > GEMV_MAX_ROWS && lhs_k > 0 && non_negative_strides {
             if m <= 32 && n <= 32 {
                 let key = (
                     TypeId::of::<TiledBatchedMatmul32Kernel<T>>(),
@@ -1186,16 +1216,37 @@ where
 
     let layout_binding = device.stage_uniform(eunomia::layout::bytes_of(&packed_layouts))?;
     let (u_buf, u_size, u_off, cacheable) = layout_binding.dynamic_binding();
+    // WebGPU forbids zero-size storage buffer bindings; substitute a tiny
+    // unpooled dummy buffer when K == 0 so the generic kernel still runs 0
+    // iterations and writes zero to every logical output cell.
+    let dummy_in = (lhs.buffer.buffer.size() == 0 || rhs.buffer.buffer.size() == 0).then(|| {
+        device.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hephaestus-empty-matmul-input"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    });
+    let lhs_buf = if lhs.buffer.buffer.size() == 0 {
+        dummy_in.as_ref().unwrap_or(&lhs.buffer.buffer)
+    } else {
+        &lhs.buffer.buffer
+    };
+    let rhs_buf = if rhs.buffer.buffer.size() == 0 {
+        dummy_in.as_ref().unwrap_or(&rhs.buffer.buffer)
+    } else {
+        &rhs.buffer.buffer
+    };
     let bind_group = device.cached_dynamic_bind_group(
         DynamicLayoutKind::Matmul,
         label,
         &[
-            (&lhs.buffer.buffer, None),
-            (&rhs.buffer.buffer, None),
+            (lhs_buf, None),
+            (rhs_buf, None),
             (&out.buffer.buffer, None),
             (u_buf, u_size),
         ],
-        cacheable,
+        cacheable && dummy_in.is_none(),
     );
 
     device.submit_pass_or_batch_retained(label, layout_binding.into_retained(), |pass| {
@@ -1357,5 +1408,60 @@ mod tests {
             );
             sg_f16_v8_m4.expect("enable subgroups f16 vec8 m4 gemv shader compiles");
         }
+    }
+
+    #[test]
+    fn k_zero_matmul_and_batched_matmul_zero_output() {
+        let Ok(device) = crate::WgpuDevice::try_default("k-zero-test") else {
+            return;
+        };
+        let lhs = device.alloc_zeroed::<f32>(0).expect("lhs");
+        let rhs = device.alloc_zeroed::<f32>(0).expect("rhs");
+        let out = device.upload(&[7.0f32, 8.0, 9.0, 10.0]).expect("out");
+        let l_layout = Layout::c_contiguous([2, 0]).expect("lhs layout");
+        let r_layout = Layout::c_contiguous([0, 2]).expect("rhs layout");
+        let o_layout = Layout::c_contiguous([2, 2]).expect("out layout");
+        matmul_into(
+            &device,
+            StridedOperand {
+                buffer: &lhs,
+                layout: &l_layout,
+            },
+            StridedOperand {
+                buffer: &rhs,
+                layout: &r_layout,
+            },
+            StridedOperand {
+                buffer: &out,
+                layout: &o_layout,
+            },
+        )
+        .expect("k==0 matmul_into");
+        assert_eq!(device.download_owned(&out).expect("download"), vec![0.0; 4]);
+
+        let out_b = device.upload(&[5.0f32; 8]).expect("out_b");
+        let bl_layout = Layout::c_contiguous([2, 2, 0]).expect("bl layout");
+        let br_layout = Layout::c_contiguous([2, 0, 2]).expect("br layout");
+        let bo_layout = Layout::c_contiguous([2, 2, 2]).expect("bo layout");
+        batched_matmul_into(
+            &device,
+            StridedOperand {
+                buffer: &lhs,
+                layout: &bl_layout,
+            },
+            StridedOperand {
+                buffer: &rhs,
+                layout: &br_layout,
+            },
+            StridedOperand {
+                buffer: &out_b,
+                layout: &bo_layout,
+            },
+        )
+        .expect("k==0 batched_matmul_into");
+        assert_eq!(
+            device.download_owned(&out_b).expect("download"),
+            vec![0.0; 8]
+        );
     }
 }

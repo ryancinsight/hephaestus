@@ -31,6 +31,16 @@ where
         indices: StridedView<'_, crate::HostBuffer<u32>, 2>,
     ) -> Result<()> {
         require_disjoint_output(input.buffer, input.buffer, values.buffer)?;
+        if input.buffer.aliases(indices.buffer) || values.buffer.aliases(indices.buffer) {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "topk indices buffer must not alias input or values buffers".to_string(),
+            });
+        }
+        if values.layout.has_zero_stride_aliasing() || indices.layout.has_zero_stride_aliasing() {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "topk output layouts must not contain zero-stride aliasing".to_string(),
+            });
+        }
 
         let (lanes, axis_len) = validate_topk_shape(
             axis,
@@ -44,6 +54,18 @@ where
         let in_cells = input.buffer.read();
         let mut val_cells = values.buffer.write();
         let mut idx_cells = indices.buffer.write();
+        input
+            .layout
+            .validate_storage_len(in_cells.len())
+            .map_err(crate::map_leto_error)?;
+        values
+            .layout
+            .validate_storage_len(val_cells.len())
+            .map_err(crate::map_leto_error)?;
+        indices
+            .layout
+            .validate_storage_len(idx_cells.len())
+            .map_err(crate::map_leto_error)?;
 
         for lane in 0..lanes {
             let mut coord = [0usize; 2];
