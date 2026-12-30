@@ -56,13 +56,25 @@ caller wanting a preference order writes that order itself.
 
 | Feature | Effect |
 | --- | --- |
-| `wgpu` | portable compute backend; the usual starting point |
-| `cuda` | NVIDIA backend; CUDA toolkit needed at build time |
-| `rocm` | AMD backend; HIP system libraries needed at build time |
+| `wgpu` | portable compute backend (Vulkan/Metal covering Intel Arc, Intel iGPU, AMD, NVIDIA, Apple Silicon) |
+| `cuda` | NVIDIA backend; loads driver and NVRTC dynamically at runtime |
+| `rocm` | AMD backend; loads HIP runtime and hipRTC dynamically at runtime |
 | `metal` | acquires a Metal-preferring wgpu device (see ADR 0047) |
+| `host` | host CPU execution/reference backend |
+| `all-backends` | enables `wgpu`, `cuda`, `rocm`, and `host` with `hephaestus::system::SystemDevices` |
 | `decomposition` | dense Cholesky/LU/QR on the enabled backends |
 | `sparse` | CSR upload/download and GPU sparse products |
 | `parallel`, `mnemosyne-memory` | forwarded to the contract layer and every enabled backend |
+
+## Heterogeneous Complete-System Utilization
+
+With `--features all-backends` (or any combination of `wgpu`, `cuda`, `rocm`,
+and `host`), `hephaestus::system::SystemDevices::discover` probes every enabled
+backend, deduplicates physical GPUs exposed through both a native runtime
+(CUDA/ROCm) and WGPU, classifies vendor/class (`Nvidia`, `Amd`, `Intel` Arc
+discrete and UHD/Iris/Arc integrated GPUs, `Apple`, `HostCpu`), and exposes
+proportional `scatter`, `execute_partitioned`, `gather`, and cross-device
+transfers across every device simultaneously.
 
 ## Documentation
 

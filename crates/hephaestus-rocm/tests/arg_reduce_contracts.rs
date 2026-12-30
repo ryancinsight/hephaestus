@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared arg-reduce conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{
     assert_arg_reduce_contract, assert_arg_reduce_transposed_view_contract,
 };

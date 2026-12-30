@@ -1,9 +1,37 @@
 use crate::array::PyArray;
 use crate::backend::{BackendBuffer, BackendDevice};
+use hephaestus_core::ComputeDevice;
 use leto::Layout;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::sync::Arc;
+
+fn split_packed_lu_rocm(
+    device: &hephaestus_rocm::RocmDevice,
+    packed: &hephaestus_rocm::RocmBuffer<f32>,
+    n: usize,
+) -> hephaestus_core::Result<(BackendBuffer, BackendBuffer)> {
+    let host = device.download_owned(packed)?;
+    let mut lower = vec![0.0_f32; n * n];
+    let mut upper = vec![0.0_f32; n * n];
+    for r in 0..n {
+        for c in 0..n {
+            let idx = r * n + c;
+            if r > c {
+                lower[idx] = host[idx];
+            } else if r == c {
+                lower[idx] = 1.0;
+                upper[idx] = host[idx];
+            } else {
+                upper[idx] = host[idx];
+            }
+        }
+    }
+    Ok((
+        BackendBuffer::Rocm(Arc::new(device.upload(&lower)?)),
+        BackendBuffer::Rocm(Arc::new(device.upload(&upper)?)),
+    ))
+}
 
 #[pyfunction]
 pub(crate) fn lu(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyArray, Vec<usize>)> {
@@ -39,6 +67,15 @@ pub(crate) fn lu(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyArray, Vec
                 let (lower, upper) = hephaestus_cuda::split_packed_lu(device, decomp.factors(), n)?;
                 let l_buf = BackendBuffer::Cuda(Arc::new(lower));
                 let u_buf = BackendBuffer::Cuda(Arc::new(upper));
+                Ok((decomp.pivots().to_vec(), l_buf, u_buf))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::lu_decompose_blocked(device, op)?;
+                let (l_buf, u_buf) = split_packed_lu_rocm(device, decomp.factors(), n)?;
                 Ok((decomp.pivots().to_vec(), l_buf, u_buf))
             }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
@@ -106,6 +143,20 @@ pub(crate) fn full_piv_lu(
                 Ok((
                     BackendBuffer::Cuda(Arc::new(lower)),
                     BackendBuffer::Cuda(Arc::new(upper)),
+                    decomp.row_permutation().to_vec(),
+                    decomp.col_permutation().to_vec(),
+                ))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::full_piv_lu(device, op)?;
+                let (l_buf, u_buf) = split_packed_lu_rocm(device, decomp.lu_buffer(), n)?;
+                Ok((
+                    l_buf,
+                    u_buf,
                     decomp.row_permutation().to_vec(),
                     decomp.col_permutation().to_vec(),
                 ))

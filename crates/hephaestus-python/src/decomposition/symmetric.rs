@@ -1,5 +1,5 @@
 use crate::array::PyArray;
-use crate::backend::{BackendBuffer, BackendDevice, clone_cuda_buffer};
+use crate::backend::{BackendBuffer, BackendDevice, clone_cuda_buffer, clone_rocm_buffer};
 use leto::Layout;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -33,6 +33,14 @@ pub(crate) fn cholesky(py: Python<'_>, a: &PyArray) -> PyResult<PyArray> {
                 };
                 hephaestus_cuda::cholesky_decompose_blocked(device, op)
                     .map(|decomp| BackendBuffer::Cuda(Arc::new(decomp.into_lower())))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                hephaestus_rocm::cholesky_decompose_blocked(device, op)
+                    .map(|decomp| BackendBuffer::Rocm(Arc::new(decomp.into_lower())))
             }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
@@ -87,6 +95,20 @@ pub(crate) fn bunch_kaufman(
                 Ok((
                     clone_cuda_buffer(device, decomp.l_buffer())?,
                     clone_cuda_buffer(device, decomp.d_buffer())?,
+                    perm,
+                    decomp.n(),
+                ))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::bunch_kaufman(device, op)?;
+                let perm = decomp.permutation().to_vec();
+                Ok((
+                    clone_rocm_buffer(device, decomp.l_buffer())?,
+                    clone_rocm_buffer(device, decomp.d_buffer())?,
                     perm,
                     decomp.n(),
                 ))

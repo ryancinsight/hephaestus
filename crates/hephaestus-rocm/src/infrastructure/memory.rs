@@ -2,11 +2,12 @@ use core::{ffi::c_void, ptr};
 
 use eunomia::Pod;
 use hephaestus_core::{
-    CommandStream, ComputeDevice, HephaestusError, KernelDevice, Result, validate_buffer_size,
-    validate_slice_alignment,
+    CommandStream, ComputeDevice, DeviceInfo, HephaestusError, KernelDevice, Result,
+    validate_buffer_size, validate_slice_alignment,
 };
 
 use super::device::RocmDevice;
+use super::driver::{HIP_SUCCESS, HipMemcpyKind};
 use super::{DevicePtr, buffer::RocmBuffer};
 
 fn checked_bytes<T>(len: usize) -> Result<usize> {
@@ -42,6 +43,11 @@ impl ComputeDevice for RocmDevice {
         "rocm"
     }
 
+    #[inline]
+    fn device_info(&self) -> DeviceInfo {
+        RocmDevice::device_info(self).clone()
+    }
+
     fn alloc_zeroed_with_hint<T: Pod>(
         &self,
         len: usize,
@@ -53,12 +59,13 @@ impl ComputeDevice for RocmDevice {
         }
         let bytes = checked_bytes::<T>(len)?;
         self.context.set_current()?;
+        let driver = self.context.driver();
         // SAFETY: `buffer.raw()` is the live HIP allocation created above and
         // `bytes` is its checked size.
-        let status = unsafe { cubecl_hip_sys::hipMemset(buffer.raw(), 0, bytes) };
-        if status != super::device::HIP_SUCCESS {
+        let status = unsafe { (driver.memset)(buffer.raw(), 0, bytes) };
+        if status != HIP_SUCCESS {
             return Err(HephaestusError::AllocationFailed {
-                message: super::device::status_message(status, "hipMemset"),
+                message: super::device::status_message(driver, status, "hipMemset"),
             });
         }
         Ok(buffer)
@@ -72,16 +79,17 @@ impl ComputeDevice for RocmDevice {
         let tier = Self::allocation_tier(hint)?;
         let bytes = checked_bytes::<T>(len)?;
         self.context.set_current()?;
+        let driver = self.context.driver();
         let ptr = if bytes == 0 {
             ptr::null_mut()
         } else {
             let mut ptr: DevicePtr = ptr::null_mut();
             // SAFETY: `ptr` is a valid out-pointer and `bytes` was checked for
             // overflow before crossing the HIP allocation boundary.
-            let status = unsafe { cubecl_hip_sys::hipMalloc(&mut ptr, bytes) };
-            if status != super::device::HIP_SUCCESS {
+            let status = unsafe { (driver.malloc)(&mut ptr, bytes) };
+            if status != HIP_SUCCESS {
                 return Err(HephaestusError::AllocationFailed {
-                    message: super::device::status_message(status, "hipMalloc"),
+                    message: super::device::status_message(driver, status, "hipMalloc"),
                 });
             }
             ptr
@@ -100,6 +108,11 @@ impl ComputeDevice for RocmDevice {
     }
 
     fn download<T: Pod>(&self, buffer: &Self::Buffer<T>, out: &mut [T]) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm buffer belongs to a different device context".to_owned(),
+            });
+        }
         if out.len() != buffer.len {
             return Err(HephaestusError::LengthMismatch {
                 host_len: out.len(),
@@ -111,21 +124,22 @@ impl ComputeDevice for RocmDevice {
             return Ok(());
         }
         self.context.set_current()?;
+        let driver = self.context.driver();
         // SAFETY: `buffer.raw()` is owned HIP device memory for the current
         // device; `out` is a valid writable host slice of exactly `bytes`.
         let status = unsafe {
-            cubecl_hip_sys::hipMemcpy(
+            (driver.memcpy)(
                 out.as_mut_ptr().cast::<c_void>(),
                 buffer.raw().cast_const(),
                 bytes,
-                cubecl_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost,
+                HipMemcpyKind::DeviceToHost,
             )
         };
-        if status == super::device::HIP_SUCCESS {
+        if status == HIP_SUCCESS {
             Ok(())
         } else {
             Err(HephaestusError::TransferFailed {
-                message: super::device::status_message(status, "hipMemcpy device-to-host"),
+                message: super::device::status_message(driver, status, "hipMemcpy device-to-host"),
             })
         }
     }
@@ -137,6 +151,11 @@ impl ComputeDevice for RocmDevice {
     }
 
     fn write_buffer<T: Pod>(&self, buffer: &Self::Buffer<T>, host: &[T]) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm buffer belongs to a different device context".to_owned(),
+            });
+        }
         if host.len() != buffer.len {
             return Err(HephaestusError::LengthMismatch {
                 host_len: host.len(),
@@ -148,21 +167,22 @@ impl ComputeDevice for RocmDevice {
             return Ok(());
         }
         self.context.set_current()?;
+        let driver = self.context.driver();
         // SAFETY: `buffer.raw()` is owned HIP device memory for the current
         // device; `host` is a valid readable host slice of exactly `bytes`.
         let status = unsafe {
-            cubecl_hip_sys::hipMemcpy(
+            (driver.memcpy)(
                 buffer.raw(),
                 host.as_ptr().cast::<c_void>(),
                 bytes,
-                cubecl_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice,
+                HipMemcpyKind::HostToDevice,
             )
         };
-        if status == super::device::HIP_SUCCESS {
+        if status == HIP_SUCCESS {
             Ok(())
         } else {
             Err(HephaestusError::TransferFailed {
-                message: super::device::status_message(status, "hipMemcpy host-to-device"),
+                message: super::device::status_message(driver, status, "hipMemcpy host-to-device"),
             })
         }
     }
@@ -173,6 +193,11 @@ impl ComputeDevice for RocmDevice {
         offset: usize,
         host: &[T],
     ) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm buffer belongs to a different device context".to_owned(),
+            });
+        }
         let end =
             offset
                 .checked_add(host.len())
@@ -198,24 +223,29 @@ impl ComputeDevice for RocmDevice {
                 message: format!("ROCm sub-buffer byte offset overflows: offset {offset}"),
             })?;
         self.context.set_current()?;
+        let driver = self.context.driver();
         // SAFETY: `end <= buffer.len` and the checked byte arithmetic prove
         // that the HIP allocation contains the complete destination range.
         let destination = unsafe { buffer.raw().cast::<u8>().add(offset_bytes).cast::<c_void>() };
         // SAFETY: `destination` is the in-bounds HIP device subrange above;
         // `host` is a valid readable host slice of exactly `bytes`.
         let status = unsafe {
-            cubecl_hip_sys::hipMemcpy(
+            (driver.memcpy)(
                 destination,
                 host.as_ptr().cast::<c_void>(),
                 bytes,
-                cubecl_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice,
+                HipMemcpyKind::HostToDevice,
             )
         };
-        if status == super::device::HIP_SUCCESS {
+        if status == HIP_SUCCESS {
             Ok(())
         } else {
             Err(HephaestusError::TransferFailed {
-                message: super::device::status_message(status, "hipMemcpy host-to-device subrange"),
+                message: super::device::status_message(
+                    driver,
+                    status,
+                    "hipMemcpy host-to-device subrange",
+                ),
             })
         }
     }
@@ -223,9 +253,6 @@ impl ComputeDevice for RocmDevice {
     fn copy_buffer<T: Pod>(&self, src: &RocmBuffer<T>, dst: &RocmBuffer<T>) -> Result<()> {
         let mut stream = self.stream()?;
         stream.copy(src, dst)?;
-        // `RocmCommandStream::copy` uses synchronous `hipMemcpyDtoD`, so the
-        // copy is complete before submission returns and no whole-device
-        // synchronization is required to satisfy the `ComputeDevice` contract.
         stream.submit()
     }
 
@@ -235,14 +262,56 @@ impl ComputeDevice for RocmDevice {
 
     fn synchronize(&self) -> Result<()> {
         self.context.set_current()?;
+        let driver = self.context.driver();
         // SAFETY: no pointers are passed; HIP synchronizes the current device.
-        let status = unsafe { cubecl_hip_sys::hipDeviceSynchronize() };
-        if status == super::device::HIP_SUCCESS {
+        let status = unsafe { (driver.device_synchronize)() };
+        if status == HIP_SUCCESS {
             Ok(())
         } else {
             Err(HephaestusError::TransferFailed {
-                message: super::device::status_message(status, "hipDeviceSynchronize"),
+                message: super::device::status_message(driver, status, "hipDeviceSynchronize"),
             })
+        }
+    }
+
+    fn memory_profile(&self) -> hephaestus_core::MemoryProfile {
+        let info = ComputeDevice::device_info(self);
+        let topo = self.accelerator_topology();
+        let mut profile = hephaestus_core::MemoryProfile::from_device_info(&info, topo.as_ref());
+        profile.available_bytes = self.free_memory_bytes().ok();
+        profile.supports_host_pinned_staging = true;
+        profile
+    }
+
+    fn dispatch_profile(&self) -> hephaestus_core::DispatchProfile {
+        use hephaestus_core::{
+            DispatchProfile, ExecutionModel, LaunchOverhead, PrecisionSet, WorkloadKindSet,
+        };
+        let info = ComputeDevice::device_info(self);
+        let unified = info.kind.is_unified_memory_default();
+        DispatchProfile {
+            execution_model: ExecutionModel::Simt,
+            supported_precisions: PrecisionSet::F64
+                .union(PrecisionSet::F32)
+                .union(PrecisionSet::F16)
+                .union(PrecisionSet::BF16)
+                .union(PrecisionSet::I32)
+                .union(PrecisionSet::U32)
+                .union(PrecisionSet::I8),
+            preferred_precisions: PrecisionSet::F32
+                .union(PrecisionSet::F16)
+                .union(PrecisionSet::BF16),
+            supported_workloads: WorkloadKindSet::ALL_SIMT,
+            launch_overhead: if unified {
+                LaunchOverhead::LowLatencyLocal
+            } else {
+                LaunchOverhead::DriverQueued
+            },
+            preferred_alignment: 256,
+            max_concurrent_queues: 4,
+            supports_dynamic_shapes: true,
+            supports_async_overlap: true,
+            min_efficient_work_items: if unified { 1024 } else { 4096 },
         }
     }
 }

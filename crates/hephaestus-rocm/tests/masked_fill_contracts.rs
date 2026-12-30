@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared masked-fill conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_masked_fill_contract, assert_masked_fill_special_mask_values};
 use hephaestus_rocm::{RocmDevice, RocmMaskedFillOps};
 

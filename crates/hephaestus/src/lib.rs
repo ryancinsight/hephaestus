@@ -47,9 +47,11 @@
 //! | Feature | Effect |
 //! | --- | --- |
 //! | `wgpu` | portable compute backend; the usual starting point |
-//! | `cuda` | NVIDIA backend; CUDA toolkit needed at build time |
-//! | `rocm` | AMD backend; HIP system libraries needed at build time |
+//! | `cuda` | NVIDIA backend; loads driver and NVRTC dynamically at runtime |
+//! | `rocm` | AMD backend; loads HIP runtime and hipRTC dynamically at runtime |
 //! | `metal` | Apple backend |
+//! | `host` | Host CPU execution/reference backend |
+//! | `all-backends` | Enables `wgpu`, `cuda`, `rocm`, and `host` for complete-system discovery |
 //! | `decomposition` | dense Cholesky/LU/QR on the enabled backends |
 //! | `sparse` | CSR upload/download and GPU sparse products |
 //! | `parallel`, `mnemosyne-memory` | forwarded to the contract layer and every enabled backend |
@@ -86,3 +88,17 @@ pub use hephaestus_rocm as rocm;
 /// Apple backend.
 #[cfg(feature = "metal")]
 pub use hephaestus_metal as metal;
+
+/// Host CPU execution/reference backend.
+#[cfg(feature = "host")]
+pub use hephaestus_host as host;
+
+/// Multi-vendor heterogeneous device discovery and concurrent complete-system utilization.
+#[cfg(any(
+    feature = "wgpu",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "metal",
+    feature = "host"
+))]
+pub mod system;

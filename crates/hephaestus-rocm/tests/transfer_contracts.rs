@@ -1,8 +1,8 @@
 //! ROCm instantiation of the shared transfer conformance clauses.
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_conformance::assert_transfer_contract;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_rocm::RocmDevice;
 
 const MEMORY_SOURCE: &str = include_str!("../src/infrastructure/memory.rs");
@@ -41,7 +41,7 @@ fn device_copy_uses_one_synchronous_copy_without_a_global_barrier() {
         .expect("copy_device must remain before fill_device");
     assert_eq!(
         device_copy_body
-            .matches("cubecl_hip_sys::hipMemcpyDtoD(dst, src, bytes)")
+            .matches("(driver.memcpy_d2d)(dst, src, bytes)")
             .count(),
         1,
         "copy_device must retain exactly one synchronous HIP copy"
@@ -53,7 +53,7 @@ fn device_copy_uses_one_synchronous_copy_without_a_global_barrier() {
     );
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_transfer_contract() {
     let device = match RocmDevice::try_default() {

@@ -140,6 +140,13 @@ impl ComputeDevice for MetalDevice {
     }
 
     #[inline]
+    fn device_info(&self) -> hephaestus_core::DeviceInfo {
+        let mut info = self.inner.device_info();
+        info.backend = "metal";
+        info
+    }
+
+    #[inline]
     fn alloc_zeroed_with_hint<T: Pod>(
         &self,
         len: usize,
@@ -206,6 +213,28 @@ impl ComputeDevice for MetalDevice {
 
     fn synchronize(&self) -> Result<()> {
         self.inner.synchronize()
+    }
+
+    #[inline]
+    fn accelerator_topology(&self) -> Option<hephaestus_core::AcceleratorTopology> {
+        ComputeDevice::accelerator_topology(&self.inner)
+    }
+
+    #[inline]
+    fn memory_profile(&self) -> hephaestus_core::MemoryProfile {
+        ComputeDevice::memory_profile(&self.inner)
+    }
+
+    #[inline]
+    fn dispatch_profile(&self) -> hephaestus_core::DispatchProfile {
+        ComputeDevice::dispatch_profile(&self.inner)
+    }
+
+    #[inline]
+    fn device_profile(&self) -> hephaestus_core::DeviceProfile {
+        let mut profile = ComputeDevice::device_profile(&self.inner);
+        profile.info.backend = "metal";
+        profile
     }
 }
 

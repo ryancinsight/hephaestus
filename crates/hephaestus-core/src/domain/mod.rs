@@ -2,6 +2,8 @@
 
 /// One generic accelerator layer over the narrow device-API seam.
 pub mod accelerator;
+/// Architecture-neutral device profiles, memory domains, topology snapshots, and transfer plans.
+pub mod accelerator_profile;
 /// Device-neutral rank-2 adaptive pooling (average / maximum) seam.
 pub mod adaptive_pooling;
 /// Device-neutral rank-2 argmax/argmin seam.
@@ -45,6 +47,8 @@ pub mod fixed_fd;
 pub mod fusion;
 /// Device-neutral n-D gather seam.
 pub mod gather;
+/// Non-SIMT compiled graph/tensor program seam for TPUs, NPUs, and AI ASICs.
+pub mod graph;
 /// Device-neutral n-D scatter-assignment seam.
 pub mod index_put;
 /// Device-neutral n-D index-selection seam.
@@ -79,6 +83,8 @@ pub mod pooling;
 pub mod random;
 /// Backend-neutral axis-reduction validation and dispatch planning.
 pub mod reduction;
+/// Dispatch and memory regulation seams for Moirai and Mnemosyne.
+pub mod regulation;
 /// Device-neutral rank-2 axis roll (circular shift) seam.
 pub mod roll;
 /// Backend-neutral axis-scan validation and dispatch planning.
@@ -110,6 +116,8 @@ pub mod stencil;
 pub mod stream;
 /// Device-agnostic strided kernel metadata and layout packing.
 pub mod strided;
+/// Hardware identity, deduplication, heterogeneous partitioning, and cross-device transfers.
+pub mod system;
 /// Device-neutral n-D tiling over strided views.
 pub mod tile;
 /// Device-neutral rank-2 top-k selection seam.

@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared stable-sort conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_sort_contract, assert_sort_special_float_values};
 use hephaestus_rocm::{RocmDevice, RocmSortOps};
 

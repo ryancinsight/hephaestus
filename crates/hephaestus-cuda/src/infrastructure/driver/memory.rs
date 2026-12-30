@@ -12,14 +12,42 @@ pub(crate) struct Functions {
         unsafe extern "system" fn(*mut DevicePtr, usize, *mut c_void) -> i32,
     pub(crate) free: unsafe extern "system" fn(DevicePtr) -> i32,
     pub(crate) free_ordered: unsafe extern "system" fn(DevicePtr, *mut c_void) -> i32,
+    #[cfg_attr(
+        not(feature = "decomposition"),
+        expect(
+            dead_code,
+            reason = "used by decomposition pinned staging and 2D region copies"
+        )
+    )]
     pub(crate) allocate_host: unsafe extern "system" fn(*mut *mut c_void, usize) -> i32,
+    #[cfg_attr(
+        not(feature = "decomposition"),
+        expect(
+            dead_code,
+            reason = "used by decomposition pinned staging and 2D region copies"
+        )
+    )]
     pub(crate) free_host: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(crate) info: unsafe extern "system" fn(*mut usize, *mut usize) -> i32,
     pub(crate) fill: unsafe extern "system" fn(DevicePtr, u8, usize) -> i32,
     pub(crate) copy: unsafe extern "system" fn(DevicePtr, DevicePtr, usize) -> i32,
     pub(crate) download: unsafe extern "system" fn(*mut c_void, DevicePtr, usize) -> i32,
     pub(crate) upload: unsafe extern "system" fn(DevicePtr, *const c_void, usize) -> i32,
+    #[cfg_attr(
+        not(feature = "decomposition"),
+        expect(
+            dead_code,
+            reason = "used by decomposition pinned staging and 2D region copies"
+        )
+    )]
     pub(crate) copy_region: unsafe extern "system" fn(*const super::CopyRegion) -> i32,
+    #[cfg_attr(
+        not(feature = "decomposition"),
+        expect(
+            dead_code,
+            reason = "used by decomposition pinned staging and 2D region copies"
+        )
+    )]
     pub(crate) copy_region_async:
         unsafe extern "system" fn(*const super::CopyRegion, *mut c_void) -> i32,
 }

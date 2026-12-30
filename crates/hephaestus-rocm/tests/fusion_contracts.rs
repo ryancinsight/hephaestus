@@ -1,13 +1,13 @@
 //! ROCm instantiation of the shared runtime-rank fusion contract.
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use std::borrow::Cow;
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_conformance::assert_fusion_contract;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_core::{FusedExpression, HipC};
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_rocm::RocmDevice;
 use hephaestus_rocm::RocmFusionOps;
 
@@ -16,27 +16,27 @@ fn adapterless_build_exports_the_fusion_surface() {
     assert_eq!(core::mem::size_of::<RocmFusionOps>(), 0);
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 struct AddExpression;
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 impl FusedExpression<HipC> for AddExpression {
     fn source(&self) -> Cow<'static, str> {
         Cow::Borrowed("input_0 + input_1")
     }
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 struct InputExpression;
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 impl FusedExpression<HipC> for InputExpression {
     fn source(&self) -> Cow<'static, str> {
         Cow::Borrowed("input_0")
     }
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 fn device(test: &str) -> Option<RocmDevice> {
     match RocmDevice::try_default() {
         Ok(device) => Some(device),
@@ -48,7 +48,7 @@ fn device(test: &str) -> Option<RocmDevice> {
     }
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_fusion_contract() {
     let Some(device) = device("rocm_satisfies_the_fusion_contract") else {
@@ -62,7 +62,7 @@ fn rocm_satisfies_the_fusion_contract() {
     );
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_f64_fusion_contract() {
     let Some(device) = device("rocm_satisfies_the_f64_fusion_contract") else {

@@ -164,6 +164,17 @@ pub trait ComputeDevice {
     /// Human-readable backend identifier (e.g. `"wgpu"`).
     fn backend_name(&self) -> &'static str;
 
+    /// Backend-neutral hardware identity and metadata for this device.
+    ///
+    /// Built-in backends override this with real vendor, device class, name,
+    /// PCI bus address, and ordinal details. External implementors default to
+    /// [`crate::domain::system::DeviceInfo::minimal`] carrying
+    /// [`Self::backend_name`].
+    #[inline]
+    fn device_info(&self) -> crate::domain::system::DeviceInfo {
+        crate::domain::system::DeviceInfo::minimal(self.backend_name())
+    }
+
     /// Allocate a zero-initialized device buffer of `len` elements.
     #[inline]
     fn alloc_zeroed<T: Pod>(&self, len: usize) -> Result<Self::Buffer<T>> {
@@ -291,6 +302,44 @@ pub trait ComputeDevice {
     /// Consumers use this for explicit blocking semantics without depending on a
     /// concrete GPU API.
     fn synchronize(&self) -> Result<()>;
+
+    /// Return the architecture-neutral topology snapshot for this device, when
+    /// available.
+    ///
+    /// Defaults to wrapping [`Self::topology`] in [`crate::AcceleratorTopology::Gpu`].
+    fn accelerator_topology(&self) -> Option<crate::AcceleratorTopology> {
+        self.topology()
+            .cloned()
+            .map(crate::AcceleratorTopology::Gpu)
+    }
+
+    /// Return memory-domain, locality, and capacity metadata for Mnemosyne
+    /// regulation and transfer staging.
+    fn memory_profile(&self) -> crate::MemoryProfile {
+        let info = self.device_info();
+        let topo = self.accelerator_topology();
+        crate::MemoryProfile::from_device_info(&info, topo.as_ref())
+    }
+
+    /// Return execution-model, precision, workload, and launch-overhead
+    /// metadata for Moirai dispatch regulation.
+    fn dispatch_profile(&self) -> crate::DispatchProfile {
+        let info = self.device_info();
+        let topo = self.accelerator_topology();
+        crate::DispatchProfile::from_device_info(&info, topo.as_ref())
+    }
+
+    /// Return the combined identity, topology, memory, and dispatch profile for
+    /// this device.
+    fn device_profile(&self) -> crate::DeviceProfile {
+        crate::DeviceProfile {
+            info: self.device_info(),
+            topology: self.accelerator_topology(),
+            memory: self.memory_profile(),
+            dispatch: self.dispatch_profile(),
+            limits: None,
+        }
+    }
 }
 
 /// Capability-query seam for accelerator backends.

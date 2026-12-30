@@ -210,6 +210,11 @@ impl<'d> CommandStream<'d, RocmDevice> for RocmCommandStream<'d> {
 
     fn copy<T: Pod>(&mut self, src: &RocmBuffer<T>, dst: &RocmBuffer<T>) -> Result<()> {
         use hephaestus_core::DeviceBuffer;
+        if !src.belongs_to(self.device) || !dst.belongs_to(self.device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm buffer belongs to a different device context".to_owned(),
+            });
+        }
         if src.len() != dst.len() {
             return Err(HephaestusError::LengthMismatch {
                 host_len: src.len(),
@@ -226,6 +231,11 @@ impl<'d> CommandStream<'d, RocmDevice> for RocmCommandStream<'d> {
         elements: usize,
     ) -> Result<()> {
         use hephaestus_core::DeviceBuffer;
+        if !src.belongs_to(self.device) || !dst.belongs_to(self.device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm buffer belongs to a different device context".to_owned(),
+            });
+        }
         if elements > src.len() || elements > dst.len() {
             return Err(HephaestusError::LengthMismatch {
                 host_len: elements,
@@ -237,6 +247,11 @@ impl<'d> CommandStream<'d, RocmDevice> for RocmCommandStream<'d> {
 
     fn fill_zero<T: Pod>(&mut self, dst: &RocmBuffer<T>) -> Result<()> {
         use hephaestus_core::DeviceBuffer;
+        if !dst.belongs_to(self.device) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "ROCm buffer belongs to a different device context".to_owned(),
+            });
+        }
         fill_device(self.device, dst.raw(), byte_len::<T>(dst.len())?)
     }
 
@@ -340,29 +355,30 @@ fn copy_device(device: &RocmDevice, src: DevicePtr, dst: DevicePtr, bytes: usize
         return Ok(());
     }
     device.bind()?;
-    #[cfg(all(feature = "rocm", target_os = "linux"))]
+    #[cfg(feature = "rocm")]
     {
+        let driver = device.context.driver();
         // SAFETY: both pointers are typed allocations owned by this device,
         // and `bytes` was derived from validated buffer lengths.
-        let status = unsafe { cubecl_hip_sys::hipMemcpyDtoD(dst, src, bytes) };
-        if status == crate::infrastructure::device::HIP_SUCCESS {
+        let status = unsafe { (driver.memcpy_d2d)(dst, src, bytes) };
+        if status == crate::infrastructure::driver::HIP_SUCCESS {
             Ok(())
         } else {
             Err(HephaestusError::TransferFailed {
                 message: crate::infrastructure::device::status_message(
+                    driver,
                     status,
                     "command stream hipMemcpyDtoD",
                 ),
             })
         }
     }
-    #[cfg(not(all(feature = "rocm", target_os = "linux")))]
+    #[cfg(not(feature = "rocm"))]
     {
         let _ = (src, dst);
         Err(HephaestusError::AdapterUnavailable {
-            message:
-                "ROCm backend unavailable: enable the `rocm` feature on Linux with ROCm installed"
-                    .to_string(),
+            message: "ROCm backend unavailable: enable the `rocm` feature with ROCm installed"
+                .to_string(),
         })
     }
 }
@@ -372,29 +388,30 @@ fn fill_device(device: &RocmDevice, dst: DevicePtr, bytes: usize) -> Result<()> 
         return Ok(());
     }
     device.bind()?;
-    #[cfg(all(feature = "rocm", target_os = "linux"))]
+    #[cfg(feature = "rocm")]
     {
+        let driver = device.context.driver();
         // SAFETY: `dst` is a typed allocation owned by this device, and
         // `bytes` is its validated allocation size.
-        let status = unsafe { cubecl_hip_sys::hipMemsetD8(dst, 0, bytes) };
-        if status == crate::infrastructure::device::HIP_SUCCESS {
+        let status = unsafe { (driver.memset_d8)(dst, 0, bytes) };
+        if status == crate::infrastructure::driver::HIP_SUCCESS {
             Ok(())
         } else {
             Err(HephaestusError::TransferFailed {
                 message: crate::infrastructure::device::status_message(
+                    driver,
                     status,
                     "command stream hipMemsetD8",
                 ),
             })
         }
     }
-    #[cfg(not(all(feature = "rocm", target_os = "linux")))]
+    #[cfg(not(feature = "rocm"))]
     {
         let _ = dst;
         Err(HephaestusError::AdapterUnavailable {
-            message:
-                "ROCm backend unavailable: enable the `rocm` feature on Linux with ROCm installed"
-                    .to_string(),
+            message: "ROCm backend unavailable: enable the `rocm` feature with ROCm installed"
+                .to_string(),
         })
     }
 }

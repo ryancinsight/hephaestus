@@ -37,6 +37,12 @@ pub use domain::accelerator::window::{
     CFamilyPoolingOps, CFamilySlidingWindowOps, WindowDialect, WindowKey, WindowOperation,
     c_family_window_source,
 };
+pub use domain::accelerator_profile::{
+    AcceleratorTopology, CustomAcceleratorProperties, CustomAcceleratorTopology, DeviceLocality,
+    DeviceProfile, DispatchProfile, ExecutionModel, InterconnectKind, LaunchOverhead,
+    MemoryDomainId, MemoryProfile, NpuDeviceProperties, NpuTopology, PrecisionSet, TransferPlan,
+    WorkloadKind, WorkloadKindSet,
+};
 pub use domain::adaptive_pooling::{
     AdaptivePoolingMode, AdaptivePoolingOps, adaptive_window, validate_adaptive_pooling_shape,
 };
@@ -92,6 +98,10 @@ pub use domain::fusion::{
     elementwise_source, fusion_expression_shape, reduction_source, validate_c_expression_source,
 };
 pub use domain::gather::{GatherOps, validate_gather_shape};
+pub use domain::graph::{
+    CoreMlMil, GraphDevice, GraphDialect, GraphInterface, GraphProgram, MlirAie, OnnxIr, StableHlo,
+    TensorPortDecl, validate_graph_arity,
+};
 pub use domain::index_put::{IndexPutOps, validate_index_put_shape};
 pub use domain::index_select::{IndexSelectOps, plan_index_select, validate_index_select_shape};
 pub use domain::interface::{
@@ -157,6 +167,11 @@ pub use domain::reduction::{
     AxisReductionOps, FullReductionOps, StridedComputeBackend, checked_shared_bytes,
     plan_axis_reduction, plan_axis_reduction_3d, reduction_pass_count, validate_reduction_width,
 };
+pub use domain::regulation::{
+    AdaptiveDispatchRegulator, DispatchExecutor, DispatchRegulator, DispatchTelemetry,
+    MemoryDomainPolicy, MemoryPressure, MemoryRegulator, MemoryReservation, ScopedThreadExecutor,
+    SystemMemoryRegulator, WorkloadSpec,
+};
 pub use domain::roll::{RollOps, plan_roll_shifts, validate_roll_shape};
 pub use domain::scan::{AxisScanDispatch, AxisScanMeta, ScanDirection, ScanOps, plan_axis_scan};
 pub use domain::scatter::{ScatterOps, validate_scatter_shape};
@@ -201,6 +216,11 @@ pub use domain::stream::{
 pub use domain::strided::{
     MAX_STRIDED_RANK, StridedMeta, map_layout_err, pad_shape, pad_shape_dyn, pad_strides,
     pad_usize_strides_dyn, to_u32,
+};
+pub use domain::system::{
+    BackendDiagnostic, BackendProbeStatus, DeviceInfo, DeviceKind, DeviceVendor, DeviceWorkSlice,
+    NativeDeviceClaims, PciBusId, SystemDiscoveryConfig, SystemDiscoveryReport,
+    is_software_adapter_name, partition_work, transfer_buffer, transfer_buffer_into,
 };
 pub use domain::tile::{TileOps, TileReps, validate_tile_shape};
 pub use domain::topk::{TopKOps, validate_topk_shape};

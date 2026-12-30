@@ -6,7 +6,7 @@
 //! clauses cover the scalar-aware comparison dispatch paths, four of the six
 //! shared entry points no backend exercised before `ATLAS-ARCH-001`.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::assert_typed_elementwise_contract;
 use hephaestus_rocm::{RocmDevice, RocmElementwiseOps};

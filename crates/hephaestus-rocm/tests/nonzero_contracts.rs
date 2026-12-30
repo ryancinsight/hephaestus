@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared nonzero-coordinate conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{
     assert_nonzero_contract, assert_nonzero_rejects_aliased_output,
     assert_nonzero_special_float_values,

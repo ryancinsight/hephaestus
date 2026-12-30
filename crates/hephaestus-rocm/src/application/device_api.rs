@@ -110,14 +110,14 @@ impl DeviceApi for RocmDevice {
         self.same_context(other)
     }
 
-    #[cfg(all(feature = "rocm", target_os = "linux"))]
+    #[cfg(feature = "rocm")]
     #[inline]
     fn owns_buffer<T: Pod>(&self, buffer: &RocmBuffer<T>) -> bool {
         Arc::ptr_eq(&buffer.context, &self.context)
     }
 
     /// Without the device feature no buffer can exist, so ownership is vacuous.
-    #[cfg(not(all(feature = "rocm", target_os = "linux")))]
+    #[cfg(not(feature = "rocm"))]
     #[inline]
     fn owns_buffer<T: Pod>(&self, _buffer: &RocmBuffer<T>) -> bool {
         true

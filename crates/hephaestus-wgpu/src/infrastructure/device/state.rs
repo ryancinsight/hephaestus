@@ -22,6 +22,7 @@ pub struct WgpuDevice {
     pub(super) adapter_features: Option<wgpu::Features>,
     pub(super) adapter_limits: Option<wgpu::Limits>,
     pub(super) topology: Option<Arc<themis::GpuTopology>>,
+    pub(super) device_info: Option<Arc<hephaestus_core::DeviceInfo>>,
     pub(crate) pipeline_cache: PipelineCache,
     pub(crate) fusion_pipeline_cache: FusionPipelineCache,
     pub(crate) bind_group_cache: Arc<BindGroupCache>,

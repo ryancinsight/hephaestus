@@ -1,8 +1,8 @@
 //! ROCm instantiation of the shared stateful-update contract.
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_conformance::assert_stateful_update_contract;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_rocm::RocmDevice;
 use hephaestus_rocm::RocmStatefulUpdateOps;
 
@@ -11,7 +11,7 @@ fn adapterless_build_exports_the_stateful_update_surface() {
     assert_eq!(core::mem::size_of::<RocmStatefulUpdateOps>(), 0);
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_stateful_update_contract() {
     let device = match RocmDevice::try_default() {
@@ -25,7 +25,7 @@ fn rocm_satisfies_the_stateful_update_contract() {
     assert_stateful_update_contract::<_, _, f32>(&device, &RocmStatefulUpdateOps);
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_f64_stateful_update_contract() {
     let device = match RocmDevice::try_default() {

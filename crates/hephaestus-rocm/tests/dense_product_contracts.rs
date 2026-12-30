@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared dense-product conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::{
     assert_dense_composition_contract, assert_dense_matrix_function_contract,

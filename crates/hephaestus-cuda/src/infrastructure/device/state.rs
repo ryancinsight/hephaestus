@@ -1,7 +1,6 @@
 use super::context::CudaContext;
 use crate::application::pipeline::PipelineKey;
-use hephaestus_core::DeviceLimits;
-use hephaestus_core::FusionPipelineKey;
+use hephaestus_core::{DeviceInfo, DeviceLimits, FusionPipelineKey};
 use std::sync::Arc;
 
 /// An acquired CUDA device.
@@ -32,6 +31,7 @@ pub struct CudaDevice {
         >,
     >,
     pub(super) topology: Option<Arc<themis::GpuTopology>>,
+    pub(super) device_info: Arc<DeviceInfo>,
 }
 
 #[derive(Clone, Copy, Debug)]

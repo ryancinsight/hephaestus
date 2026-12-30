@@ -34,7 +34,7 @@ smallvec = { workspace = true }
 themis = { workspace = true }
 moirai-sync = { workspace = true }
 tracing = { workspace = true }
-libloading = { version = "0.9.1", optional = true }
+libloading = { workspace = true, optional = true }
 
 [dev-dependencies]
 hephaestus-conformance = { workspace = true }

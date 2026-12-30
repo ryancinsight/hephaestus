@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared staggered 3-D pair clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 
 use hephaestus_conformance::assert_staggered_3d_contract;
 use hephaestus_rocm::{RocmDevice, RocmStaggered3DOps};

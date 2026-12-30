@@ -21,13 +21,15 @@ doctest = false
 [features]
 default = []
 cuda = ["hephaestus-cuda/cuda"]
+rocm = ["hephaestus-rocm/rocm"]
 
 [dependencies]
 hephaestus-core = { workspace = true }
-# PyPI wheels remain portable across hosts without a CUDA toolkit. The CUDA
-# backend keeps its full Python surface and reports explicit unavailability;
-# source builds can opt into the real backend with `--features cuda`.
+# PyPI wheels remain portable across hosts without vendor toolkits. CUDA and
+# ROCm keep their full Python surface and report explicit unavailability;
+# source builds can opt into the real backends with `--features cuda,rocm`.
 hephaestus-cuda = { workspace = true, features = ["decomposition"] }
+hephaestus-rocm = { workspace = true, features = ["decomposition"] }
 hephaestus-wgpu = { workspace = true }
 # `multiple-pymethods` lets each operation-family module extend `PyArray`
 # with its own `#[pymethods]` block (one leaf module per family).

@@ -68,6 +68,14 @@ fn module_cases_share_process_state() {
             binding_size_limits_round_trip_and_lift_max_buffer_size as fn(),
         ),
         (
+            "device_info_classifies_intel_amd_nvidia_apple_and_software_adapters",
+            device_info_classifies_intel_amd_nvidia_apple_and_software_adapters as fn(),
+        ),
+        (
+            "wgpu_adapter_dedup_preserves_identical_multi_gpu_and_merges_cross_api",
+            wgpu_adapter_dedup_preserves_identical_multi_gpu_and_merges_cross_api as fn(),
+        ),
+        (
             "staging_pool_serves_sustained_readback_traffic",
             staging_pool_serves_sustained_readback_traffic as fn(),
         ),
@@ -342,4 +350,175 @@ fn binding_size_limits_round_trip_and_lift_max_buffer_size() {
         Some(uniform_binding)
     );
     assert_eq!(round_tripped.max_buffer_size, storage_binding);
+}
+
+fn mock_adapter_info(
+    name: &str,
+    vendor: u32,
+    device: u32,
+    device_type: wgpu::DeviceType,
+    backend: wgpu::Backend,
+) -> wgpu::AdapterInfo {
+    wgpu::AdapterInfo {
+        name: name.to_owned(),
+        vendor,
+        device,
+        device_type,
+        device_pci_bus_id: String::new(),
+        driver: String::new(),
+        driver_info: String::new(),
+        backend,
+        subgroup_min_size: 32,
+        subgroup_max_size: 32,
+        transient_saves_memory: Some(false),
+        limit_bucket: None,
+    }
+}
+
+fn device_info_classifies_intel_amd_nvidia_apple_and_software_adapters() {
+    use hephaestus_core::{DeviceKind, DeviceVendor};
+
+    let arc = WgpuDevice::device_info_from_adapter_info(
+        &mock_adapter_info(
+            "Intel(R) Arc(TM) A770 Graphics",
+            0x8086,
+            0x56A0,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::Backend::Vulkan,
+        ),
+        0,
+    );
+    assert_eq!(arc.vendor, DeviceVendor::Intel);
+    assert_eq!(arc.kind, DeviceKind::DiscreteGpu);
+
+    let intel_igpu = WgpuDevice::device_info_from_adapter_info(
+        &mock_adapter_info(
+            "Intel(R) UHD Graphics 770",
+            0x8086,
+            0xA780,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Vulkan,
+        ),
+        1,
+    );
+    assert_eq!(intel_igpu.vendor, DeviceVendor::Intel);
+    assert_eq!(intel_igpu.kind, DeviceKind::IntegratedGpu);
+
+    let amd_dgpu = WgpuDevice::device_info_from_adapter_info(
+        &mock_adapter_info(
+            "AMD Radeon RX 7900 XTX",
+            0x1002,
+            0x744C,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::Backend::Vulkan,
+        ),
+        2,
+    );
+    assert_eq!(amd_dgpu.vendor, DeviceVendor::Amd);
+    assert_eq!(amd_dgpu.kind, DeviceKind::DiscreteGpu);
+
+    let mut nvidia_info = mock_adapter_info(
+        "NVIDIA GeForce RTX 4090",
+        0x10DE,
+        0x2684,
+        wgpu::DeviceType::DiscreteGpu,
+        wgpu::Backend::Vulkan,
+    );
+    nvidia_info.device_pci_bus_id = "0000:01:00.0".to_owned();
+    let nvidia = WgpuDevice::device_info_from_adapter_info(&nvidia_info, 3);
+    assert_eq!(nvidia.vendor, DeviceVendor::Nvidia);
+    assert_eq!(nvidia.kind, DeviceKind::DiscreteGpu);
+    assert_eq!(
+        nvidia.pci_bus_id,
+        hephaestus_core::PciBusId::parse("0000:01:00.0")
+    );
+
+    let apple = WgpuDevice::device_info_from_adapter_info(
+        &mock_adapter_info(
+            "Apple M4 Max",
+            0x106B,
+            0,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::Backend::Metal,
+        ),
+        4,
+    );
+    assert_eq!(apple.vendor, DeviceVendor::Apple);
+    assert_eq!(apple.kind, DeviceKind::IntegratedGpu);
+
+    let llvmpipe = WgpuDevice::device_info_from_adapter_info(
+        &mock_adapter_info(
+            "llvmpipe (LLVM 18)",
+            0x10005,
+            0,
+            wgpu::DeviceType::Cpu,
+            wgpu::Backend::Vulkan,
+        ),
+        5,
+    );
+    assert_eq!(llvmpipe.kind, DeviceKind::SoftwareGpu);
+
+    let warp = WgpuDevice::device_info_from_adapter_info(
+        &mock_adapter_info(
+            "Microsoft Basic Render Driver",
+            0x1414,
+            0x008C,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::Backend::Dx12,
+        ),
+        6,
+    );
+    assert_eq!(warp.vendor, DeviceVendor::Microsoft);
+    assert_eq!(warp.kind, DeviceKind::SoftwareGpu);
+}
+
+fn wgpu_adapter_dedup_preserves_identical_multi_gpu_and_merges_cross_api() {
+    let arc_vk_a = mock_adapter_info(
+        "Intel(R) Arc(TM) A770 Graphics",
+        0x8086,
+        0x56A0,
+        wgpu::DeviceType::DiscreteGpu,
+        wgpu::Backend::Vulkan,
+    );
+    let arc_vk_b = arc_vk_a.clone();
+    // Same graphics API backend with missing PCI IDs must keep both physical GPUs.
+    assert!(!WgpuDevice::adapters_refer_to_same_device(
+        &arc_vk_a, &arc_vk_b
+    ));
+
+    // Same graphics API backend with distinct PCI IDs keeps both GPUs.
+    let mut rtx_a = mock_adapter_info(
+        "NVIDIA GeForce RTX 4090",
+        0x10DE,
+        0x2684,
+        wgpu::DeviceType::DiscreteGpu,
+        wgpu::Backend::Vulkan,
+    );
+    rtx_a.device_pci_bus_id = "0000:01:00.0".to_owned();
+    let mut rtx_b = rtx_a.clone();
+    rtx_b.device_pci_bus_id = "0000:02:00.0".to_owned();
+    assert!(!WgpuDevice::adapters_refer_to_same_device(&rtx_a, &rtx_b));
+
+    // Different graphics APIs without PCI IDs deduplicate by vendor/device/type/name.
+    let arc_dx12 = mock_adapter_info(
+        "Intel(R) Arc(TM) A770 Graphics",
+        0x8086,
+        0x56A0,
+        wgpu::DeviceType::DiscreteGpu,
+        wgpu::Backend::Dx12,
+    );
+    assert!(WgpuDevice::adapters_refer_to_same_device(
+        &arc_vk_a, &arc_dx12
+    ));
+
+    // Different graphics APIs with matching PCI IDs deduplicate (case-insensitively).
+    let mut rtx_gl = mock_adapter_info(
+        "RTX 4090/PCIe/SSE2",
+        0x10DE,
+        0x2684,
+        wgpu::DeviceType::DiscreteGpu,
+        wgpu::Backend::Gl,
+    );
+    rtx_gl.device_pci_bus_id = "0000:01:00.0".to_owned();
+    assert!(WgpuDevice::adapters_refer_to_same_device(&rtx_a, &rtx_gl));
 }

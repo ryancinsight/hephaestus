@@ -5,17 +5,16 @@ use hephaestus_core::DeviceBuffer;
 
 use super::{
     DevicePtr,
-    device::{RocmContext, check_status},
+    device::{CurrentHipDevice, RocmContext, check_status},
 };
 
 /// A typed, device-resident linear ROCm allocation.
 ///
 /// `T` is carried through `PhantomData` so a buffer's element type remains part
 /// of the Rust contract while the HIP runtime sees only an opaque address.
-/// The address is stored as an integer, exactly like the CUDA backend: raw
-/// pointers are neither `Send` nor `Sync`, and the retained device state of a
-/// tracked op must be both. Conversions happen only at this module's FFI
-/// boundary, so launch and transfer code keeps receiving `DevicePtr`.
+/// The address is stored as an integer, matching the CUDA backend: raw
+/// pointers are neither `Send` nor `Sync`, and retained device state must be
+/// both.
 #[derive(Debug)]
 pub struct RocmBuffer<T> {
     ptr: u64,
@@ -74,16 +73,23 @@ impl<T> Drop for RocmBuffer<T> {
         if self.ptr == 0 {
             return;
         }
+        let driver = self.context.driver();
+        let previous = CurrentHipDevice::capture(driver);
         if self.context.set_current().is_err() {
             debug_assert!(false, "ROCm buffer drop: device selection failed");
+            if let Some(prev) = previous {
+                prev.restore();
+            }
             return;
         }
         // SAFETY: `self.ptr` is non-zero, was returned by `hipMalloc` for the
         // recorded device, and this buffer owns that allocation exactly once.
-        // HIP is 64-bit-only, so the address round-trips through `u64` exactly.
-        let status = unsafe { cubecl_hip_sys::hipFree(self.ptr as DevicePtr) };
-        if let Err(error) = check_status(status, "hipFree") {
+        let status = unsafe { (driver.free)(self.ptr as DevicePtr) };
+        if let Err(error) = check_status(driver, status, "hipFree") {
             debug_assert!(false, "ROCm buffer drop failed: {error}");
+        }
+        if let Some(prev) = previous {
+            prev.restore();
         }
     }
 }

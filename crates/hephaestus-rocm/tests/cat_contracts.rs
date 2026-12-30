@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared concatenation conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_cat_contract;
 use hephaestus_rocm::{RocmCatOps, RocmDevice};
 

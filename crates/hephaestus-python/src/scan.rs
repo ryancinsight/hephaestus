@@ -42,6 +42,18 @@ impl PyArray {
                     )
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
                 }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    hephaestus_rocm::cumsum(
+                        device,
+                        hephaestus_rocm::StridedOperand {
+                            buffer,
+                            layout: &layout,
+                        },
+                        axis,
+                        hephaestus_core::BlockWidth::DEFAULT,
+                    )
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+                }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
                 }),

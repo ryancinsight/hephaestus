@@ -5,7 +5,7 @@
 //! [`hephaestus_core::SparseOperatorOps`]; this file only supplies the device
 //! and the backend's seam value.
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_batch_submit_contract, assert_sparse_operator_contract};
 
 const SPARSE_STORAGE_SOURCE: &str = include_str!("../src/application/sparse/matrix.rs");
@@ -24,10 +24,10 @@ fn csr_heap_readbacks_are_provider_owned() {
         "ROCm CSR reconstruction must not initialize heap vectors before download"
     );
 }
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_rocm::{RocmDevice, RocmSparseOps};
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_sparse_operator_contract() {
     let device = match RocmDevice::try_default() {

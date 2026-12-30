@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared conditional-selection conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{assert_where_contract, assert_where_special_cond_values};
 use hephaestus_rocm::{RocmDevice, RocmWhereOps};
 

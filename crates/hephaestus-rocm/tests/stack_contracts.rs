@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared stacking conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::assert_stack_contract;
 use hephaestus_rocm::{RocmDevice, RocmStackOps};
 

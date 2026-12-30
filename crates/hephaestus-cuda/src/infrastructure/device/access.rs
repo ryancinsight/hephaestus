@@ -54,6 +54,13 @@ impl CudaDevice {
         self.topology.as_deref()
     }
 
+    /// Backend-neutral hardware identity metadata for this CUDA device.
+    #[must_use]
+    #[inline]
+    pub fn device_info(&self) -> &hephaestus_core::DeviceInfo {
+        &self.device_info
+    }
+
     /// The owning CUDA context (module lifetime management).
     #[inline]
     pub(crate) fn cuda_context(&self) -> &Arc<CudaContext> {
@@ -140,6 +147,11 @@ impl CudaDevice {
         offset: usize,
         out: &mut [T],
     ) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA buffer belongs to a different device context".to_owned(),
+            });
+        }
         validate_slice_alignment(out)?;
         let end =
             offset
@@ -165,7 +177,13 @@ impl CudaDevice {
             })?;
         let bytes = std::mem::size_of_val(out);
 
-        let src_ptr = buffer.raw() + byte_offset;
+        let src_ptr = buffer.raw().checked_add(byte_offset).ok_or_else(|| {
+            HephaestusError::TransferFailed {
+                message: format!(
+                    "download_sub_buffer device pointer overflow at byte offset {byte_offset}"
+                ),
+            }
+        })?;
         // SAFETY: `src_ptr` is a valid device pointer offset from a pointer allocated by this device;
         // `out` is `bytes` of writable host memory (`T: Pod`).
         let res = unsafe {
@@ -186,6 +204,11 @@ impl CudaDevice {
         offset: usize,
         host: &[T],
     ) -> Result<()> {
+        if !buffer.belongs_to(self) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "CUDA buffer belongs to a different device context".to_owned(),
+            });
+        }
         validate_slice_alignment(host)?;
         let end =
             offset
@@ -214,7 +237,13 @@ impl CudaDevice {
             })?;
         let bytes = std::mem::size_of_val(host);
 
-        let dest_ptr = buffer.raw() + byte_offset;
+        let dest_ptr = buffer.raw().checked_add(byte_offset).ok_or_else(|| {
+            HephaestusError::TransferFailed {
+                message: format!(
+                    "write_sub_buffer device pointer overflow at byte offset {byte_offset}"
+                ),
+            }
+        })?;
         // SAFETY: `dest_ptr` is a valid device pointer offset from a pointer allocated by this device;
         // `host` is `bytes` of readable host memory (`T: Pod`).
         let res = unsafe {

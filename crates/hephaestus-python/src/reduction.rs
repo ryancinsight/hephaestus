@@ -90,6 +90,40 @@ impl PyArray {
                     }
                     .map(|buffer| BackendBuffer::Cuda(Arc::new(buffer)))
                 }
+                (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                    let operand = hephaestus_rocm::StridedOperand {
+                        buffer,
+                        layout: &layout,
+                    };
+                    match op {
+                        "sum_axis" => hephaestus_rocm::sum_axis(
+                            device,
+                            operand,
+                            axis,
+                            hephaestus_core::BlockWidth::DEFAULT,
+                        ),
+                        "mean_axis" => hephaestus_rocm::mean_axis(
+                            device,
+                            operand,
+                            axis,
+                            hephaestus_core::BlockWidth::DEFAULT,
+                        ),
+                        "min_axis" => hephaestus_rocm::min_axis(
+                            device,
+                            operand,
+                            axis,
+                            hephaestus_core::BlockWidth::DEFAULT,
+                        ),
+                        "max_axis" => hephaestus_rocm::max_axis(
+                            device,
+                            operand,
+                            axis,
+                            hephaestus_core::BlockWidth::DEFAULT,
+                        ),
+                        _ => unreachable!("invariant: axis reducer is selected by wrapper"),
+                    }
+                    .map(|buffer| BackendBuffer::Rocm(Arc::new(buffer)))
+                }
                 _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                     message: "array buffer belongs to a different backend".to_string(),
                 }),
@@ -113,9 +147,7 @@ impl PyArray {
         let dev = self.device.clone();
         let buf = self.buffer.clone();
         let out_buf = py
-            .detach(move || {
-                backend_reduction!(&dev, &buf, hephaestus_wgpu::SumOp, hephaestus_cuda::SumOp)
-            })
+            .detach(move || backend_reduction!(&dev, &buf, SumOp))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
             buffer: out_buf,
@@ -128,9 +160,7 @@ impl PyArray {
         let dev = self.device.clone();
         let buf = self.buffer.clone();
         let out_buf = py
-            .detach(move || {
-                backend_reduction!(&dev, &buf, hephaestus_wgpu::MinOp, hephaestus_cuda::MinOp)
-            })
+            .detach(move || backend_reduction!(&dev, &buf, MinOp))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
             buffer: out_buf,
@@ -143,9 +173,7 @@ impl PyArray {
         let dev = self.device.clone();
         let buf = self.buffer.clone();
         let out_buf = py
-            .detach(move || {
-                backend_reduction!(&dev, &buf, hephaestus_wgpu::MaxOp, hephaestus_cuda::MaxOp)
-            })
+            .detach(move || backend_reduction!(&dev, &buf, MaxOp))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
             buffer: out_buf,
@@ -160,15 +188,8 @@ impl PyArray {
         let len = self.buffer.len();
         let out_buf = py
             .detach(move || {
-                let summed =
-                    backend_reduction!(&dev, &buf, hephaestus_wgpu::SumOp, hephaestus_cuda::SumOp)?;
-                backend_scalar!(
-                    &dev,
-                    &summed,
-                    1.0 / len as f32,
-                    hephaestus_wgpu::MulOp,
-                    hephaestus_cuda::MulOp
-                )
+                let summed = backend_reduction!(&dev, &buf, SumOp)?;
+                backend_scalar!(&dev, &summed, 1.0 / len as f32, MulOp)
             })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
@@ -205,32 +226,16 @@ impl PyArray {
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let dev = self.device.clone();
                 let buf = self.buffer.clone();
-                py.detach(move || {
-                    backend_norm!(
-                        &dev,
-                        &buf,
-                        layout,
-                        hephaestus_wgpu::norm_l1,
-                        hephaestus_cuda::norm_l1
-                    )
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                py.detach(move || backend_norm!(&dev, &buf, layout, norm_l1))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             }
             2 => {
                 let layout = Layout::c_contiguous([self.shape[0], self.shape[1]])
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let dev = self.device.clone();
                 let buf = self.buffer.clone();
-                py.detach(move || {
-                    backend_norm!(
-                        &dev,
-                        &buf,
-                        layout,
-                        hephaestus_wgpu::norm_l1,
-                        hephaestus_cuda::norm_l1
-                    )
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                py.detach(move || backend_norm!(&dev, &buf, layout, norm_l1))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             }
             _ => return Err(PyValueError::new_err("norm only supports 1D or 2D arrays")),
         };
@@ -248,32 +253,16 @@ impl PyArray {
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let dev = self.device.clone();
                 let buf = self.buffer.clone();
-                py.detach(move || {
-                    backend_norm!(
-                        &dev,
-                        &buf,
-                        layout,
-                        hephaestus_wgpu::norm_l2,
-                        hephaestus_cuda::norm_l2
-                    )
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                py.detach(move || backend_norm!(&dev, &buf, layout, norm_l2))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             }
             2 => {
                 let layout = Layout::c_contiguous([self.shape[0], self.shape[1]])
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let dev = self.device.clone();
                 let buf = self.buffer.clone();
-                py.detach(move || {
-                    backend_norm!(
-                        &dev,
-                        &buf,
-                        layout,
-                        hephaestus_wgpu::norm_l2,
-                        hephaestus_cuda::norm_l2
-                    )
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                py.detach(move || backend_norm!(&dev, &buf, layout, norm_l2))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             }
             _ => return Err(PyValueError::new_err("norm only supports 1D or 2D arrays")),
         };
@@ -291,32 +280,16 @@ impl PyArray {
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let dev = self.device.clone();
                 let buf = self.buffer.clone();
-                py.detach(move || {
-                    backend_norm!(
-                        &dev,
-                        &buf,
-                        layout,
-                        hephaestus_wgpu::norm_max,
-                        hephaestus_cuda::norm_max
-                    )
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                py.detach(move || backend_norm!(&dev, &buf, layout, norm_max))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             }
             2 => {
                 let layout = Layout::c_contiguous([self.shape[0], self.shape[1]])
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let dev = self.device.clone();
                 let buf = self.buffer.clone();
-                py.detach(move || {
-                    backend_norm!(
-                        &dev,
-                        &buf,
-                        layout,
-                        hephaestus_wgpu::norm_max,
-                        hephaestus_cuda::norm_max
-                    )
-                })
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                py.detach(move || backend_norm!(&dev, &buf, layout, norm_max))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             }
             _ => return Err(PyValueError::new_err("norm only supports 1D or 2D arrays")),
         };

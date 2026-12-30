@@ -1,5 +1,6 @@
 use crate::array::PyArray;
-use crate::backend::{BackendBuffer, BackendDevice, clone_cuda_buffer};
+use crate::backend::{BackendBuffer, BackendDevice, clone_cuda_buffer, clone_rocm_buffer};
+use hephaestus_core::ComputeDevice;
 use leto::Layout;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -42,6 +43,17 @@ pub(crate) fn hessenberg(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyAr
                 Ok((
                     clone_cuda_buffer(device, decomp.q_buffer())?,
                     clone_cuda_buffer(device, decomp.h_buffer())?,
+                ))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::hessenberg(device, op)?;
+                Ok((
+                    clone_rocm_buffer(device, decomp.q_buffer())?,
+                    clone_rocm_buffer(device, decomp.h_buffer())?,
                 ))
             }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
@@ -102,6 +114,18 @@ pub(crate) fn bidiagonalize(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, P
                     clone_cuda_buffer(device, decomp.u_buffer())?,
                     clone_cuda_buffer(device, decomp.b_buffer())?,
                     clone_cuda_buffer(device, decomp.v_buffer())?,
+                ))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::bidiagonalize(device, op)?;
+                Ok((
+                    clone_rocm_buffer(device, decomp.u_buffer())?,
+                    clone_rocm_buffer(device, decomp.b_buffer())?,
+                    clone_rocm_buffer(device, decomp.v_buffer())?,
                 ))
             }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
@@ -186,6 +210,27 @@ pub(crate) fn qr(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyArray)> {
                     vec![m, n],
                 ))
             }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::qr_decompose_blocked(device, op)?;
+                let q_host = decomp.inner().q();
+                let r_host = decomp.inner().r();
+                let (q_shape, r_shape) = (
+                    vec![q_host.shape()[0], q_host.shape()[1]],
+                    vec![r_host.shape()[0], r_host.shape()[1]],
+                );
+                let q_buffer = device.upload(leto::Storage::as_slice(q_host.storage()))?;
+                let r_buffer = device.upload(leto::Storage::as_slice(r_host.storage()))?;
+                Ok((
+                    BackendBuffer::Rocm(Arc::new(q_buffer)),
+                    BackendBuffer::Rocm(Arc::new(r_buffer)),
+                    q_shape,
+                    r_shape,
+                ))
+            }
             _ => Err(hephaestus_core::HephaestusError::DispatchFailed {
                 message: "array buffer belongs to a different backend".to_string(),
             }),
@@ -248,6 +293,22 @@ pub(crate) fn col_piv_qr(py: Python<'_>, a: &PyArray) -> PyResult<(PyArray, PyAr
                 Ok((
                     clone_cuda_buffer(device, decomp.q())?,
                     clone_cuda_buffer(device, decomp.r())?,
+                    m,
+                    n,
+                    perm,
+                ))
+            }
+            (BackendDevice::Rocm(device), BackendBuffer::Rocm(buffer)) => {
+                let op = hephaestus_rocm::StridedOperand {
+                    buffer,
+                    layout: &layout,
+                };
+                let decomp = hephaestus_rocm::col_piv_qr(device, op)?;
+                let (m, n) = decomp.shape();
+                let perm = decomp.permutation().iter().map(|&x| x as u64).collect();
+                Ok((
+                    clone_rocm_buffer(device, decomp.q())?,
+                    clone_rocm_buffer(device, decomp.r())?,
                     m,
                     n,
                     perm,

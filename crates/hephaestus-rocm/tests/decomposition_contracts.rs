@@ -7,9 +7,9 @@
 
 #![cfg(feature = "decomposition")]
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_conformance::assert_decomposition_contract;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 use hephaestus_rocm::{RocmDecompositionOps, RocmDevice};
 
 const DECOMPOSITION_SOURCES: &[(&str, &str)] = &[
@@ -92,7 +92,7 @@ fn assert_direct_downloads_are_one_word_stack_reads(provider: &str, name: &str, 
     }
 }
 
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 #[test]
 fn rocm_satisfies_the_decomposition_contract() {
     let device = match RocmDevice::try_default() {

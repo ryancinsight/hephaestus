@@ -1,16 +1,16 @@
-#![cfg_attr(not(all(feature = "rocm", target_os = "linux")), forbid(unsafe_code))]
+#![cfg_attr(not(feature = "rocm"), forbid(unsafe_code))]
 #![deny(missing_docs)]
 
 //! # hephaestus-rocm
 //!
 //! Native AMD ROCm/HIP device substrate for the Atlas accelerator stack.
 //!
-//! The `rocm` feature enables the Linux HIP runtime implementation. Windows
-//! HIP SDK provides only a subset of ROCm, so this backend needs a separately
-//! validated substrate before it can support Windows.
-//! See <https://rocm.docs.amd.com/projects/install-on-windows/en/latest/conceptual/component-support.html>.
-//! Without that feature, [`RocmDevice::try_default`] returns a typed unavailable-device
-//! error and the crate remains buildable on hosts without ROCm. The backend
+//! The `rocm` feature enables the dynamically loaded HIP runtime and hipRTC
+//! compiler (no build-time ROCm SDK or import library required). On hosts
+//! without a ROCm runtime installed, [`RocmDevice::try_default`] returns a
+//! typed [`HephaestusError::AdapterUnavailable`] error. Without the `rocm`
+//! feature, the crate compiles as a zero-dependency stub with the same typed
+//! unavailable-device behavior. The backend
 //! implements the shared [`hephaestus_core::ComputeDevice`] seam for device
 //! acquisition, typed device buffers, host/device transfers, and
 //! synchronization, and hipRTC/module-launched elementwise, reduction,
@@ -27,9 +27,6 @@
 //! eigenvalue decompositions.
 //!
 //! [`hephaestus_core::ComputeDevice`]: hephaestus_core::ComputeDevice
-
-#[cfg(all(feature = "rocm", not(target_os = "linux")))]
-compile_error!("the hephaestus-rocm `rocm` feature requires a Linux ROCm installation");
 
 mod infrastructure;
 
@@ -74,7 +71,7 @@ pub use application::elementwise::{
 };
 pub use application::elementwise_seam::RocmElementwiseOps;
 pub use application::embedding_seam::RocmEmbeddingOps;
-#[cfg(all(feature = "rocm", target_os = "linux"))]
+#[cfg(feature = "rocm")]
 pub use application::full_reduction_seam::{RocmFullReductionOps, RocmPreparedFullReduction};
 pub use application::fusion::RocmFusionOps;
 pub use application::gather_seam::RocmGatherOps;

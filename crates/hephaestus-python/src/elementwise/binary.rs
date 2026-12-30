@@ -17,15 +17,7 @@ impl PyArray {
             let buf = self.buffer.clone();
             let other_buf = other_arr.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_binary!(
-                        &dev,
-                        &buf,
-                        &other_buf,
-                        hephaestus_wgpu::AddOp,
-                        hephaestus_cuda::AddOp
-                    )
-                })
+                .detach(move || backend_binary!(&dev, &buf, &other_buf, AddOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -36,15 +28,7 @@ impl PyArray {
             let dev = self.device.clone();
             let buf = self.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_scalar!(
-                        &dev,
-                        &buf,
-                        val,
-                        hephaestus_wgpu::AddOp,
-                        hephaestus_cuda::AddOp
-                    )
-                })
+                .detach(move || backend_scalar!(&dev, &buf, val, AddOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -72,15 +56,7 @@ impl PyArray {
             let buf = self.buffer.clone();
             let other_buf = other_arr.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_binary!(
-                        &dev,
-                        &buf,
-                        &other_buf,
-                        hephaestus_wgpu::SubOp,
-                        hephaestus_cuda::SubOp
-                    )
-                })
+                .detach(move || backend_binary!(&dev, &buf, &other_buf, SubOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -91,15 +67,7 @@ impl PyArray {
             let dev = self.device.clone();
             let buf = self.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_scalar!(
-                        &dev,
-                        &buf,
-                        val,
-                        hephaestus_wgpu::SubOp,
-                        hephaestus_cuda::SubOp
-                    )
-                })
+                .detach(move || backend_scalar!(&dev, &buf, val, SubOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -117,15 +85,8 @@ impl PyArray {
             let buf = self.buffer.clone();
             let out_buf = py
                 .detach(move || {
-                    let negated =
-                        backend_unary!(&dev, &buf, hephaestus_wgpu::NegOp, hephaestus_cuda::NegOp)?;
-                    backend_scalar!(
-                        &dev,
-                        &negated,
-                        val,
-                        hephaestus_wgpu::AddOp,
-                        hephaestus_cuda::AddOp
-                    )
+                    let negated = backend_unary!(&dev, &buf, NegOp)?;
+                    backend_scalar!(&dev, &negated, val, AddOp)
                 })
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
@@ -150,15 +111,7 @@ impl PyArray {
             let buf = self.buffer.clone();
             let other_buf = other_arr.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_binary!(
-                        &dev,
-                        &buf,
-                        &other_buf,
-                        hephaestus_wgpu::MulOp,
-                        hephaestus_cuda::MulOp
-                    )
-                })
+                .detach(move || backend_binary!(&dev, &buf, &other_buf, MulOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -169,15 +122,7 @@ impl PyArray {
             let dev = self.device.clone();
             let buf = self.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_scalar!(
-                        &dev,
-                        &buf,
-                        val,
-                        hephaestus_wgpu::MulOp,
-                        hephaestus_cuda::MulOp
-                    )
-                })
+                .detach(move || backend_scalar!(&dev, &buf, val, MulOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -205,15 +150,7 @@ impl PyArray {
             let buf = self.buffer.clone();
             let other_buf = other_arr.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_binary!(
-                        &dev,
-                        &buf,
-                        &other_buf,
-                        hephaestus_wgpu::DivOp,
-                        hephaestus_cuda::DivOp
-                    )
-                })
+                .detach(move || backend_binary!(&dev, &buf, &other_buf, DivOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -224,15 +161,7 @@ impl PyArray {
             let dev = self.device.clone();
             let buf = self.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_scalar!(
-                        &dev,
-                        &buf,
-                        val,
-                        hephaestus_wgpu::DivOp,
-                        hephaestus_cuda::DivOp
-                    )
-                })
+                .detach(move || backend_scalar!(&dev, &buf, val, DivOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -250,19 +179,8 @@ impl PyArray {
             let buf = self.buffer.clone();
             let out_buf = py
                 .detach(move || {
-                    let recip = backend_unary!(
-                        &dev,
-                        &buf,
-                        hephaestus_wgpu::RecipOp,
-                        hephaestus_cuda::RecipOp
-                    )?;
-                    backend_scalar!(
-                        &dev,
-                        &recip,
-                        val,
-                        hephaestus_wgpu::MulOp,
-                        hephaestus_cuda::MulOp
-                    )
+                    let recip = backend_unary!(&dev, &buf, RecipOp)?;
+                    backend_scalar!(&dev, &recip, val, MulOp)
                 })
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
@@ -295,15 +213,7 @@ impl PyArray {
             let buf = self.buffer.clone();
             let other_buf = other_arr.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_binary!(
-                        &dev,
-                        &buf,
-                        &other_buf,
-                        hephaestus_wgpu::PowOp,
-                        hephaestus_cuda::PowOp
-                    )
-                })
+                .detach(move || backend_binary!(&dev, &buf, &other_buf, PowOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -314,15 +224,7 @@ impl PyArray {
             let dev = self.device.clone();
             let buf = self.buffer.clone();
             let out_buf = py
-                .detach(move || {
-                    backend_scalar!(
-                        &dev,
-                        &buf,
-                        val,
-                        hephaestus_wgpu::PowOp,
-                        hephaestus_cuda::PowOp
-                    )
-                })
+                .detach(move || backend_scalar!(&dev, &buf, val, PowOp))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {
                 buffer: out_buf,
@@ -352,19 +254,8 @@ impl PyArray {
             let ln_val = val.ln();
             let out_buf = py
                 .detach(move || {
-                    let scaled = backend_scalar!(
-                        &dev,
-                        &buf,
-                        ln_val,
-                        hephaestus_wgpu::MulOp,
-                        hephaestus_cuda::MulOp
-                    )?;
-                    backend_unary!(
-                        &dev,
-                        &scaled,
-                        hephaestus_wgpu::ExpOp,
-                        hephaestus_cuda::ExpOp
-                    )
+                    let scaled = backend_scalar!(&dev, &buf, ln_val, MulOp)?;
+                    backend_unary!(&dev, &scaled, ExpOp)
                 })
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             Ok(Self {

@@ -1,6 +1,6 @@
 //! ROCm instantiation of the shared embedding-gather conformance clauses.
 
-#![cfg(all(feature = "rocm", target_os = "linux"))]
+#![cfg(feature = "rocm")]
 use hephaestus_conformance::{
     assert_embedding_gather_contract, assert_embedding_gather_rejects_out_of_range_index,
     assert_embedding_scatter_add_accumulates_in_position_order,
