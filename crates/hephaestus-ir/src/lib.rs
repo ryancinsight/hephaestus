@@ -1133,4 +1133,322 @@ int main(void) {
         assert!(ptx_b.contains("mov.u64 %rd_s1, smem$kernel_b$bar;"));
         assert!(!ptx_b.contains("smem$kernel_a$"));
     }
+
+    fn vendor_test_kernels() -> Vec<ComputeModule> {
+        let mut edge_b = ComputeBuilder::new("edge_ops", WorkgroupSize::new_1d(32));
+        let dst_i = edge_b.storage_buffer::<i32>("dst_i", 0, 0, BufferAccess::ReadWrite);
+        let dst_f = edge_b.storage_buffer::<f32>("dst_f", 0, 1, BufferAccess::ReadWrite);
+        let gid = edge_b.builtin(BuiltinId::GlobalIdX);
+        let min_i = edge_b.const_i32(i32::MIN);
+        let two = edge_b.const_i32(2);
+        let sh = edge_b.binary(BinaryOp::Shr, min_i, two);
+        let shl = edge_b.binary(BinaryOp::Shl, sh, two);
+        edge_b.store_storage(dst_i, gid, shl);
+        let a = edge_b.const_f32(7.5);
+        let b_f = edge_b.const_f32(2.0);
+        let rem = edge_b.binary(BinaryOp::Rem, a, b_f);
+        edge_b.store_storage(dst_f, gid, rem);
+        let edge_mod = edge_b.build().unwrap();
+
+        let mut zero_b = ComputeBuilder::new("zero_init_scalars", WorkgroupSize::new_1d(32));
+        let z_di = zero_b.storage_buffer::<i32>("dst_i", 0, 0, BufferAccess::ReadWrite);
+        let z_du = zero_b.storage_buffer::<u32>("dst_u", 0, 1, BufferAccess::ReadWrite);
+        let z_df = zero_b.storage_buffer::<f32>("dst_f", 0, 2, BufferAccess::ReadWrite);
+        let zgid = zero_b.builtin(BuiltinId::GlobalIdX);
+        let vb = zero_b.alloc_var_ty(IrType::Scalar(ScalarType::Bool));
+        let vi = zero_b.alloc_var_ty(IrType::Scalar(ScalarType::I32));
+        let vu = zero_b.alloc_var_ty(IrType::Scalar(ScalarType::U32));
+        let vf = zero_b.alloc_var_ty(IrType::Scalar(ScalarType::F32));
+        let rb = zero_b.load_var::<bool>(vb);
+        let ri = zero_b.load_var::<i32>(vi);
+        let ru = zero_b.load_var::<u32>(vu);
+        let rf = zero_b.load_var::<f32>(vf);
+        let one_i = zero_b.const_i32(1);
+        let sel_i = zero_b.select(rb, one_i, ri);
+        zero_b.store_storage(z_di, zgid, sel_i);
+        zero_b.store_storage(z_du, zgid, ru);
+        zero_b.store_storage(z_df, zgid, rf);
+        let zero_scalars_mod = zero_b.build().unwrap();
+
+        let mut cb_b = ComputeBuilder::new("const_bool_ops", WorkgroupSize::new_1d(32));
+        let cb_dst = cb_b.storage_buffer::<u32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let cb_gid = cb_b.builtin(BuiltinId::GlobalIdX);
+        let cb_t = cb_b.const_bool(true);
+        let cb_f = cb_b.const_bool(false);
+        let cb_eq = cb_b.compare(CompareOp::Eq, cb_t, cb_f);
+        let cb_or = cb_b.logical(LogicalOp::Or, cb_eq, cb_t);
+        let cb_1 = cb_b.const_u32(1);
+        let cb_0 = cb_b.const_u32(0);
+        let cb_sel = cb_b.select(cb_or, cb_1, cb_0);
+        cb_b.store_storage(cb_dst, cb_gid, cb_sel);
+        let const_bool_mod = cb_b.build().unwrap();
+
+        let mut f64_b = ComputeBuilder::new("f64_ops", WorkgroupSize::new_1d(32));
+        let d_dst = f64_b.storage_buffer::<f64>("dst_d", 0, 0, BufferAccess::ReadWrite);
+        let d_gid = f64_b.builtin(BuiltinId::GlobalIdX);
+        let vd = f64_b.alloc_var_ty(IrType::Scalar(ScalarType::F64));
+        let rd = f64_b.load_var::<f64>(vd);
+        let cf = f64_b.const_f32(1.5);
+        let widened = f64_b.cast_raw(cf.raw(), ScalarType::F64);
+        let sum_d = f64_b.binary_raw(BinaryOp::Add, rd.raw(), widened);
+        let fr_d = f64_b.unary_raw(UnaryOp::Fract, sum_d);
+        f64_b.store_storage_raw(d_dst, d_gid.raw(), fr_d);
+        let f64_mod = f64_b.build().unwrap();
+
+        let mut vec_b = ComputeBuilder::new("mixed_layout", WorkgroupSize::new_1d(32));
+        let src3 = vec_b.storage_buffer_ty(
+            "src3",
+            0,
+            0,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadOnly,
+        );
+        let dst3 = vec_b.storage_buffer_ty(
+            "dst3",
+            0,
+            1,
+            IrType::Vec3(ScalarType::F32),
+            BufferAccess::ReadWrite,
+        );
+        let u0 = vec_b.uniform_buffer(
+            "u0",
+            0,
+            2,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)),
+                ("b", IrType::Vec2(ScalarType::F32)),
+                ("c", IrType::Scalar(ScalarType::F32)),
+                ("d", IrType::Vec3(ScalarType::F32)),
+                ("e", IrType::Scalar(ScalarType::F32)),
+                ("len", IrType::Scalar(ScalarType::U32)),
+            ],
+        );
+        let vgid = vec_b.builtin(BuiltinId::GlobalIdX);
+        let zv = vec_b.alloc_var_ty(IrType::Vec3(ScalarType::F32));
+        let zvr = vec_b.load_var_raw(zv);
+        let ud = vec_b.load_uniform_raw(u0, 3);
+        let s3 = vec_b.load_storage_raw(src3, vgid.raw());
+        let sum3 = vec_b.binary_raw(BinaryOp::Add, s3, ud);
+        let out3 = vec_b.binary_raw(BinaryOp::Add, sum3, zvr);
+        vec_b.store_storage_raw(dst3, vgid.raw(), out3);
+        let vec_mod = vec_b.build().unwrap();
+
+        let mut f16_b = ComputeBuilder::new("f16_layout", WorkgroupSize::new_1d(32));
+        let f16_dst = f16_b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let f16_u = f16_b.uniform_buffer(
+            "u16",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F16)),
+                ("b", IrType::Scalar(ScalarType::F16)),
+                ("c", IrType::Vec3(ScalarType::F16)),
+                ("d", IrType::Scalar(ScalarType::F16)),
+            ],
+        );
+        let fgid = f16_b.builtin(BuiltinId::GlobalIdX);
+        let ha = f16_b.load_uniform_raw(f16_u, 0);
+        let hb = f16_b.load_uniform_raw(f16_u, 1);
+        let hc = f16_b.load_uniform_raw(f16_u, 2);
+        let hd = f16_b.load_uniform_raw(f16_u, 3);
+        let hc_z = f16_b.vec_extract(hc, 2);
+        let fa = f16_b.cast_raw(ha, ScalarType::F32);
+        let fb = f16_b.cast_raw(hb, ScalarType::F32);
+        let fc = f16_b.cast_raw(hc_z, ScalarType::F32);
+        let fd = f16_b.cast_raw(hd, ScalarType::F32);
+        let fs0 = f16_b.binary_raw(BinaryOp::Add, fa, fb);
+        let fs1 = f16_b.binary_raw(BinaryOp::Add, fs0, fc);
+        let fs2 = f16_b.binary_raw(BinaryOp::Add, fs1, fd);
+        f16_b.store_storage_raw(f16_dst, fgid.raw(), fs2);
+        let f16_mod = f16_b.build().unwrap();
+
+        let mut kw_b = ComputeBuilder::new("kw_shared", WorkgroupSize::new_1d(32));
+        let kw_dst = kw_b.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let s_min = kw_b.shared_array::<f32>("min", 16);
+        let s_bar = kw_b.shared_array::<f32>("bar", 32);
+        let lid = kw_b.builtin(BuiltinId::LocalIdX);
+        let one = kw_b.const_f32(1.0);
+        kw_b.store_shared(s_min, lid, one);
+        kw_b.store_shared(s_bar, lid, one);
+        kw_b.workgroup_barrier();
+        let sv0 = kw_b.load_shared::<f32>(s_min, lid);
+        let sv1 = kw_b.load_shared::<f32>(s_bar, lid);
+        let ssum = kw_b.add(sv0, sv1);
+        kw_b.store_storage(kw_dst, lid, ssum);
+        let kw_mod = kw_b.build().unwrap();
+
+        vec![
+            build_saxpy_f32_kernel(64).unwrap(),
+            build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
+            build_workgroup_reduce_sum_f32_kernel(64).unwrap(),
+            build_box_filter_2d_f32_kernel(8, 8).unwrap(),
+            edge_mod,
+            zero_scalars_mod,
+            const_bool_mod,
+            f64_mod,
+            vec_mod,
+            f16_mod,
+            kw_mod,
+        ]
+    }
+
+    fn find_executable(candidates: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+        use std::process::Command;
+        for cand in candidates {
+            if Command::new(cand)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return Some(cand.clone());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn emitted_spirv_passes_khronos_spirv_val() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let require = std::env::var("HEPHAESTUS_REQUIRE_SPIRV_VAL").is_ok_and(|v| v == "1");
+        let Some(spirv_val) = find_executable(&[PathBuf::from("spirv-val")]) else {
+            assert!(
+                !require,
+                "HEPHAESTUS_REQUIRE_SPIRV_VAL=1 but `spirv-val` was not found on PATH"
+            );
+            return;
+        };
+
+        let tmp = std::env::temp_dir();
+        let spv_path = tmp.join(format!("hephaestus_ir_val_{}.spv", std::process::id()));
+        let mut ws = EmitWorkspace::new();
+        for kernel in vendor_test_kernels() {
+            let words = SpirvTarget::emit(&kernel, &mut ws).unwrap();
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            std::fs::write(&spv_path, &bytes).unwrap();
+            let out = Command::new(&spirv_val)
+                .args(["--target-env", "vulkan1.1"])
+                .arg(&spv_path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&spv_path);
+            assert!(
+                out.status.success(),
+                "Khronos spirv-val failed for '{}':\nstdout: {}\nstderr: {}",
+                kernel.entry_point(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn emitted_ptx_assembles_with_nvidia_ptxas() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let require = std::env::var("HEPHAESTUS_REQUIRE_PTXAS").is_ok_and(|v| v == "1");
+        let mut cands = vec![
+            PathBuf::from("ptxas"),
+            PathBuf::from("/usr/local/cuda/bin/ptxas"),
+        ];
+        if let Ok(path) = std::env::var("PTXAS_PATH") {
+            cands.insert(0, PathBuf::from(path));
+        }
+        let Some(ptxas) = find_executable(&cands) else {
+            assert!(
+                !require,
+                "HEPHAESTUS_REQUIRE_PTXAS=1 but `ptxas` was not found"
+            );
+            return;
+        };
+
+        let tmp = std::env::temp_dir();
+        let ptx_path = tmp.join(format!("hephaestus_ir_{}.ptx", std::process::id()));
+        let cubin_path = tmp.join(format!("hephaestus_ir_{}.cubin", std::process::id()));
+        let mut ws = EmitWorkspace::new();
+        for kernel in vendor_test_kernels() {
+            if kernel.capabilities().uses_vectors()
+                || kernel.capabilities().uses_f16()
+                || kernel.capabilities().uses_bf16()
+            {
+                continue;
+            }
+            let ptx = PtxTarget::emit(&kernel, &mut ws).unwrap();
+            std::fs::write(&ptx_path, ptx.as_bytes()).unwrap();
+            let out = Command::new(&ptxas)
+                .args(["--gpu-name", "sm_75", "-o"])
+                .arg(&cubin_path)
+                .arg(&ptx_path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&ptx_path);
+            let _ = std::fs::remove_file(&cubin_path);
+            assert!(
+                out.status.success(),
+                "NVIDIA ptxas failed for '{}':\n{}\n--- PTX ---\n{ptx}",
+                kernel.entry_point(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn emitted_hlsl_compiles_with_microsoft_dxc() {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        let require = std::env::var("HEPHAESTUS_REQUIRE_DXC").is_ok_and(|v| v == "1");
+        let mut cands = vec![PathBuf::from("dxc"), PathBuf::from("dxc.exe")];
+        if let Ok(path) = std::env::var("DXC_PATH") {
+            cands.insert(0, PathBuf::from(path));
+        }
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin") {
+            let mut sdk_dxcs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("x64").join("dxc.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            sdk_dxcs.sort();
+            sdk_dxcs.reverse();
+            cands.extend(sdk_dxcs);
+        }
+        let Some(dxc) = find_executable(&cands) else {
+            assert!(!require, "HEPHAESTUS_REQUIRE_DXC=1 but `dxc` was not found");
+            return;
+        };
+
+        let tmp = std::env::temp_dir();
+        let hlsl_path = tmp.join(format!("hephaestus_ir_{}.hlsl", std::process::id()));
+        let dxil_path = tmp.join(format!("hephaestus_ir_{}.dxil", std::process::id()));
+        let mut ws = EmitWorkspace::new();
+        for kernel in vendor_test_kernels() {
+            let hlsl = HlslTarget::emit(&kernel, &mut ws).unwrap();
+            std::fs::write(&hlsl_path, hlsl.as_bytes()).unwrap();
+            let mut cmd = Command::new(&dxc);
+            if kernel.capabilities().uses_f16() {
+                cmd.args(["-T", "cs_6_2", "-enable-16bit-types"]);
+            } else {
+                cmd.args(["-T", "cs_6_0"]);
+            }
+            let out = cmd
+                .args(["-E", kernel.entry_point(), "-Fo"])
+                .arg(&dxil_path)
+                .arg(&hlsl_path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&hlsl_path);
+            let _ = std::fs::remove_file(&dxil_path);
+            assert!(
+                out.status.success(),
+                "Microsoft dxc failed for '{}':\n{}\n--- HLSL ---\n{hlsl}",
+                kernel.entry_point(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }

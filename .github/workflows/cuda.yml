@@ -3,9 +3,9 @@ name: CUDA Backend
 on:
   push:
     branches: [master]
-    paths: ["crates/hephaestus-cuda/**", "crates/hephaestus-core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/cuda.yml"]
+    paths: ["crates/hephaestus-cuda/**", "crates/hephaestus-core/**", "crates/hephaestus-ir/**", "Cargo.toml", "Cargo.lock", ".github/workflows/cuda.yml"]
   pull_request:
-    paths: ["crates/hephaestus-cuda/**", "crates/hephaestus-core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/cuda.yml"]
+    paths: ["crates/hephaestus-cuda/**", "crates/hephaestus-core/**", "crates/hephaestus-ir/**", "Cargo.toml", "Cargo.lock", ".github/workflows/cuda.yml"]
   workflow_dispatch:
     inputs:
       run_hardware:
@@ -98,6 +98,8 @@ jobs:
                 --features cuda,decomposition --all-targets --no-deps --locked -- -D warnings
               cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-cuda \
                 --features cuda,decomposition --locked
+              HEPHAESTUS_REQUIRE_PTXAS=1 cargo "+$RUST_TOOLCHAIN" nextest run \
+                --package hephaestus-ir --locked
               cargo "+$RUST_TOOLCHAIN" test --package hephaestus-cuda \
                 --features cuda,decomposition --doc --locked
               cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-cuda \
