@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.51.3] - 2026-12-30
+
+`hephaestus-wgpu` 0.51.3, `hephaestus-metal` 0.51.3.
+
+### Added
+
+- [patch] wgpu (`shader_validation`): add zero-copy, workspace-reusing, `moirai`-cached WGSL validation and cross-target lowering SSOT (`ShaderValidationWorkspace`, `ShaderValidationCache`, `ShaderCapabilities`, `validate_batch`, ZST targets `WgslTarget`, plus feature-gated `VulkanSpirvTarget`, `Dx12HlslTarget<MAJOR, MINOR>`, `MetalMslTarget`, and `PortableComputeTargets`).
+- [patch] wgpu: add opt-in `dx12 = ["wgpu/dx12"]` and `shader-validation = ["dep:naga"]` features (off by default; zero change to default builds) to support Windows DX12 iGPU/WARP routing and eliminate direct `naga` dependencies in downstream Atlas crates.
+
+### Changed
+
+- [patch] wgpu: deduplicate the 4 internal test-only WGSL validators (`moe_quant_seam/shaders.rs`, `q4_seam.rs`, `linalg/map_reduction/shader.rs`, `llm_seam.rs`) onto `shader_validation::ShaderValidationWorkspace`.
+
 ## [0.51.1] - 2026-12-29
 
 `hephaestus-wgpu` 0.51.1, `hephaestus-metal` 0.51.1.

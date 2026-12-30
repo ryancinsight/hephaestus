@@ -105,6 +105,15 @@ pub use application::scan::{
 };
 pub use application::scan_seam::{PreparedScan, WgpuScanOps};
 pub use application::scatter_seam::{WgpuScatterOps, scatter_add_into};
+#[cfg(feature = "shader-validation")]
+pub use application::shader_validation::{
+    Dx12HlslTarget, MetalMslTarget, PortableComputeTargets, VulkanSpirvTarget,
+};
+pub use application::shader_validation::{
+    ShaderCacheKey, ShaderCacheStats, ShaderCapabilities, ShaderTarget, ShaderValidationCache,
+    ShaderValidationError, ShaderValidationReport, ShaderValidationWorkspace, WgslTarget,
+    validate_batch,
+};
 pub use application::sort_seam::{WgpuSortOps, sort_into};
 #[cfg(feature = "sparse")]
 pub use application::sparse::{

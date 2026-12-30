@@ -835,25 +835,18 @@ fn main(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eunomia::F16;
-    use wgpu::naga::{
-        front::wgsl::parse_str,
-        valid::{Capabilities, ValidationFlags, Validator},
+    use crate::application::shader_validation::{
+        ShaderCapabilities, ShaderValidationWorkspace, WgslTarget,
     };
+    use eunomia::F16;
 
     fn validate_wgsl(src: &str, label: &str, use_sg: bool) {
-        let module = parse_str(src).unwrap_or_else(|e| panic!("{label} parse failed: {e}\n{src}"));
-        let mut caps = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
-        if src.contains("enable f16;") {
-            caps |= Capabilities::SHADER_FLOAT16;
-        }
-        if use_sg {
-            caps |= Capabilities::SUBGROUP;
-        }
-        let mut validator = Validator::new(ValidationFlags::all(), caps);
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{label} validate failed: {e:?}\n{src}"));
+        let caps = ShaderCapabilities::from_wgsl_source(src)
+            .with_f16_in_f32(true)
+            .with_subgroup(use_sg);
+        let mut ws = ShaderValidationWorkspace::new();
+        ws.validate::<WgslTarget>(label, src, caps)
+            .unwrap_or_else(|e| panic!("{e}\n{src}"));
     }
 
     #[test]

@@ -69,9 +69,8 @@ fn main(
 mod tests {
     use super::*;
     use crate::application::linalg::map_reduction::DotOp;
-    use wgpu::naga::{
-        front::wgsl::parse_str,
-        valid::{Capabilities, ValidationFlags, Validator},
+    use crate::application::shader_validation::{
+        ShaderCapabilities, ShaderValidationWorkspace, WgslTarget,
     };
 
     #[test]
@@ -82,10 +81,10 @@ mod tests {
         let fused_f64 = source::<DotOp, f64, true>(width);
         assert!(!plain.contains("sqrt("));
         assert!(fused_f32.contains("sqrt(shared_data[0])"));
+        let mut ws = ShaderValidationWorkspace::new();
+        let caps = ShaderCapabilities::baseline().with_f64(true);
         for shader in [plain, fused_f32, fused_f64] {
-            let module = parse_str(&shader).expect("generated map-reduction WGSL parses");
-            Validator::new(ValidationFlags::all(), Capabilities::FLOAT64)
-                .validate(&module)
+            ws.validate::<WgslTarget>("map_reduction", &shader, caps)
                 .expect("generated map-reduction WGSL validates");
         }
     }
