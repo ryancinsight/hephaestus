@@ -65,7 +65,7 @@ impl WgpuDevice {
     /// HBM-vs-GDDR). Every other capacity is zero per the themis
     /// "unreported fields are zero, never fabricated" contract — the CUDA
     /// backend fills the full set from device attributes.
-    fn topology_from_adapter(adapter: &wgpu::Adapter) -> themis::GpuTopology {
+    pub(super) fn topology_from_adapter(adapter: &wgpu::Adapter) -> themis::GpuTopology {
         let info = adapter.get_info();
         let memory_tier = match info.device_type {
             wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu => themis::MemoryTier::Dram,

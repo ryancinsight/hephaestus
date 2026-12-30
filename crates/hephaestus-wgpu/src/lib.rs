@@ -163,6 +163,7 @@ pub use wgpu;
 pub use infrastructure::bind_group_cache::BindGroupCacheStats;
 pub use infrastructure::buffer::WgpuBuffer;
 pub use infrastructure::device::{BatchGuard, WgpuDevice};
+pub use infrastructure::executor::MoiraiDispatchExecutor;
 pub use infrastructure::storage_pool::StoragePoolStats;
 
 #[cfg(feature = "decomposition")]
@@ -178,10 +179,19 @@ pub use application::decomposition::{
 };
 
 pub use hephaestus_core::{
-    BinaryExpr, BinaryStorageKernel, CombineExpr, ComputeDevice, ComputeDeviceAcquisition,
-    ComputeDeviceCapabilities, DenseVectorOps, DeviceBuffer, DeviceFeature, DeviceLimits,
-    DevicePreference, DialectScalar, DispatchGrid, GroupedBinding, GroupedCommandStream,
-    GroupedKernelDevice, GroupedKernelInterface, GroupedKernelSource, HephaestusError,
-    IdentityToken, KernelDialect, MultiStorageKernel, OpIdentity, Result, UnaryExpr,
-    UnaryStorageKernel, Wgsl,
+    AcceleratorRouteRegistry, AcceleratorTopology, AdaptiveDispatchRegulator, BinaryExpr,
+    BinaryStorageKernel, CombineExpr, ComputeDevice, ComputeDeviceAcquisition,
+    ComputeDeviceCapabilities, CustomAcceleratorProperties, CustomAcceleratorTopology,
+    DEFAULT_ROUTE_CACHE_CAPACITY, DenseVectorOps, DeviceBuffer, DeviceFeature, DeviceInfo,
+    DeviceKind, DeviceKindSet, DeviceLimits, DeviceLocality, DevicePreference, DeviceProfile,
+    DeviceVendor, DialectScalar, DispatchExecutor, DispatchGrid, DispatchProfile,
+    DispatchRegulator, DispatchTelemetry, ExecutionModel, ExecutionModelSet, GroupedBinding,
+    GroupedCommandStream, GroupedKernelDevice, GroupedKernelInterface, GroupedKernelSource,
+    HephaestusError, HeterogeneousRouter, IdentityToken, InterconnectKind, KernelDialect,
+    LaunchOverhead, LocalityFirstPolicy, LowLatencyPolicy, LowPowerPolicy, MemoryDomainId,
+    MemoryDomainPolicy, MemoryPressure, MemoryProfile, MemoryRegulator, MultiStorageKernel,
+    NpuDeviceProperties, NpuTopology, OpIdentity, PciBusId, PipelineRoutePlan, PrecisionSet,
+    Result, RouteCacheKey, RouteCacheStats, RouteConstraints, RouteDecisionCache, RoutingPolicy,
+    ScopedThreadExecutor, StageAssignment, StageSpec, SystemMemoryRegulator, ThroughputPolicy,
+    TransferPlan, UnaryExpr, UnaryStorageKernel, Wgsl, WorkloadKind, WorkloadKindSet, WorkloadSpec,
 };

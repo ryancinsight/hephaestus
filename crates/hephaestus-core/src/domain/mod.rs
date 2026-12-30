@@ -87,6 +87,8 @@ pub mod reduction;
 pub mod regulation;
 /// Device-neutral rank-2 axis roll (circular shift) seam.
 pub mod roll;
+/// Heterogeneous multi-accelerator pipeline routing across GPUs, NPUs, TPUs, FPGAs, DSPs, ASICs, and CPUs.
+pub mod routing;
 /// Backend-neutral axis-scan validation and dispatch planning.
 pub mod scan;
 /// Device-neutral n-D scatter-add seam.

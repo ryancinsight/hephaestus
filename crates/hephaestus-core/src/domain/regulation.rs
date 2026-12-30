@@ -500,6 +500,51 @@ impl AdaptiveDispatchRegulator {
         Self::default()
     }
 
+    /// Return the combined EWMA throughput and failure-cooldown multiplier
+    /// for `(device_index, kind)` so external routers (such as
+    /// `HeterogeneousRouter`) share live telemetry state without duplication.
+    ///
+    /// Returns `1.0` when no telemetry exists for the pair. Failure cooldown
+    /// halves the multiplier per consecutive failure down to `1 / 16`.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "heuristic EWMA scheduling multipliers use f64 approximation"
+    )]
+    pub fn effective_weight_multiplier(&self, device_index: usize, kind: WorkloadKind) -> f64 {
+        let kind_code = kind.code();
+        let guard = self.read_telemetry();
+        let Some(state) = guard.get(&(device_index, kind_code)) else {
+            return 1.0;
+        };
+        let failure_shift = state.consecutive_failures.min(4);
+        let penalty = 1.0 / f64::from(1_u32 << failure_shift);
+        if state.samples == 0
+            || !state.ewma_items_per_sec.is_finite()
+            || state.ewma_items_per_sec <= 0.0
+        {
+            return penalty;
+        }
+        let mut sum = 0.0_f64;
+        let mut count = 0_u64;
+        for (&(_, entry_kind), entry) in guard.iter() {
+            if entry_kind == kind_code
+                && entry.samples > 0
+                && entry.ewma_items_per_sec.is_finite()
+                && entry.ewma_items_per_sec > 0.0
+            {
+                sum += entry.ewma_items_per_sec;
+                count += 1;
+            }
+        }
+        if count == 0 || sum <= 0.0 {
+            return penalty;
+        }
+        let mean = sum / (count as f64);
+        let ratio = (state.ewma_items_per_sec / mean).clamp(0.25, 4.0);
+        (0.5 + 0.5 * ratio) * penalty
+    }
+
     fn read_telemetry(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, BTreeMap<(usize, u8), TelemetryState>> {

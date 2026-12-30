@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.53.2] - 2026-12-30
+
+`hephaestus-core` 0.53.2, `hephaestus-host` 0.50.2, `hephaestus-wgpu` 0.51.4, `hephaestus-cuda` 0.51.2, `hephaestus-rocm` 0.51.2, `hephaestus-metal` 0.51.4.
+
+### Added
+
+- [patch] core (`routing`): add heterogeneous multi-accelerator pipeline routing across all 11 `DeviceKind`s (`DiscreteGpu`, `IntegratedGpu`, `VirtualGpu`, `SoftwareGpu`, `Npu`, `Tpu`, `Fpga`, `Dsp`, `Asic`, `Cpu`, `Other`) and all 6 `ExecutionModel`s (`DeviceKindSet`, `ExecutionModelSet`, `RouteConstraints`, ZST `RoutingPolicy` with `ThroughputPolicy`, `LowLatencyPolicy`, `LowPowerPolicy`, `LocalityFirstPolicy`, `StageSpec`, `StageAssignment`, `PipelineRoutePlan`, `AcceleratorRouteRegistry`, `RouteCacheKey`, `RouteCacheStats`, `RouteDecisionCache`, and `HeterogeneousRouter` with Viterbi linear DP, DAG aggregation, memory-pressure shedding, telemetry epoch invalidation, and bounded decision caching).
+- [patch] core (`accelerator_profile`): handle `AcceleratorTopology::Custom` compute units in `DeviceProfile::relative_compute_weight` (scaling `Asic` ×256, `Fpga` ×128, `Dsp` ×32), emit `InterconnectKind::DirectPeer` for same-vendor TPU/ASIC mesh fabrics in `TransferPlan::between`, and add `TransferPlan::between_with_peer_link` for explicit NVLink/xGMI/ICI/CXL peer links.
+- [patch] core (`regulation`): add `AdaptiveDispatchRegulator::effective_weight_multiplier` so `HeterogeneousRouter` shares live EWMA throughput and failure-cooldown state without duplication.
+- [patch] wgpu: add `WgpuDevice::enumerate_device_profiles`, add ZST `MoiraiDispatchExecutor` (`impl DispatchExecutor`) over `moirai_executor::global()`, and re-export all Stage 2 routing types directly at crate root.
+- [patch] facade (`hephaestus-compute`): forward opt-in `wgpu-dx12` and `shader-validation` features.
+
 ## [0.51.3] - 2026-12-30
 
 `hephaestus-wgpu` 0.51.3, `hephaestus-metal` 0.51.3.

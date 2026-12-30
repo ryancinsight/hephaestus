@@ -324,6 +324,44 @@ impl WgpuDevice {
             .collect()
     }
 
+    /// Enumerate architecture-neutral [`hephaestus_core::DeviceProfile`]
+    /// snapshots (identity, Themis GPU topology, memory domain, dispatch
+    /// profile, and reported limits) for every deduplicated WGPU adapter
+    /// visible on this host without creating logical devices.
+    #[must_use]
+    pub fn enumerate_device_profiles() -> Vec<hephaestus_core::DeviceProfile> {
+        let backends = Self::wgpu_backends_from_env();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = backends;
+        let instance = wgpu::Instance::new(desc);
+        let adapters = Self::deduplicate_wgpu_adapters(moirai_executor::block_on(
+            instance.enumerate_adapters(backends),
+        ));
+        adapters
+            .iter()
+            .filter(|a| !matches!(a.get_info().backend, wgpu::Backend::BrowserWebGpu))
+            .enumerate()
+            .map(|(ordinal, adapter)| {
+                let info = Self::device_info_from_adapter_info(&adapter.get_info(), ordinal);
+                let topology = Some(hephaestus_core::AcceleratorTopology::Gpu(
+                    Self::topology_from_adapter(adapter),
+                ));
+                let memory =
+                    hephaestus_core::MemoryProfile::from_device_info(&info, topology.as_ref());
+                let dispatch =
+                    hephaestus_core::DispatchProfile::from_device_info(&info, topology.as_ref());
+                let limits = Some(Self::device_limits_from_wgpu(&adapter.limits()));
+                hephaestus_core::DeviceProfile {
+                    info,
+                    topology,
+                    memory,
+                    dispatch,
+                    limits,
+                }
+            })
+            .collect()
+    }
+
     /// Acquire one WGPU adapter from the requested hardware vendor (e.g.
     /// [`hephaestus_core::DeviceVendor::Intel`] for Arc or UHD/Iris GPUs,
     /// [`hephaestus_core::DeviceVendor::Amd`] for Radeon GPUs, or
