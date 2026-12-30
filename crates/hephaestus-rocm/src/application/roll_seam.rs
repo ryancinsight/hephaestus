@@ -15,77 +15,18 @@
 
 use std::any::TypeId;
 
-use eunomia::{Pod, Zeroable};
+use eunomia::Pod;
+use hephaestus_core::domain::roll::{RollDeviceMeta, roll_c_source};
 use hephaestus_core::{
-    BlockWidth, DeviceBuffer, DialectScalar, HephaestusError, HipC, MAX_STRIDED_RANK, Result,
-    RollOps, StridedView, map_layout_err, pad_shape, pad_strides, plan_roll_shifts, to_u32,
+    BlockWidth, DeviceBuffer, DialectScalar, HephaestusError, HipC, Result, RollOps, StridedView,
+    map_layout_err,
 };
 
 use crate::RocmDevice;
 use crate::application::pipeline::{
-    LaunchConfig, PipelineKey, cached_kernel, grid_size, launch_kernel,
+    LaunchConfig, PipelineKey, RocmKernel, cached_kernel, grid_size, launch_kernel,
 };
 use crate::infrastructure::{DevicePtr, RocmBuffer};
-
-/// By-value `RollNdMeta` kernel argument: rank-8 padded output shape,
-/// input and output strides, per-axis effective back-shifts, and
-/// `[input_offset, output_offset, len, _]`.
-///
-/// Each back-shift is already reduced modulo its dim extent, so the
-/// kernel subtracts without underflow; unrolled lanes hold zero. Shapes
-/// pack leading ones, so the operation rank occupies the trailing lanes.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct RollNdMeta {
-    out_shape: [u32; 8],
-    in_strides: [i32; 8],
-    out_strides: [i32; 8],
-    back_shifts: [u32; 8],
-    offsets: [u32; 4],
-}
-
-const _: () = assert!(core::mem::size_of::<RollNdMeta>() == 144);
-
-const HIP_ROLL_ND_META: &str = r"struct RollNdMeta {
-    unsigned int out_shape[8];
-    int in_strides[8];
-    int out_strides[8];
-    unsigned int back_shifts[8];
-    unsigned int offsets[4];
-};
-";
-
-fn roll_source<T: DialectScalar<HipC>>() -> String {
-    format!(
-        r#"{prelude}{meta}extern "C" __global__ void roll_kernel(
-    RollNdMeta cmeta,
-    const {ty}* input,
-    {ty}* out
-) {{
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= cmeta.offsets[2]) {{
-        return;
-    }}
-    unsigned int rem = i;
-    int in_off = (int)cmeta.offsets[0];
-    int out_off = (int)cmeta.offsets[1];
-    for (int p = 7; p >= 0; --p) {{
-        unsigned int out_dim = cmeta.out_shape[p];
-        unsigned int c = rem % out_dim;
-        rem = rem / out_dim;
-        unsigned int back = cmeta.back_shifts[p];
-        unsigned int src_c = c >= back ? c - back : out_dim - (back - c);
-        in_off = in_off + (int)src_c * cmeta.in_strides[p];
-        out_off = out_off + (int)c * cmeta.out_strides[p];
-    }}
-    out[(unsigned int)out_off] = input[(unsigned int)in_off];
-}}
-"#,
-        prelude = T::PRELUDE,
-        meta = HIP_ROLL_ND_META,
-        ty = T::TYPE_TOKEN,
-    )
-}
 
 /// ROCm device marker implementing [`RollOps`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,14 +44,9 @@ where
         dims: &[usize],
         output: StridedView<'_, RocmBuffer<T>, N>,
     ) -> Result<()> {
-        const {
-            assert!(N <= MAX_STRIDED_RANK, "roll dispatch supports rank <= 8");
-        }
-
-        let shifts = plan_roll_shifts(input.layout.shape(), shifts, dims, output.layout.shape())?;
-
         let in_layout = input.layout;
         let out_layout = output.layout;
+        let meta = RollDeviceMeta::plan(in_layout, out_layout, shifts, dims)?;
         in_layout
             .validate_storage_len(input.buffer.len())
             .map_err(map_layout_err)?;
@@ -127,52 +63,95 @@ where
                 message: "roll output buffer must not alias the input buffer".to_string(),
             });
         }
-        let len = out_layout.checked_size().map_err(map_layout_err)?;
-        if len == 0 {
-            // Every extent is nonzero below this point, so no back-shift
-            // normalizes against a zero modulus.
+        let Some(meta) = meta else {
             return Ok(());
-        }
-
-        let mut back_shifts = [0u32; 8];
-        for (d, shift) in shifts.into_iter().enumerate() {
-            back_shifts[8 - N + d] = to_u32(shift, "roll back-shift")?;
-        }
+        };
 
         let width = BlockWidth::DEFAULT;
         let key = PipelineKey::Roll {
             scalar: TypeId::of::<T>(),
             width: width.get(),
         };
-        let kernel = cached_kernel(device, key, "roll_kernel", || roll_source::<T>())?;
+        let kernel = cached_kernel(device, key, "roll_kernel", || {
+            roll_c_source(T::PRELUDE, T::TYPE_TOKEN)
+        })?;
+        launch_roll(device, &kernel, meta, input.buffer, output.buffer, width)
+    }
+}
 
-        let mut meta = RollNdMeta {
-            out_shape: pad_shape(out_layout.shape())?,
-            in_strides: pad_strides(in_layout.strides())?,
-            out_strides: pad_strides(out_layout.strides())?,
-            back_shifts,
-            offsets: [
-                to_u32(in_layout.offset(), "input offset")?,
-                to_u32(out_layout.offset(), "output offset")?,
-                to_u32(len, "dispatch size")?,
-                0,
-            ],
+fn launch_roll<T: Pod>(
+    device: &RocmDevice,
+    kernel: &RocmKernel,
+    mut meta: RollDeviceMeta,
+    input: &RocmBuffer<T>,
+    output: &RocmBuffer<T>,
+    width: BlockWidth,
+) -> Result<()> {
+    let groups = grid_size(meta.dispatch_len() as usize, width)?;
+    let mut input_ptr: DevicePtr = input.raw();
+    let mut out_ptr: DevicePtr = output.raw();
+
+    // Argument list mirrors `roll_kernel(RollDeviceMeta, const T*, T*)`.
+    let mut args = [
+        core::ptr::from_mut(&mut meta).cast(),
+        core::ptr::from_mut(&mut input_ptr).cast(),
+        core::ptr::from_mut(&mut out_ptr).cast(),
+    ];
+    launch_kernel(
+        device,
+        kernel,
+        LaunchConfig::linear(groups, width),
+        &mut args,
+    )
+}
+
+#[cfg(all(
+    test,
+    feature = "rocm",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+mod tests {
+    use super::*;
+    use hephaestus_conformance::roll::{assert_roll_address_contract, roll_address_probe_source};
+    use hephaestus_core::ComputeDevice;
+
+    struct AddressProbe;
+
+    #[test]
+    fn roll_preserves_unsigned_physical_addresses() {
+        let device = match RocmDevice::try_default() {
+            Ok(device) => device,
+            Err(error) if std::env::var_os("HEPHAESTUS_ROCM_REQUIRE_DEVICE").is_none() => {
+                eprintln!("skip roll address probe: {error}");
+                return;
+            }
+            Err(error) => panic!("roll address probe requires a device: {error}"),
         };
-        let mut input_ptr: DevicePtr = input.buffer.raw();
-        let mut out_ptr: DevicePtr = output.buffer.raw();
-
-        // Argument list mirrors `roll_kernel(RollNdMeta, const T*, T*)`.
-        let mut args: [*mut core::ffi::c_void; 3] = [
-            (&mut meta as *mut RollNdMeta).cast(),
-            (&mut input_ptr as *mut DevicePtr).cast(),
-            (&mut out_ptr as *mut DevicePtr).cast(),
-        ];
-        launch_kernel(
-            device,
-            &kernel,
-            LaunchConfig::linear(grid_size(len, width)?, width),
-            &mut args,
-        )?;
-        Ok(())
+        let width = BlockWidth::DEFAULT;
+        let key = PipelineKey::Roll {
+            scalar: TypeId::of::<AddressProbe>(),
+            width: width.get(),
+        };
+        let kernel = cached_kernel(&device, key, "roll_kernel", || {
+            let source = roll_c_source(
+                <u32 as DialectScalar<HipC>>::PRELUDE,
+                <u32 as DialectScalar<HipC>>::TYPE_TOKEN,
+            );
+            roll_address_probe_source(&source)
+        })
+        .expect("compile roll address probe");
+        let input = device.upload(&[0_u32]).expect("dummy input");
+        assert_roll_address_contract(|meta| {
+            let output = device
+                .upload(&[0xdead_beefu32; 8])
+                .expect("poison probe output");
+            launch_roll(&device, &kernel, *meta, &input, &output, width).expect("launch probe");
+            let mut actual = [0; 8];
+            device
+                .download(&output, &mut actual)
+                .expect("download probe");
+            actual
+        });
     }
 }

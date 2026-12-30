@@ -10,8 +10,154 @@
 //! rolls along one dim add, so duplicate dims compose by summation and
 //! the pair order is unobservable.
 
+#[cfg(target_pointer_width = "64")]
+use hephaestus_core::domain::roll::RollDeviceMeta;
 use hephaestus_core::{ComputeDevice, HephaestusError, RollOps};
 use leto::Layout;
+
+/// Build a probe from a provider's roll kernel. Record the same indices the
+/// production store uses in a small buffer, so the test needs no multi-GiB
+/// allocation. Reading the dummy input keeps the shader's bind layout intact.
+///
+/// # Panics
+/// Panics if the source does not contain the roll copy.
+#[must_use]
+#[cfg(target_pointer_width = "64")]
+pub fn roll_address_probe_source(source: &str) -> String {
+    let (before, after) = source
+        .split_once("out[out_off] = input[in_off];")
+        .expect("roll kernel must copy using the computed offsets");
+    format!("{before}out[2u * i] = in_off + input[0];\n    out[2u * i + 1u] = out_off;{after}")
+}
+
+/// Check the physical indices returned by a provider's roll address probe.
+///
+/// # Panics
+/// Panics if the provider does not return the exact indices for any fixture.
+#[cfg(target_pointer_width = "64")]
+pub fn assert_roll_address_contract(mut probe: impl FnMut(&RollDeviceMeta) -> [u32; 8]) {
+    fn check<const N: usize>(
+        probe: &mut impl FnMut(&RollDeviceMeta) -> [u32; 8],
+        input: Layout<N>,
+        output: Layout<N>,
+        shifts: &[isize],
+        dims: &[usize],
+        expected: &[u32],
+    ) {
+        let meta = RollDeviceMeta::plan(&input, &output, shifts, dims)
+            .expect("unsigned roll layout")
+            .expect("nonempty roll");
+        assert_eq!(expected.len(), 2 * meta.dispatch_len() as usize);
+        assert_eq!(&probe(&meta)[..expected.len()], expected);
+    }
+
+    // Fixed arbitrary-precision reference results; no packed-meta oracle.
+    check(
+        &mut probe,
+        Layout::try_new([2, 2], [3, -0x8000_0010], 0x8000_0021).expect("input"),
+        Layout::try_new([2, 2], [-0x8000_0000, 7], 0xffff_fff8).expect("output"),
+        &[1, 1],
+        &[0, 1],
+        &[
+            0x14,
+            0xffff_fff8,
+            0x8000_0024,
+            0xffff_ffff,
+            0x11,
+            0x7fff_fff8,
+            0x8000_0021,
+            0x7fff_ffff,
+        ],
+    );
+    // Rank zero and high base offsets.
+    check(
+        &mut probe,
+        Layout::try_new([], [], 0x8000_0000).expect("scalar input"),
+        Layout::try_new([], [], 0xffff_ffff).expect("scalar output"),
+        &[],
+        &[],
+        &[0x8000_0000, 0xffff_ffff],
+    );
+    // Individually i32-representable stride; product exceeds i32::MAX.
+    check(
+        &mut probe,
+        Layout::try_new([3], [0x6000_0000], 0).expect("input"),
+        Layout::try_new([3], [1], 0x7fff_ffff).expect("output"),
+        &[1],
+        &[0],
+        &[
+            0xc000_0000,
+            0x7fff_ffff,
+            0,
+            0x8000_0000,
+            0x6000_0000,
+            0x8000_0001,
+        ],
+    );
+    // Full unsigned stride magnitude and both reversal directions.
+    check(
+        &mut probe,
+        Layout::try_new([2], [-0xffff_ffff], 0xffff_ffff).expect("input"),
+        Layout::try_new([2], [0xffff_ffff], 0).expect("output"),
+        &[-1],
+        &[0],
+        &[0, 0, 0xffff_ffff, 0xffff_ffff],
+    );
+    // Broadcast input, unused extreme singleton strides, duplicate shifts.
+    check(
+        &mut probe,
+        Layout::try_new([1, 4], [isize::MIN, 0], 0x8000_0000).expect("input"),
+        Layout::try_new([1, 4], [isize::MAX, -1], 0xffff_ffff).expect("output"),
+        &[isize::MIN, isize::MAX],
+        &[1, 1],
+        &[
+            0x8000_0000,
+            0xffff_ffff,
+            0x8000_0000,
+            0xffff_fffe,
+            0x8000_0000,
+            0xffff_fffd,
+            0x8000_0000,
+            0xffff_fffc,
+        ],
+    );
+    // Rank eight exercises the first and last mask bits independently.
+    check(
+        &mut probe,
+        Layout::try_new(
+            [2, 1, 1, 1, 1, 1, 1, 2],
+            [-0x8000_0000, 0, 0, 0, 0, 0, 0, 1],
+            0x8000_0000,
+        )
+        .expect("input"),
+        Layout::try_new(
+            [2, 1, 1, 1, 1, 1, 1, 2],
+            [1, 0, 0, 0, 0, 0, 0, -0x8000_0000],
+            0xffff_fffe,
+        )
+        .expect("output"),
+        &[1, -1, 2],
+        &[0, 7, 0],
+        &[
+            1,
+            0xffff_fffe,
+            0,
+            0x7fff_fffe,
+            0x8000_0001,
+            0xffff_ffff,
+            0x8000_0000,
+            0x7fff_ffff,
+        ],
+    );
+    check(
+        &mut probe,
+        Layout::try_new([3], [-0x6000_0000], 0xc000_0000).expect("input"),
+        Layout::try_new([3], [1], 0).expect("output"),
+        &[],
+        &[],
+        &[0xc000_0000, 0, 0x6000_0000, 1, 0, 2],
+    );
+}
 
 /// Shift against hand-computed fixtures: a 1-D roll by `+1`, `-1`, and a
 /// larger-than-extent `+5`, plus a 2-D roll along both axes at once.
