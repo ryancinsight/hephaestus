@@ -69,7 +69,9 @@ where
     let mut a_ptr = a.raw();
     let mut val = scalar;
     let mut out_ptr = out.raw();
-    let mut n_val = out.len() as u32;
+    let mut n_val = u32::try_from(out.len()).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("scalar elementwise length {} exceeds u32::MAX", out.len()),
+    })?;
 
     // Argument list mirrors `scalar_kernel(const T*, T, T*, unsigned int)`.
     let mut args: [*mut std::ffi::c_void; 4] = [

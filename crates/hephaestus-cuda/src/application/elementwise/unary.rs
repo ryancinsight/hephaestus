@@ -75,7 +75,9 @@ where
 
     let mut a_ptr = a.raw();
     let mut out_ptr = out.raw();
-    let mut n_val = out.len() as u32;
+    let mut n_val = u32::try_from(out.len()).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("unary elementwise length {} exceeds u32::MAX", out.len()),
+    })?;
 
     // Argument list mirrors `unary_kernel(const T*, T*, unsigned int)`.
     let mut args: [*mut std::ffi::c_void; 3] = [

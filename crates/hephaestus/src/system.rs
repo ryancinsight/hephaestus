@@ -235,13 +235,17 @@ impl SystemDevice {
         match (self, other) {
             #[cfg(feature = "wgpu")]
             (Self::Wgpu(a), Self::Wgpu(b)) => std::sync::Arc::ptr_eq(a.device(), b.device()),
+            #[cfg(feature = "metal")]
+            (Self::Metal(a), Self::Metal(b)) => {
+                std::sync::Arc::ptr_eq(a.wgpu_device().device(), b.wgpu_device().device())
+            }
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(a), Self::Cuda(b)) => hephaestus_core::DeviceApi::same_device(a, b),
+            #[cfg(feature = "rocm")]
+            (Self::Rocm(a), Self::Rocm(b)) => hephaestus_core::DeviceApi::same_device(a, b),
             #[cfg(feature = "host")]
             (Self::Host(_), Self::Host(_)) => true,
-            _ => {
-                let ai = self.info();
-                let bi = other.info();
-                ai.backend == bi.backend && ai.backend_ordinal == bi.backend_ordinal
-            }
+            _ => false,
         }
     }
 }
@@ -1140,7 +1144,12 @@ fn probe_cuda(
     claims: &mut NativeDeviceClaims,
 ) -> BackendDiagnostic {
     use hephaestus_core::ComputeDeviceAcquisition;
-    if !config.include_cuda {
+    if !config.include_cuda
+        || (!config.vendor_filter.is_empty()
+            && !config
+                .vendor_filter
+                .contains(&hephaestus_core::DeviceVendor::Nvidia))
+    {
         return BackendDiagnostic {
             backend: "cuda",
             status: BackendProbeStatus::SkippedByConfig,
@@ -1150,10 +1159,19 @@ fn probe_cuda(
         };
     }
     let cap = config.max_devices_per_backend.unwrap_or(usize::MAX);
+    if cap == 0 {
+        return BackendDiagnostic {
+            backend: "cuda",
+            status: BackendProbeStatus::SkippedByConfig,
+            acquired_count: 0,
+            deduplicated_count: 0,
+            notes: Vec::new(),
+        };
+    }
     let required_limits = config.required_limits.unwrap_or_else(permissive_limits);
     match hephaestus_cuda::CudaDevice::try_acquire_devices(
         &config.label_prefix,
-        cap,
+        usize::MAX,
         config.device_preference,
         &config.optional_features,
         required_limits,
@@ -1161,6 +1179,9 @@ fn probe_cuda(
         Ok(found) => {
             let mut acquired = 0_usize;
             for device in found {
+                if acquired >= cap {
+                    break;
+                }
                 let info = ComputeDevice::device_info(&device);
                 if !config.accepts(&info) {
                     continue;
@@ -1216,7 +1237,12 @@ fn probe_rocm(
     claims: &mut NativeDeviceClaims,
 ) -> BackendDiagnostic {
     use hephaestus_core::ComputeDeviceAcquisition;
-    if !config.include_rocm {
+    if !config.include_rocm
+        || (!config.vendor_filter.is_empty()
+            && !config
+                .vendor_filter
+                .contains(&hephaestus_core::DeviceVendor::Amd))
+    {
         return BackendDiagnostic {
             backend: "rocm",
             status: BackendProbeStatus::SkippedByConfig,
@@ -1226,10 +1252,19 @@ fn probe_rocm(
         };
     }
     let cap = config.max_devices_per_backend.unwrap_or(usize::MAX);
+    if cap == 0 {
+        return BackendDiagnostic {
+            backend: "rocm",
+            status: BackendProbeStatus::SkippedByConfig,
+            acquired_count: 0,
+            deduplicated_count: 0,
+            notes: Vec::new(),
+        };
+    }
     let required_limits = config.required_limits.unwrap_or_else(permissive_limits);
     match hephaestus_rocm::RocmDevice::try_acquire_devices(
         &config.label_prefix,
-        cap,
+        usize::MAX,
         config.device_preference,
         &config.optional_features,
         required_limits,
@@ -1237,6 +1272,9 @@ fn probe_rocm(
         Ok(found) => {
             let mut acquired = 0_usize;
             for device in found {
+                if acquired >= cap {
+                    break;
+                }
                 let info = ComputeDevice::device_info(&device);
                 if !config.accepts(&info) {
                     continue;
@@ -1378,25 +1416,42 @@ fn probe_metal(config: &SystemDiscoveryConfig, out: &mut Vec<SystemDevice>) -> B
             notes: vec!["Apple Metal adapter already acquired via WGPU".to_owned()],
         };
     }
-    match hephaestus_metal::MetalDevice::try_default() {
-        Ok(device) => {
-            let info = ComputeDevice::device_info(&device);
-            if !config.accepts(&info) {
-                return BackendDiagnostic {
-                    backend: "metal",
-                    status: BackendProbeStatus::SkippedByConfig,
-                    acquired_count: 0,
-                    deduplicated_count: 0,
-                    notes: vec!["filtered out by vendor/kind filter".to_owned()],
-                };
+    let cap = config.max_devices_per_backend.unwrap_or(usize::MAX);
+    let required_limits = config.required_limits.unwrap_or_else(permissive_limits);
+    match <hephaestus_metal::MetalDevice as hephaestus_core::ComputeDeviceAcquisition>::try_acquire_devices(
+        &config.label_prefix,
+        usize::MAX,
+        config.device_preference,
+        &config.optional_features,
+        required_limits,
+    ) {
+        Ok(found) => {
+            let mut acquired = 0_usize;
+            for device in found {
+                if acquired >= cap {
+                    break;
+                }
+                let info = ComputeDevice::device_info(&device);
+                if !config.accepts(&info) {
+                    continue;
+                }
+                out.push(SystemDevice::Metal(device));
+                acquired += 1;
             }
-            out.push(SystemDevice::Metal(device));
             BackendDiagnostic {
                 backend: "metal",
-                status: BackendProbeStatus::CompiledAndAcquired,
-                acquired_count: 1,
+                status: if acquired > 0 {
+                    BackendProbeStatus::CompiledAndAcquired
+                } else {
+                    BackendProbeStatus::SkippedByConfig
+                },
+                acquired_count: acquired,
                 deduplicated_count: 0,
-                notes: Vec::new(),
+                notes: if acquired > 0 {
+                    Vec::new()
+                } else {
+                    vec!["filtered out by vendor/kind filter".to_owned()]
+                },
             }
         }
         Err(error) => BackendDiagnostic {

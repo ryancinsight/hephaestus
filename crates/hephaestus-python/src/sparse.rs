@@ -119,6 +119,11 @@ impl PyCsrMatrix {
 
 #[pyfunction]
 pub(crate) fn spmv(py: Python<'_>, a: &PyCsrMatrix, x: &PyArray) -> PyResult<PyArray> {
+    if !a.device.same_device(&x.device) {
+        return Err(PyRuntimeError::new_err(
+            "sparse and dense operands belong to different devices",
+        ));
+    }
     let device = a.device.clone();
     let inner_a = a.inner.clone();
     let buf_x = x.buffer.clone();
@@ -161,6 +166,11 @@ pub(crate) fn spmm(py: Python<'_>, a: &PyCsrMatrix, b: &PyArray) -> PyResult<PyA
     if b.shape.len() != 2 {
         return Err(PyValueError::new_err(
             "spmm requires a 2D dense matrix as the right-hand side",
+        ));
+    }
+    if !a.device.same_device(&b.device) {
+        return Err(PyRuntimeError::new_err(
+            "sparse and dense operands belong to different devices",
         ));
     }
     let device = a.device.clone();
@@ -226,6 +236,11 @@ pub(crate) fn spmv_many(py: Python<'_>, a: &PyCsrMatrix, x_batch: &PyArray) -> P
     if x_batch.shape.len() != 2 {
         return Err(PyValueError::new_err(
             "spmv_many requires a 2D dense matrix of RHS vectors",
+        ));
+    }
+    if !a.device.same_device(&x_batch.device) {
+        return Err(PyRuntimeError::new_err(
+            "sparse and dense operands belong to different devices",
         ));
     }
     let device = a.device.clone();

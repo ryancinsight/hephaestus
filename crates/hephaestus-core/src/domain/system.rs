@@ -557,9 +557,11 @@ impl NativeDeviceClaims {
         let cand_tokens = extract_model_tokens(&cand_norm);
 
         // 2. Exact normalized name match with same vendor and compatible kind.
+        // Skip when both sides report distinct PCI bus IDs (proving distinct devices).
         if !cand_norm.is_empty()
             && let Some(claim) = self.claims.iter_mut().find(|c| {
                 !c.consumed
+                    && (c.pci_bus_id.is_none() || candidate.pci_bus_id.is_none())
                     && c.vendor == candidate.vendor
                     && kinds_compatible(c.kind, candidate.kind)
                     && c.normalized_name == cand_norm
@@ -570,9 +572,11 @@ impl NativeDeviceClaims {
         }
 
         // 3. Model-token subset match with same vendor and compatible kind.
+        // Skip when both sides report distinct PCI bus IDs (proving distinct devices).
         if !cand_tokens.is_empty()
             && let Some(claim) = self.claims.iter_mut().find(|c| {
                 !c.consumed
+                    && (c.pci_bus_id.is_none() || candidate.pci_bus_id.is_none())
                     && c.vendor == candidate.vendor
                     && kinds_compatible(c.kind, candidate.kind)
                     && !c.model_tokens.is_empty()
@@ -857,18 +861,24 @@ pub fn partition_work(
     if active.is_empty() {
         return Vec::new();
     }
-    if align > 1 && total_items < align {
-        let (device_index, _) = active
+    let best_device = || {
+        active
             .iter()
             .copied()
             .reduce(|best, cur| if cur.1 > best.1 { cur } else { best })
-            .unwrap_or(active[0]);
+            .unwrap_or(active[0])
+            .0
+    };
+    if align > 1 && total_items <= align {
         return vec![DeviceWorkSlice {
-            device_index,
+            device_index: best_device(),
             range: 0..total_items,
         }];
     }
     let total_weight: u128 = active.iter().map(|(_, w)| *w).sum();
+    // Shift weights into <= 64 bits so `total * numer` cannot overflow `u128`.
+    let shift = (128 - total_weight.leading_zeros()).saturating_sub(64);
+    let denom = (total_weight >> shift).max(1);
     let total = total_items as u128;
 
     let mut slices = Vec::with_capacity(active.len());
@@ -878,18 +888,29 @@ pub fn partition_work(
     for (pos, &(device_index, weight)) in active.iter().enumerate() {
         let is_last = pos + 1 == active.len();
         cumulative_weight += weight;
-        let end = if is_last {
-            total_items
+        if is_last {
+            if cursor < total_items {
+                let target = if cursor == 0 {
+                    best_device()
+                } else {
+                    device_index
+                };
+                slices.push(DeviceWorkSlice {
+                    device_index: target,
+                    range: cursor..total_items,
+                });
+            }
+            break;
+        }
+        let numer = (cumulative_weight >> shift).min(denom);
+        let raw = (total * numer) / denom;
+        let raw_usize = usize::try_from(raw).unwrap_or(total_items);
+        let aligned = if align > 1 && total_items >= align {
+            (raw_usize / align) * align
         } else {
-            let raw = (total * cumulative_weight) / total_weight;
-            let raw_usize = usize::try_from(raw).unwrap_or(total_items);
-            let aligned = if align > 1 && total_items >= align {
-                (raw_usize / align) * align
-            } else {
-                raw_usize
-            };
-            aligned.clamp(cursor, total_items)
+            raw_usize
         };
+        let end = aligned.clamp(cursor, total_items);
         if end > cursor {
             slices.push(DeviceWorkSlice {
                 device_index,
@@ -1459,5 +1480,71 @@ mod tests {
             .with_kinds(vec![DeviceKind::IntegratedGpu]);
         assert!(!intel_igpu_cfg.accepts(&arc));
         assert!(intel_igpu_cfg.accepts(&igpu));
+    }
+
+    #[test]
+    fn native_device_claims_never_merge_distinct_pci_bus_ids() {
+        let gpu_a = info(
+            "cuda",
+            "NVIDIA GeForce RTX 4090",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:01:00.0"),
+        );
+        let wgpu_b = info(
+            "wgpu",
+            "NVIDIA GeForce RTX 4090",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:02:00.0"),
+        );
+        let mut claims = NativeDeviceClaims::default();
+        claims.record(&gpu_a);
+        assert!(
+            !claims.claim_matching_portable(&wgpu_b),
+            "distinct PCI bus IDs must never collapse via name match"
+        );
+
+        let rtx_4080 = info(
+            "cuda",
+            "NVIDIA GeForce RTX 4080",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:03:00.0"),
+        );
+        let rtx_4080_super = info(
+            "wgpu",
+            "NVIDIA GeForce RTX 4080 SUPER",
+            DeviceVendor::Nvidia,
+            DeviceKind::DiscreteGpu,
+            Some("0000:04:00.0"),
+        );
+        let mut subset_claims = NativeDeviceClaims::default();
+        subset_claims.record(&rtx_4080);
+        assert!(
+            !subset_claims.claim_matching_portable(&rtx_4080_super),
+            "distinct PCI bus IDs must never collapse via token subset match"
+        );
+    }
+
+    #[test]
+    fn partition_work_handles_alignment_edge_and_huge_weights() {
+        // Equal to alignment routes to the highest-weighted device (index 0).
+        let eq = partition_work(256, &[1000, 100], 256);
+        assert_eq!(eq.len(), 1);
+        assert_eq!(eq[0].device_index, 0);
+        assert_eq!(eq[0].range, 0..256);
+
+        // When earlier devices align down to 0, cursor == 0 routes to highest weight.
+        let round_zero = partition_work(256, &[1000, 200], 256);
+        assert_eq!(round_zero.len(), 1);
+        assert_eq!(round_zero[0].device_index, 0);
+        assert_eq!(round_zero[0].range, 0..256);
+
+        // Huge weights with usize::MAX must not overflow u128.
+        let huge = partition_work(usize::MAX, &[u64::MAX, u64::MAX, u64::MAX], 1);
+        assert_eq!(huge.len(), 3);
+        assert_eq!(huge[0].range.start, 0);
+        assert_eq!(huge[2].range.end, usize::MAX);
     }
 }

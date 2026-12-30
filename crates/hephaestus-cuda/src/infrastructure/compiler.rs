@@ -33,6 +33,10 @@ impl SafeCachedKernel {
             context,
         }
     }
+
+    pub(crate) fn belongs_to(&self, context: &std::sync::Arc<CudaContext>) -> bool {
+        std::sync::Arc::ptr_eq(&self.context, context)
+    }
 }
 
 // SAFETY: `CUmodule`/`CUfunction` are opaque context-owned driver handles,
