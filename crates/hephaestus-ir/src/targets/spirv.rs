@@ -1344,7 +1344,6 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
 
                 encode_op(em.sec_body, OP_BRANCH, &[header_label]);
                 encode_op(em.sec_body, OP_LABEL, &[header_label]);
-                encode_op(em.sec_body, OP_LOOP_MERGE, &[merge_label, cont_label, 0]);
                 let cur_id = em.fresh_id();
                 encode_op(em.sec_body, OP_LOAD, &[var_ty, cur_id, var_id]);
                 let cond_id = em.fresh_id();
@@ -1358,6 +1357,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                     cmp_op,
                     &[bool_ty, cond_id, cur_id, val_ids[end.0 as usize]],
                 );
+                encode_op(em.sec_body, OP_LOOP_MERGE, &[merge_label, cont_label, 0]);
                 encode_op(
                     em.sec_body,
                     OP_BRANCH_CONDITIONAL,

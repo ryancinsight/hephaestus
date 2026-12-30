@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.4] - 2026-12-30
+
+`hephaestus-ir` 0.1.4, `hephaestus-wgpu` 0.51.9, `hephaestus-metal` 0.51.9.
+
+### Fixed
+
+- [patch] ir (`targets/spirv.rs`): emit `OpLoopMerge` immediately before `OpBranchConditional` in `Inst::ForRange` (SPIR-V 1.3 §2.11.1), caught by Khronos `spirv-val --target-env vulkan1.1`.
+- [patch] ir (`targets/hlsl.rs`): pack `f16` vector uniform fields whose `packoffset` component index + lane count exceeds 4 (e.g. `float16_t3` at `c0.z`) into 32-bit `uint` slots unpacked bit-exactly via `asfloat16((uint16_t)...)`, fixing the error caught by Microsoft Windows SDK `dxc.exe` (`cs_6_2 -enable-16bit-types`).
+
+### Added
+
+- [patch] ir, ci: add real vendor-compiler verification tests (`emitted_spirv_passes_khronos_spirv_val`, `emitted_ptx_assembles_with_nvidia_ptxas`, `emitted_hlsl_compiles_with_microsoft_dxc`) and wire `spirv-tools` (`ubuntu-24.04`), Windows SDK `dxc.exe` (`windows-latest`), and `ptxas` (`nvidia/cuda:13.2.1-devel-ubuntu24.04`) into GitHub Actions CI.
+
 ## [0.51.7] - 2026-12-30
 
 `hephaestus-ir` 0.1.2, `hephaestus-wgpu` 0.51.7, `hephaestus-metal` 0.51.7.

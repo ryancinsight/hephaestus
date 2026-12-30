@@ -43,6 +43,18 @@ fn write_indent(w: &mut AlignedTextWriter<'_>, depth: usize) {
     }
 }
 
+fn needs_f16_vec_uint_pack(ty: IrType, comp: u32) -> bool {
+    ty.scalar() == ScalarType::F16 && ty.lanes() >= 2 && comp + u32::from(ty.lanes()) > 4
+}
+
+fn packoffset_str(reg: u32, comp: u32) -> String {
+    if comp == 0 {
+        format!("c{reg}")
+    } else {
+        format!("c{reg}.{}", ["x", "y", "z", "w"][comp as usize])
+    }
+}
+
 fn write_f32_lit(w: &mut AlignedTextWriter<'_>, bits: u32) -> Result<()> {
     let v = f32::from_bits(bits);
     if !v.is_finite() {
@@ -153,21 +165,33 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                     }
                     let reg = field.offset / 16;
                     let comp = (field.offset % 16) / 4;
-                    w.push_str("    ");
-                    write_hlsl_type(&mut w, field.ty)?;
-                    if comp == 0 {
+                    let fname = module.str(field.name);
+                    if needs_f16_vec_uint_pack(field.ty, comp) {
+                        // DXC validates `packoffset` component count against the 4-slot register
+                        // width even for 16-bit vectors (rejecting e.g. `float16_t3` at `c0.z`).
+                        // Pack into 32-bit `uint` slots at the exact same byte offsets and unpack
+                        // bit-exactly via `asfloat16((uint16_t)...)` in `LoadUniform`.
                         writeln!(
                             w,
-                            " _UniformBlock{i}_{} : packoffset(c{reg});",
-                            module.str(field.name)
+                            "    uint _UniformBlock{i}_{fname}_0 : packoffset({});",
+                            packoffset_str(reg, comp)
                         )
                         .map_err(fmt_err)?;
+                        if field.ty.lanes() >= 3 {
+                            writeln!(
+                                w,
+                                "    uint _UniformBlock{i}_{fname}_1 : packoffset({});",
+                                packoffset_str(reg, comp + 1)
+                            )
+                            .map_err(fmt_err)?;
+                        }
                     } else {
-                        let c = ["x", "y", "z", "w"][comp as usize];
+                        w.push_str("    ");
+                        write_hlsl_type(&mut w, field.ty)?;
                         writeln!(
                             w,
-                            " _UniformBlock{i}_{} : packoffset(c{reg}.{c});",
-                            module.str(field.name)
+                            " _UniformBlock{i}_{fname} : packoffset({});",
+                            packoffset_str(reg, comp)
                         )
                         .map_err(fmt_err)?;
                     }
@@ -337,11 +361,35 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                 field,
             } => {
                 write_indent(&mut w, indent);
-                let fname = module.str(module.uniform_fields(binding)[usize::from(field)].name);
+                let ufield = &module.uniform_fields(binding)[usize::from(field)];
+                let fname = module.str(ufield.name);
+                let ty = module.value_type(dst);
+                let comp = (ufield.offset % 16) / 4;
+                let bi = binding.0;
                 w.push_str("const ");
-                write_hlsl_type(&mut w, module.value_type(dst))?;
-                writeln!(w, " _v{} = _UniformBlock{}_{fname};", dst.0, binding.0)
+                write_hlsl_type(&mut w, ty)?;
+                if needs_f16_vec_uint_pack(ty, comp) {
+                    match ty.lanes() {
+                        2 => writeln!(
+                            w,
+                            " _v{} = float16_t2(asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_0 & 0xFFFFu)), asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_0 >> 16)));",
+                            dst.0
+                        ),
+                        3 => writeln!(
+                            w,
+                            " _v{} = float16_t3(asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_0 & 0xFFFFu)), asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_0 >> 16)), asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_1 & 0xFFFFu)));",
+                            dst.0
+                        ),
+                        _ => writeln!(
+                            w,
+                            " _v{} = float16_t4(asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_0 & 0xFFFFu)), asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_0 >> 16)), asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_1 & 0xFFFFu)), asfloat16((uint16_t)(_UniformBlock{bi}_{fname}_1 >> 16)));",
+                            dst.0
+                        ),
+                    }
                     .map_err(fmt_err)?;
+                } else {
+                    writeln!(w, " _v{} = _UniformBlock{bi}_{fname};", dst.0).map_err(fmt_err)?;
+                }
             }
             Inst::LoadShared { dst, shared, index } => {
                 write_indent(&mut w, indent);

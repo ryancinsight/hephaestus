@@ -98,10 +98,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install mold linker
+      - name: Install mold linker and spirv-tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold clang
+          sudo apt-get install -y --no-install-recommends mold clang spirv-tools
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable action
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -127,6 +127,8 @@ jobs:
       # Only the packages no other workflow runs. The device packages' tests
       # belong to the runners that have the hardware.
       - name: Host-side tests
+        env:
+          HEPHAESTUS_REQUIRE_SPIRV_VAL: "1"
         run: cargo nextest run --locked -p hephaestus-core -p hephaestus-ir -p hephaestus-host -p hephaestus-compute
 
       # Default Cargo builds embed Python; extension-only linking is selected
@@ -142,3 +144,29 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
+
+  ir-hlsl-dxc:
+    name: IR HLSL SM 6.0/6.2 (DXC)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable action
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.8.1
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Verify emitted HLSL with Windows SDK dxc.exe
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) {
+            throw "Windows SDK dxc.exe not found on windows-latest"
+          }
+          Write-Host "Using DXC: $($dxc.FullName)"
+          $env:DXC_PATH = $dxc.FullName
+          $env:HEPHAESTUS_REQUIRE_DXC = "1"
+          cargo test --locked -p hephaestus-ir emitted_hlsl_compiles_with_microsoft_dxc
