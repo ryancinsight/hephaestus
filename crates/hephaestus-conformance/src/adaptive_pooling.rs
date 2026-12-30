@@ -10,6 +10,7 @@
 //! whole axis) and `out_len == in_len` (every window has exactly one
 //! element, an identity pass for both average and maximum).
 
+use eunomia::FloatElement;
 use hephaestus_core::{AdaptivePoolingMode, AdaptivePoolingOps, ComputeDevice, StridedView};
 use leto::Layout;
 
@@ -117,4 +118,93 @@ where
         ],
         "{name}: out_len == in_len must be an identity pass"
     );
+
+    assert_strided_windows(device, ops);
+    assert_large_windows(device, ops);
+}
+
+fn assert_strided_windows<D, A>(device: &D, ops: &A)
+where
+    D: ComputeDevice,
+    A: AdaptivePoolingOps<D, f32>,
+{
+    let input = device
+        .upload(&[
+            -1.0, 7.0, 70.0, 6.0, 60.0, 5.0, 50.0, 4.0, 40.0, 3.0, 30.0, 2.0, 20.0, 1.0, 10.0,
+        ])
+        .expect("reversed input");
+    let output = device.upload(&[-1.0_f32; 10]).expect("padded output");
+    let input_layout = Layout::try_new([7, 2], [-2, 1], 13).expect("reversed input layout");
+    let output_layout = Layout::try_new([3, 2], [3, 1], 1).expect("padded output layout");
+    ops.adaptive_pool_axis_into(
+        device,
+        StridedView::new(&input, &input_layout),
+        0,
+        AdaptivePoolingMode::Average,
+        StridedView::new(&output, &output_layout),
+    )
+    .expect("strided dispatch");
+    let mut actual = [0.0; 10];
+    device.download(&output, &mut actual).expect("download");
+    assert_eq!(
+        actual,
+        [-1.0, 2.0, 20.0, -1.0, 4.0, 40.0, -1.0, 6.0, 60.0, -1.0],
+        "{}: adaptive pooling must honor reversed and padded views",
+        device.backend_name(),
+    );
+}
+
+fn assert_large_windows<D, A>(device: &D, ops: &A)
+where
+    D: ComputeDevice,
+    A: AdaptivePoolingOps<D, f32>,
+{
+    for (in_len, out_len) in [(65_536, 65_536), (65_535, 65_537), (65_535, 65_539)] {
+        let values: Vec<f32> = (0..in_len).map(f32::from_count).collect();
+        let input = device.upload(&values).expect("large-window input");
+        let output = device
+            .alloc_zeroed::<f32>(out_len)
+            .expect("large-window output");
+        let input_layout = Layout::c_contiguous([1, in_len]).expect("input layout");
+        let output_layout = Layout::c_contiguous([1, out_len]).expect("output layout");
+        let mut actual = vec![0.0; out_len];
+        // Cross the product boundary with both identity and fractional
+        // windows. The middle fixture only overflowed the old ceiling add.
+        let in_len_wide = u64::try_from(in_len).expect("invariant: usize fits u64");
+        let out_len_wide = u64::try_from(out_len).expect("invariant: usize fits u64");
+        for mode in [AdaptivePoolingMode::Average, AdaptivePoolingMode::Maximum] {
+            ops.adaptive_pool_axis_into(
+                device,
+                StridedView::new(&input, &input_layout),
+                1,
+                mode,
+                StridedView::new(&output, &output_layout),
+            )
+            .expect("large-window dispatch");
+            device.download(&output, &mut actual).expect("download");
+            for (i, &value) in actual.iter().enumerate() {
+                let position = u64::try_from(i).expect("invariant: usize fits u64");
+                let start = (position * in_len_wide) / out_len_wide;
+                let end = ((position + 1) * in_len_wide).div_ceil(out_len_wide);
+                let expected = match mode {
+                    AdaptivePoolingMode::Average => {
+                        f32::from_count(
+                            usize::try_from(start + end - 1)
+                                .expect("invariant: adaptive window bound is a valid index"),
+                        ) / 2.0
+                    }
+                    AdaptivePoolingMode::Maximum => f32::from_count(
+                        usize::try_from(end - 1)
+                            .expect("invariant: adaptive window bound is a valid index"),
+                    ),
+                };
+                assert_eq!(
+                    value,
+                    expected,
+                    "{}: {in_len} -> {out_len}, {mode:?} at {i}",
+                    device.backend_name()
+                );
+            }
+        }
+    }
 }

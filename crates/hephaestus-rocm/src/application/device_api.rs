@@ -9,6 +9,7 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use eunomia::Pod;
+use hephaestus_core::domain::accelerator::adaptive_pooling::AdaptivePoolingKey;
 use hephaestus_core::{
     AxisScanKey, ConvolutionKey, DeviceApi, HipC, LaunchGeometry, Result, WindowKey,
 };
@@ -75,6 +76,17 @@ impl From<WindowKey> for RocmKernelCacheKey {
             operation: key.operation,
             scalar: key.scalar,
             spatial_rank: key.spatial_rank,
+        })
+    }
+}
+
+impl From<AdaptivePoolingKey> for RocmKernelCacheKey {
+    #[inline]
+    fn from(key: AdaptivePoolingKey) -> Self {
+        Self(PipelineKey::AdaptivePooling {
+            scalar: key.scalar,
+            maximum: key.maximum,
+            wide_windows: key.wide_windows,
         })
     }
 }
