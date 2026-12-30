@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-core"
-version = "0.53.0"
+version = "0.53.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.51.0"
+version = "0.51.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.50.0"
+version = "0.50.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.51.1"
+version = "0.51.2"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.51.0"
+version = "0.51.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.51.1"
+version = "0.51.2"
 dependencies = [
  "aequitas",
  "criterion",
