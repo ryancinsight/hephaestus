@@ -1,7 +1,7 @@
 [package]
 name = "hephaestus-wgpu"
 autotests = false
-version = "0.51.2"
+version = "0.51.3"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -20,6 +20,10 @@ mnemosyne-memory = []
 decomposition = ["dep:leto-ops"]
 ## Enable CSR sparse matrix upload/download and GPU sparse products.
 sparse = ["dep:leto-ops"]
+## Enable DirectX 12 compute backend on Windows (for heterogeneous iGPU/WARP routing alongside CUDA/Vulkan).
+dx12 = ["wgpu/dx12"]
+## Enable cross-target offline WGSL validation and SPIR-V / HLSL / MSL lowering through Hephaestus SSOT.
+shader-validation = ["dep:naga"]
 
 [dependencies]
 hephaestus-core = { workspace = true }
@@ -32,6 +36,7 @@ themis = { workspace = true }
 moirai-executor = { workspace = true }
 moirai-sync = { workspace = true }
 wgpu = { workspace = true }
+naga = { workspace = true, optional = true }
 smallvec = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

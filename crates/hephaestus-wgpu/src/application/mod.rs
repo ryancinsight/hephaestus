@@ -95,6 +95,8 @@ pub mod scan;
 pub mod scan_seam;
 /// Device-neutral n-D scatter-add seam implementation.
 pub mod scatter_seam;
+/// Zero-copy, workspace-reusing WGSL shader validation and cross-target lowering SSOT.
+pub mod shader_validation;
 /// Device-neutral stable-sort seam implementation.
 pub mod sort_seam;
 #[cfg(feature = "sparse")]

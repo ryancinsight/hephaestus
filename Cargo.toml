@@ -27,7 +27,7 @@ categories = ["science", "hardware-support"]
 # â”€â”€ Local Workspace Crates â”€â”€
 hephaestus-conformance = { path = "crates/hephaestus-conformance" }
 hephaestus-core = { version = "0.53.1", path = "crates/hephaestus-core" }
-hephaestus-wgpu = { version = "0.51.2", path = "crates/hephaestus-wgpu" }
+hephaestus-wgpu = { version = "0.51.3", path = "crates/hephaestus-wgpu" }
 hephaestus-cuda = { version = "0.51.1", path = "crates/hephaestus-cuda", default-features = false }
 hephaestus-rocm = { version = "0.51.1", path = "crates/hephaestus-rocm", default-features = false }
 hephaestus-metal = { version = "0.51.2", path = "crates/hephaestus-metal" }
@@ -44,6 +44,7 @@ hephaestus-metal = { version = "0.51.2", path = "crates/hephaestus-metal" }
 # scopes on one device interleave and pop in the wrong order (reverse-order
 # mismatch panic in `pop_error_scope`).
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "metal"] }
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "spv-out", "hlsl-out", "msl-out"] }
 pollster = "1.0.3"
 criterion = "0.8.2"
 libloading = "0.9.1"

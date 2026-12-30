@@ -1896,18 +1896,19 @@ mod tests {
         assert!(swiglu.starts_with("enable f16;"), "{swiglu}");
         assert!(swiglu.contains("exp(-abs(g))"), "{swiglu}");
 
+        let mut ws = crate::application::shader_validation::ShaderValidationWorkspace::new();
         for in_place in [false, true] {
             for use_sg in [false, true] {
                 let src = q_norm_rope_shader::<F16>(use_sg, in_place);
-                let module = wgpu::naga::front::wgsl::parse_str(&src)
-                    .unwrap_or_else(|e| panic!("q_norm_rope parse failed: {e}\n{src}"));
-                let mut caps = wgpu::naga::valid::Capabilities::SHADER_FLOAT16;
-                if use_sg {
-                    caps |= wgpu::naga::valid::Capabilities::SUBGROUP;
-                }
-                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps)
-                    .validate(&module)
-                    .unwrap_or_else(|e| panic!("q_norm_rope validate failed: {e:?}\n{src}"));
+                let caps = crate::application::shader_validation::ShaderCapabilities::baseline()
+                    .with_f16(true)
+                    .with_subgroup(use_sg);
+                ws.validate::<crate::application::shader_validation::WgslTarget>(
+                    "q_norm_rope",
+                    &src,
+                    caps,
+                )
+                .unwrap_or_else(|e| panic!("{e}\n{src}"));
             }
         }
     }
