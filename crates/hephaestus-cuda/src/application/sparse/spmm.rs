@@ -103,20 +103,38 @@ pub fn spmm_into<
         });
     }
 
-    let expected_c_len = nrows * bcols;
+    if !a.values().belongs_to(device)
+        || !a.col_indices().belongs_to(device)
+        || !a.row_ptr().belongs_to(device)
+        || !b_op.buffer.belongs_to(device)
+        || !c.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "SpMM operand or output buffer belongs to a different CUDA device".to_string(),
+        });
+    }
+
+    let expected_c_len =
+        nrows
+            .checked_mul(bcols)
+            .ok_or_else(|| HephaestusError::DispatchFailed {
+                message: format!("SpMM output length overflows usize: {nrows} * {bcols}"),
+            })?;
     if c.len() != expected_c_len {
         return Err(HephaestusError::LengthMismatch {
             host_len: expected_c_len,
             device_len: c.len(),
         });
     }
-    if expected_c_len == 0 {
-        return Ok(());
-    }
-
     b_op.layout
         .validate_storage_len(b_op.buffer.len())
         .map_err(map_layout_err)?;
+    if expected_c_len == 0 {
+        return Ok(());
+    }
+    u32::try_from(expected_c_len).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("SpMM output length {expected_c_len} exceeds u32 range"),
+    })?;
 
     let meta = SpmmMeta {
         rows: to_u32(nrows, "CSR row count")?,

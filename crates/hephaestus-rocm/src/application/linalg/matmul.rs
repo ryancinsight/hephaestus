@@ -118,6 +118,15 @@ where
         });
     }
 
+    if !lhs.buffer.belongs_to(device)
+        || !rhs.buffer.belongs_to(device)
+        || !out.buffer.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "matmul operand or output buffer belongs to a different ROCm device"
+                .to_string(),
+        });
+    }
     if lhs.buffer.aliases(out.buffer) || rhs.buffer.aliases(out.buffer) {
         return Err(HephaestusError::DispatchFailed {
             message: "output buffer must not alias either input buffer".to_string(),
@@ -138,7 +147,7 @@ where
             message: "matmul output layout must not contain zero-stride aliasing".to_string(),
         });
     }
-    if rows == 0 || cols == 0 || lhs_shared == 0 {
+    if rows == 0 || cols == 0 {
         return Ok(());
     }
 

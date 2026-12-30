@@ -57,6 +57,13 @@ where
             device_len: a.len(),
         });
     }
+    if !a.belongs_to(device) || !out.belongs_to(device) {
+        return Err(HephaestusError::DispatchFailed {
+            message:
+                "unary elementwise operand or output buffer belongs to a different ROCm device"
+                    .to_string(),
+        });
+    }
     reject_output_alias("unary", a, out)?;
     if out.is_empty() {
         return Ok(());

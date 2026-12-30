@@ -69,9 +69,17 @@ where
             values.layout.shape(),
             indices.layout.shape(),
         )?;
-        if values.buffer.aliases(input.buffer) {
+        if values.buffer.aliases(input.buffer)
+            || indices.buffer.aliases(input.buffer)
+            || indices.buffer.aliases(values.buffer)
+        {
             return Err(hephaestus_core::HephaestusError::DispatchFailed {
-                message: "sort values buffer must not alias the input buffer".to_string(),
+                message: "sort output buffers must not alias input or each other".to_string(),
+            });
+        }
+        if values.layout.has_zero_stride_aliasing() || indices.layout.has_zero_stride_aliasing() {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "sort output layouts must not contain zero-stride aliasing".to_string(),
             });
         }
 
@@ -80,6 +88,14 @@ where
             ArrayView::<T, N>::try_new(*input.layout, &input_cells).map_err(map_leto_error)?;
         let mut values_cells = values.buffer.write();
         let mut indices_cells = indices.buffer.write();
+        values
+            .layout
+            .validate_storage_len(values_cells.len())
+            .map_err(map_leto_error)?;
+        indices
+            .layout
+            .validate_storage_len(indices_cells.len())
+            .map_err(map_leto_error)?;
 
         let shape = input.layout.shape();
         let extent = shape[dim];

@@ -744,7 +744,7 @@ where
         });
     }
 
-    if rows == 0 || cols == 0 || lhs_shared == 0 {
+    if rows == 0 || cols == 0 {
         return Ok(());
     }
 
@@ -987,6 +987,15 @@ where
         .validate_storage_len(out.buffer.len)
         .map_err(map_layout_err)?;
 
+    if !lhs.buffer.belongs_to(&device.pipeline_cache)
+        || !rhs.buffer.belongs_to(&device.pipeline_cache)
+        || !out.buffer.belongs_to(&device.pipeline_cache)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "batched matmul operand or output buffer belongs to a different WGPU device"
+                .to_string(),
+        });
+    }
     if lhs.buffer.aliases(out.buffer) || rhs.buffer.aliases(out.buffer) {
         return Err(HephaestusError::DispatchFailed {
             message: "output buffer must not alias either input buffer".to_string(),
@@ -1001,7 +1010,7 @@ where
         });
     }
 
-    if batch == 0 || m == 0 || n == 0 || lhs_k == 0 {
+    if batch == 0 || m == 0 || n == 0 {
         return Ok(());
     }
 

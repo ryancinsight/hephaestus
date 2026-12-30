@@ -59,9 +59,29 @@ where
             validate_interpolation_shape(axis, input.layout.shape(), output.layout.shape())?;
         let other = 1 - axis;
 
+        if input.buffer.aliases(output.buffer) {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "interpolate output buffer must not alias the input buffer".to_string(),
+            });
+        }
+        if output.layout.has_zero_stride_aliasing() {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "interpolate output layout must not contain zero-stride aliasing"
+                    .to_string(),
+            });
+        }
+
         let half = element_count::<T>(1)? / element_count::<T>(2)?;
         let in_cells = input.buffer.read();
         let mut out_cells = output.buffer.write();
+        input
+            .layout
+            .validate_storage_len(in_cells.len())
+            .map_err(map_leto_error)?;
+        output
+            .layout
+            .validate_storage_len(out_cells.len())
+            .map_err(map_leto_error)?;
         for lane in 0..lanes {
             let mut in_coord = [0usize; 2];
             in_coord[other] = lane;

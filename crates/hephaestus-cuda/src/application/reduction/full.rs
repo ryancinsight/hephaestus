@@ -33,6 +33,11 @@ where
     T: DialectScalar<CudaC> + Pod + OpIdentity<Op> + IdentityToken<Op, CudaC>,
 {
     validate_reduction_width(width)?;
+    if !input.belongs_to(device) {
+        return Err(hephaestus_core::HephaestusError::DispatchFailed {
+            message: "reduction input buffer belongs to a different CUDA device".to_string(),
+        });
+    }
 
     if input.is_empty() {
         return device.upload(&[T::IDENTITY]);

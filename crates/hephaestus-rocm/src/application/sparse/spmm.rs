@@ -128,9 +128,22 @@ pub fn spmm_into<T: DialectScalar<HipC> + leto_ops::Scalar + Pod>(
             message: "SpMM output buffer must not alias an input buffer".to_string(),
         });
     }
+    if !matrix.values().belongs_to(device)
+        || !matrix.col_indices().belongs_to(device)
+        || !matrix.row_ptr().belongs_to(device)
+        || !b.buffer.belongs_to(device)
+        || !c.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "SpMM operand or output buffer belongs to a different ROCm device".to_string(),
+        });
+    }
     if expected_c_len == 0 {
         return Ok(());
     }
+    u32::try_from(expected_c_len).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("SpMM output length {expected_c_len} exceeds u32 range"),
+    })?;
 
     let meta = SpmmMeta {
         rows: to_u32(nrows, "CSR row count")?,

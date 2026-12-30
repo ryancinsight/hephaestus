@@ -63,12 +63,25 @@ pub fn spmv_into<T: DialectScalar<CudaC> + leto_ops::Scalar + Pod>(
             device_len: y.len(),
         });
     }
+    if !a.values().belongs_to(device)
+        || !a.col_indices().belongs_to(device)
+        || !a.row_ptr().belongs_to(device)
+        || !x.belongs_to(device)
+        || !y.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "SpMV operand or output buffer belongs to a different CUDA device".to_string(),
+        });
+    }
     if nrows == 0 {
         return Ok(());
     }
 
     let width = BlockWidth::DEFAULT;
     let grid = grid_size(nrows, width)?;
+    let mut nrows_val = u32::try_from(nrows).map_err(|_| HephaestusError::DispatchFailed {
+        message: format!("SpMV row count {nrows} exceeds u32 range"),
+    })?;
 
     let key = PipelineKey::Spmv {
         marker: std::any::TypeId::of::<SparseSpmvKernel<T>>(),
@@ -82,7 +95,6 @@ pub fn spmv_into<T: DialectScalar<CudaC> + leto_ops::Scalar + Pod>(
     let mut row_ptr_ptr = a.row_ptr().raw();
     let mut x_ptr = x.raw();
     let mut y_ptr = y.raw();
-    let mut nrows_val = nrows as u32;
 
     // Argument list mirrors `spmv_kernel(const T*, const unsigned int*,
     // const unsigned int*, const T*, T*, unsigned int)`.
