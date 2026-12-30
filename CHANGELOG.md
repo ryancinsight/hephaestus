@@ -2,7 +2,7 @@
 
 ## [0.51.3] - 2026-12-30
 
-`hephaestus-wgpu` 0.51.3.
+`hephaestus-wgpu` 0.51.3, `hephaestus-metal` 0.51.3.
 
 ### Added
 
