@@ -181,9 +181,13 @@ fn encode_op(buf: &mut AlignedVec<u32>, opcode: u16, operands: &[u32]) {
     buf.extend_from_slice(operands);
 }
 
-fn encode_string_words(s: &str, out: &mut Vec<u32>) {
-    out.clear();
+fn encode_op_str(buf: &mut AlignedVec<u32>, opcode: u16, prefix: &[u32], s: &str, suffix: &[u32]) {
     let bytes = s.as_bytes();
+    let str_words_len = bytes.len() / 4 + 1;
+    let word_count = u32::try_from(1 + prefix.len() + str_words_len + suffix.len())
+        .expect("SPIR-V string instruction too long");
+    buf.push((word_count << 16) | u32::from(opcode));
+    buf.extend_from_slice(prefix);
     let mut i = 0;
     while i < bytes.len() {
         let mut word = 0u32;
@@ -192,22 +196,12 @@ fn encode_string_words(s: &str, out: &mut Vec<u32>) {
                 word |= u32::from(bytes[i + b]) << (b * 8);
             }
         }
-        out.push(word);
+        buf.push(word);
         i += 4;
     }
     if bytes.len().is_multiple_of(4) {
-        out.push(0);
+        buf.push(0);
     }
-}
-
-fn encode_op_str(buf: &mut AlignedVec<u32>, opcode: u16, prefix: &[u32], s: &str, suffix: &[u32]) {
-    let mut str_words = Vec::with_capacity(s.len() / 4 + 2);
-    encode_string_words(s, &mut str_words);
-    let word_count = u32::try_from(1 + prefix.len() + str_words.len() + suffix.len())
-        .expect("SPIR-V string instruction too long");
-    buf.push((word_count << 16) | u32::from(opcode));
-    buf.extend_from_slice(prefix);
-    buf.extend_from_slice(&str_words);
     buf.extend_from_slice(suffix);
 }
 
@@ -224,28 +218,39 @@ struct SpirvEmitter<'a> {
     /// Section 3: Function body
     sec_body: &'a mut AlignedVec<u32>,
 
-    // Deduplicated type/constant caches (small linear tables; zero HashMap overhead)
+    // Deduplicated type/constant caches (reused from EmitWorkspace; zero HashMap overhead)
     void_ty: u32,
     scalar_tys: [(ScalarType, u32); 7],
     scalar_ty_len: usize,
-    vec_tys: Vec<(IrType, u32)>,
-    ptr_tys: Vec<(u32, u32, u32)>, // (storage_class, pointee_ty, ptr_ty_id)
-    const_u32s: Vec<(u32, u32)>,   // (val, id)
-    const_i32s: Vec<(i32, u32)>,
-    const_f32s: Vec<(u32, u32)>,
-    const_f64s: Vec<(u64, u32)>,
-    const_nulls: Vec<(u32, u32)>, // (ty_id, null_id)
+    vec_tys: &'a mut Vec<(IrType, u32)>,
+    ptr_tys: &'a mut Vec<(u32, u32, u32)>, // (storage_class, pointee_ty, ptr_ty_id)
+    const_u32s: &'a mut Vec<(u32, u32)>,   // (val, id)
+    const_i32s: &'a mut Vec<(i32, u32)>,
+    const_f32s: &'a mut Vec<(u32, u32)>,
+    const_f64s: &'a mut Vec<(u64, u32)>,
+    const_nulls: &'a mut Vec<(u32, u32)>, // (ty_id, null_id)
     const_true: Option<u32>,
     const_false: Option<u32>,
 }
 
 impl<'a> SpirvEmitter<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrows disjoint reusable EmitWorkspace scratch slices for zero-alloc emission"
+    )]
     fn new(
         sec_header: &'a mut AlignedVec<u32>,
         sec_debug: &'a mut AlignedVec<u32>,
         sec_annot: &'a mut AlignedVec<u32>,
         sec_types: &'a mut AlignedVec<u32>,
         sec_body: &'a mut AlignedVec<u32>,
+        vec_tys: &'a mut Vec<(IrType, u32)>,
+        ptr_tys: &'a mut Vec<(u32, u32, u32)>,
+        const_u32s: &'a mut Vec<(u32, u32)>,
+        const_i32s: &'a mut Vec<(i32, u32)>,
+        const_f32s: &'a mut Vec<(u32, u32)>,
+        const_f64s: &'a mut Vec<(u64, u32)>,
+        const_nulls: &'a mut Vec<(u32, u32)>,
     ) -> Self {
         let mut this = Self {
             next_id: 1,
@@ -257,13 +262,13 @@ impl<'a> SpirvEmitter<'a> {
             void_ty: 0,
             scalar_tys: [(ScalarType::Bool, 0); 7],
             scalar_ty_len: 0,
-            vec_tys: Vec::with_capacity(8),
-            ptr_tys: Vec::with_capacity(16),
-            const_u32s: Vec::with_capacity(16),
-            const_i32s: Vec::with_capacity(8),
-            const_f32s: Vec::with_capacity(16),
-            const_f64s: Vec::with_capacity(4),
-            const_nulls: Vec::with_capacity(8),
+            vec_tys,
+            ptr_tys,
+            const_u32s,
+            const_i32s,
+            const_f32s,
+            const_f64s,
+            const_nulls,
             const_true: None,
             const_false: None,
         };
@@ -311,7 +316,7 @@ impl<'a> SpirvEmitter<'a> {
         if let IrType::Scalar(s) = ty {
             self.scalar_ty(s)
         } else {
-            for &(k, id) in &self.vec_tys {
+            for &(k, id) in self.vec_tys.iter() {
                 if k == ty {
                     return Ok(id);
                 }
@@ -329,7 +334,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 
     fn ptr_ty(&mut self, storage_class: u32, pointee_ty: u32) -> u32 {
-        for &(sc, pt, id) in &self.ptr_tys {
+        for &(sc, pt, id) in self.ptr_tys.iter() {
             if sc == storage_class && pt == pointee_ty {
                 return id;
             }
@@ -367,7 +372,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 
     fn const_u32(&mut self, v: u32) -> Result<u32> {
-        for &(k, id) in &self.const_u32s {
+        for &(k, id) in self.const_u32s.iter() {
             if k == v {
                 return Ok(id);
             }
@@ -380,7 +385,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 
     fn const_i32(&mut self, v: i32) -> Result<u32> {
-        for &(k, id) in &self.const_i32s {
+        for &(k, id) in self.const_i32s.iter() {
             if k == v {
                 return Ok(id);
             }
@@ -393,7 +398,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 
     fn const_f32(&mut self, bits: u32) -> Result<u32> {
-        for &(k, id) in &self.const_f32s {
+        for &(k, id) in self.const_f32s.iter() {
             if k == bits {
                 return Ok(id);
             }
@@ -406,7 +411,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 
     fn const_f64(&mut self, bits: u64) -> Result<u32> {
-        for &(k, id) in &self.const_f64s {
+        for &(k, id) in self.const_f64s.iter() {
             if k == bits {
                 return Ok(id);
             }
@@ -421,7 +426,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 
     fn const_null(&mut self, ty_id: u32) -> u32 {
-        for &(k, id) in &self.const_nulls {
+        for &(k, id) in self.const_nulls.iter() {
             if k == ty_id {
                 return id;
             }
@@ -433,6 +438,7 @@ impl<'a> SpirvEmitter<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum SpvControl {
     If {
         else_label: u32,
@@ -453,6 +459,66 @@ enum SpvControl {
     },
 }
 
+struct SpvControlStack {
+    inline: [Option<SpvControl>; 16],
+    inline_len: usize,
+    overflow: Vec<SpvControl>,
+}
+
+impl SpvControlStack {
+    const fn new() -> Self {
+        Self {
+            inline: [None; 16],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, frame: SpvControl) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = Some(frame);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(frame);
+        }
+    }
+
+    fn pop(&mut self) -> Option<SpvControl> {
+        if let Some(frame) = self.overflow.pop() {
+            return Some(frame);
+        }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            return self.inline[self.inline_len].take();
+        }
+        None
+    }
+
+    fn last_mut(&mut self) -> Option<&mut SpvControl> {
+        if !self.overflow.is_empty() {
+            return self.overflow.last_mut();
+        }
+        if self.inline_len > 0 {
+            return self.inline[self.inline_len - 1].as_mut();
+        }
+        None
+    }
+
+    fn find_loop_merge(&self) -> Option<u32> {
+        for f in self.overflow.iter().rev() {
+            if let SpvControl::Loop { merge_label, .. } = f {
+                return Some(*merge_label);
+            }
+        }
+        for slot in self.inline[..self.inline_len].iter().rev() {
+            if let Some(SpvControl::Loop { merge_label, .. }) = slot {
+                return Some(*merge_label);
+            }
+        }
+        None
+    }
+}
+
 /// Emit `module` directly as a verified binary SPIR-V 1.3 word stream into
 /// `ws.spv_out`, returning a zero-copy `&[u32]`.
 ///
@@ -471,7 +537,20 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     let [sec_header, sec_annot, sec_types, sec_body] = &mut ws.spv_sections;
     let sec_debug = &mut ws.spv_debug;
 
-    let mut em = SpirvEmitter::new(sec_header, sec_debug, sec_annot, sec_types, sec_body);
+    let mut em = SpirvEmitter::new(
+        sec_header,
+        sec_debug,
+        sec_annot,
+        sec_types,
+        sec_body,
+        &mut ws.spv_vec_tys,
+        &mut ws.spv_ptr_tys,
+        &mut ws.spv_const_u32s,
+        &mut ws.spv_const_i32s,
+        &mut ws.spv_const_f32s,
+        &mut ws.spv_const_f64s,
+        &mut ws.spv_const_nulls,
+    );
 
     // 1. Capabilities
     encode_op(em.sec_header, OP_CAPABILITY, &[CAP_SHADER]);
@@ -535,7 +614,8 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
 
     // 4. Builtin input globals (only those used)
     let used = UsedBuiltins::scan(module);
-    let mut interface_ids: Vec<u32> = Vec::with_capacity(5);
+    let mut interface_ids = [0u32; 5];
+    let mut interface_len = 0usize;
     let u32_ty = em.scalar_ty(ScalarType::U32)?;
     let vec3_u32_ty = em.ir_ty(IrType::Vec3(ScalarType::U32))?;
     let ptr_in_vec3_u32 = em.ptr_ty(SC_INPUT, vec3_u32_ty);
@@ -550,7 +630,8 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
             &[var_id, DEC_BUILTIN, builtin_code],
         );
         encode_op_str(em.sec_debug, OP_NAME, &[var_id], name, &[]);
-        interface_ids.push(var_id);
+        interface_ids[interface_len] = var_id;
+        interface_len += 1;
         var_id
     };
 
@@ -612,7 +693,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
         OP_ENTRY_POINT,
         &[EXEC_MODEL_GL_COMPUTE, main_fn_id],
         module.entry_point(),
-        &interface_ids,
+        &interface_ids[..interface_len],
     );
     let wg = module.workgroup_size();
     encode_op(
@@ -629,7 +710,9 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     );
 
     // 6. Resource bindings (storage buffers & uniforms)
-    let mut binding_vars: Vec<(u32, u32)> = Vec::with_capacity(module.bindings().len()); // (var_id, elem_ptr_ty_or_0)
+    let binding_vars = &mut ws.spv_binding_vars;
+    binding_vars.reserve(module.bindings().len()); // (var_id, elem_ptr_ty_or_0)
+    let field_ty_ids = &mut ws.spv_field_ty_ids;
     for (i, b) in module.bindings().iter().enumerate() {
         let name = module.str(b.name);
         match b.kind {
@@ -676,13 +759,14 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
             }
             BindingKind::Uniform { .. } => {
                 let fields = module.uniform_fields(BindingId(u16::try_from(i).unwrap_or(0)));
-                let mut field_ty_ids = Vec::with_capacity(fields.len() + 1);
+                field_ty_ids.clear();
+                field_ty_ids.reserve(fields.len() + 1);
                 let struct_ty = em.fresh_id();
                 field_ty_ids.push(struct_ty);
                 for f in fields {
                     field_ty_ids.push(em.ir_ty(f.ty)?);
                 }
-                encode_op(em.sec_types, OP_TYPE_STRUCT, &field_ty_ids);
+                encode_op(em.sec_types, OP_TYPE_STRUCT, field_ty_ids);
                 encode_op(em.sec_annot, OP_DECORATE, &[struct_ty, DEC_BLOCK]);
                 for (fi, f) in fields.iter().enumerate() {
                     let fi_u32 = u32::try_from(fi).unwrap_or(0);
@@ -715,7 +799,8 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     }
 
     // 7. Workgroup shared arrays
-    let mut shared_vars: Vec<(u32, u32)> = Vec::with_capacity(module.shared_arrays().len());
+    let shared_vars = &mut ws.spv_shared_vars;
+    shared_vars.reserve(module.shared_arrays().len());
     for s in module.shared_arrays() {
         let elem_ty = em.scalar_ty(s.elem_type)?;
         let len_const = em.const_u32(s.len)?;
@@ -738,7 +823,8 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     let entry_label = em.fresh_id();
     encode_op(em.sec_body, OP_LABEL, &[entry_label]);
 
-    let mut local_vars: Vec<(u32, u32)> = Vec::with_capacity(module.vars().len()); // (var_id, val_ty)
+    let local_vars = &mut ws.spv_local_vars;
+    local_vars.reserve(module.vars().len()); // (var_id, val_ty)
     for vdecl in module.vars() {
         let val_ty = em.ir_ty(vdecl.ty)?;
         let ptr_ty = em.ptr_ty(SC_FUNCTION, val_ty);
@@ -764,8 +850,9 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     };
 
     // Map IR ValueId -> SPIR-V <id>
-    let mut val_ids = vec![0u32; module.value_count()];
-    let mut cf_stack: Vec<SpvControl> = Vec::with_capacity(8);
+    let val_ids = &mut ws.spv_val_ids;
+    val_ids.resize(module.value_count(), 0);
+    let mut cf_stack = SpvControlStack::new();
     let mut block_terminated = false;
     let mut dead_depth: usize = 0;
 
@@ -1475,11 +1562,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 block_terminated = false;
             }
             Inst::BreakIf { cond } => {
-                let target_merge = cf_stack.iter().rev().find_map(|f| match f {
-                    SpvControl::Loop { merge_label, .. } => Some(*merge_label),
-                    _ => None,
-                });
-                if let Some(merge_label) = target_merge {
+                if let Some(merge_label) = cf_stack.find_loop_merge() {
                     let after_label = em.fresh_id();
                     encode_op(em.sec_body, OP_SELECTION_MERGE, &[after_label, 0]);
                     encode_op(
@@ -1536,7 +1619,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     ws.spv_out.extend_from_slice(ws.spv_sections[2].as_slice());
     ws.spv_out.extend_from_slice(ws.spv_sections[3].as_slice());
 
-    verify_spirv_binary(ws.spv_out.as_slice())?;
+    verify_spirv_binary_with_scratch(ws.spv_out.as_slice(), &mut ws.spv_defined_ids)?;
     Ok(ws.spv_out.as_slice())
 }
 
@@ -1551,6 +1634,11 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
 /// # Errors
 /// Returns [`IrError::EmitFailed`] if any structural invariant is violated.
 pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
+    let mut defined_ids = Vec::new();
+    verify_spirv_binary_with_scratch(words, &mut defined_ids)
+}
+
+fn verify_spirv_binary_with_scratch(words: &[u32], defined_ids: &mut Vec<bool>) -> Result<()> {
     if words.len() < 5 {
         return Err(IrError::EmitFailed {
             target: "spirv-1.3",
@@ -1587,7 +1675,8 @@ pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
     let mut in_function = false;
     let mut in_block = false;
     let mut pending_merge: Option<u16> = None;
-    let mut defined_ids = vec![false; bound as usize];
+    defined_ids.clear();
+    defined_ids.resize(bound as usize, false);
 
     while pos < words.len() {
         let header = words[pos];

@@ -64,6 +64,7 @@ fn ptx_local_prefix(s: ScalarType) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
 enum PtxControl {
     If {
         else_label: u32,
@@ -81,6 +82,67 @@ enum PtxControl {
         head_label: u32,
         end_label: u32,
     },
+}
+
+/// Inline stack of up to 16 control-flow frames, spilling to a `Vec` only for deeper nesting.
+struct PtxControlStack {
+    inline: [Option<PtxControl>; 16],
+    inline_len: usize,
+    overflow: Vec<PtxControl>,
+}
+
+impl PtxControlStack {
+    const fn new() -> Self {
+        Self {
+            inline: [None; 16],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, frame: PtxControl) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = Some(frame);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(frame);
+        }
+    }
+
+    fn pop(&mut self) -> Option<PtxControl> {
+        if let Some(frame) = self.overflow.pop() {
+            return Some(frame);
+        }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            return self.inline[self.inline_len].take();
+        }
+        None
+    }
+
+    fn last_mut(&mut self) -> Option<&mut PtxControl> {
+        if !self.overflow.is_empty() {
+            return self.overflow.last_mut();
+        }
+        if self.inline_len > 0 {
+            return self.inline[self.inline_len - 1].as_mut();
+        }
+        None
+    }
+
+    fn find_loop_end(&self) -> Option<u32> {
+        for f in self.overflow.iter().rev() {
+            if let PtxControl::Loop { end_label, .. } = f {
+                return Some(*end_label);
+            }
+        }
+        for slot in self.inline[..self.inline_len].iter().rev() {
+            if let Some(PtxControl::Loop { end_label, .. }) = slot {
+                return Some(*end_label);
+            }
+        }
+        None
+    }
 }
 
 /// Emit `module` directly to NVIDIA PTX 7.8 (`sm_75`, 64-bit) inside `ws.text_out`,
@@ -210,7 +272,7 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
         next_label += 1;
         l
     };
-    let mut cf_stack: Vec<PtxControl> = Vec::with_capacity(8);
+    let mut cf_stack = PtxControlStack::new();
 
     // 5. Flat instruction stream
     for &inst in module.instructions() {
@@ -831,11 +893,7 @@ pub fn emit_ptx<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Result
                 });
             }
             Inst::BreakIf { cond } => {
-                let end_label = cf_stack.iter().rev().find_map(|f| match f {
-                    PtxControl::Loop { end_label, .. } => Some(*end_label),
-                    _ => None,
-                });
-                if let Some(lbl) = end_label {
+                if let Some(lbl) = cf_stack.find_loop_end() {
                     writeln!(w, "    @%p_v{} bra L_{lbl};", cond.0).map_err(fmt_err)?;
                 }
             }

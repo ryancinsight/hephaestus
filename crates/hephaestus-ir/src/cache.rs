@@ -1,8 +1,9 @@
 //! Lock-sharded content-addressed kernel compilation cache backed by
 //! `moirai_sync::sync::ConcurrentHashMap`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use crate::arena::EmitWorkspace;
 use crate::error::Result;
@@ -81,7 +82,8 @@ pub struct CompiledCacheStats {
 /// Lock-sharded, bounded compiled-kernel cache backed by `moirai_sync::sync::ConcurrentHashMap`.
 #[derive(Clone, Debug)]
 pub struct CompiledKernelCache {
-    entries: Arc<RwLock<moirai_sync::sync::ConcurrentHashMap<CompiledKernelKey, CompiledArtifact>>>,
+    entries: Arc<moirai_sync::sync::ConcurrentHashMap<CompiledKernelKey, CompiledArtifact>>,
+    order: Arc<Mutex<VecDeque<CompiledKernelKey>>>,
     max_entries: usize,
     entry_count: Arc<AtomicUsize>,
     hits: Arc<AtomicU64>,
@@ -105,9 +107,11 @@ impl CompiledKernelCache {
     /// Create a cache bounded to at least 1 entry.
     #[must_use]
     pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            entries: Arc::new(RwLock::new(moirai_sync::sync::ConcurrentHashMap::new())),
-            max_entries: max_entries.max(1),
+            entries: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
+            order: Arc::new(Mutex::new(VecDeque::with_capacity(cap.min(1024)))),
+            max_entries: cap,
             entry_count: Arc::new(AtomicUsize::new(0)),
             hits: Arc::new(AtomicU64::new(0)),
             misses: Arc::new(AtomicU64::new(0)),
@@ -122,11 +126,7 @@ impl CompiledKernelCache {
             module_hash: module.content_hash(),
             target_id: T::TARGET_ID,
         };
-        let hit = self
-            .entries
-            .read()
-            .ok()
-            .and_then(|map| map.get(&key).ok().flatten());
+        let hit = self.entries.get(&key).ok().flatten();
         if hit.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -149,12 +149,7 @@ impl CompiledKernelCache {
             module_hash: module.content_hash(),
             target_id: T::TARGET_ID,
         };
-        if let Some(hit) = self
-            .entries
-            .read()
-            .ok()
-            .and_then(|map| map.get(&key).ok().flatten())
-        {
+        if let Some(hit) = self.entries.get(&key).ok().flatten() {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
@@ -164,29 +159,42 @@ impl CompiledKernelCache {
         Ok(artifact)
     }
 
-    /// Insert an artifact, resetting the table if `max_entries` would be exceeded.
+    /// Insert an artifact with bounded FIFO eviction when `max_entries` is reached.
     pub fn insert(&self, key: CompiledKernelKey, artifact: CompiledArtifact) {
-        if self.entry_count.load(Ordering::Relaxed) >= self.max_entries
-            && let Ok(mut guard) = self.entries.write()
-            && self.entry_count.load(Ordering::Relaxed) >= self.max_entries
-        {
-            *guard = moirai_sync::sync::ConcurrentHashMap::new();
-            self.entry_count.store(0, Ordering::Relaxed);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(self.entries.get(&key), Ok(Some(_))) {
+            let _ = self.entries.insert(key, artifact);
+            return;
         }
-        if let Ok(map) = self.entries.read()
-            && let Ok(None) = map.insert(key, artifact)
-        {
+        while order.len() >= self.max_entries {
+            if let Some(oldest) = order.pop_front() {
+                if let Ok(Some(_)) = self.entries.remove(&oldest) {
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                break;
+            }
+        }
+        if let Ok(None) = self.entries.insert(key, artifact) {
+            order.push_back(key);
             self.entry_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Remove all cached artifacts.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.entries.write() {
-            *guard = moirai_sync::sync::ConcurrentHashMap::new();
-            self.entry_count.store(0, Ordering::Relaxed);
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in order.drain(..) {
+            let _ = self.entries.remove(&key);
         }
+        self.entry_count.store(0, Ordering::Relaxed);
     }
 
     /// Return current occupancy and counter snapshot.

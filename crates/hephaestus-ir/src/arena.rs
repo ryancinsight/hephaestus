@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use crate::scalar::IrType;
 use mnemosyne_arena::AlignedVec;
 
 /// Compact 8-byte reference into an [`IrStringTable`].
@@ -167,6 +168,20 @@ pub struct EmitWorkspace {
     pub(crate) text_out: AlignedVec<u8>,
     /// Secondary text staging buffer (e.g. PTX register declarations vs instruction body).
     pub(crate) text_aux: AlignedVec<u8>,
+    /// Reusable SPIR-V emitter dedup and mapping scratch tables.
+    pub(crate) spv_vec_tys: Vec<(IrType, u32)>,
+    pub(crate) spv_ptr_tys: Vec<(u32, u32, u32)>,
+    pub(crate) spv_const_u32s: Vec<(u32, u32)>,
+    pub(crate) spv_const_i32s: Vec<(i32, u32)>,
+    pub(crate) spv_const_f32s: Vec<(u32, u32)>,
+    pub(crate) spv_const_f64s: Vec<(u64, u32)>,
+    pub(crate) spv_const_nulls: Vec<(u32, u32)>,
+    pub(crate) spv_binding_vars: Vec<(u32, u32)>,
+    pub(crate) spv_shared_vars: Vec<(u32, u32)>,
+    pub(crate) spv_local_vars: Vec<(u32, u32)>,
+    pub(crate) spv_val_ids: Vec<u32>,
+    pub(crate) spv_field_ty_ids: Vec<u32>,
+    pub(crate) spv_defined_ids: Vec<bool>,
 }
 
 impl Default for EmitWorkspace {
@@ -201,6 +216,19 @@ impl EmitWorkspace {
             spv_debug: AlignedVec::dangling(),
             text_out: AlignedVec::dangling(),
             text_aux: AlignedVec::dangling(),
+            spv_vec_tys: Vec::new(),
+            spv_ptr_tys: Vec::new(),
+            spv_const_u32s: Vec::new(),
+            spv_const_i32s: Vec::new(),
+            spv_const_f32s: Vec::new(),
+            spv_const_f64s: Vec::new(),
+            spv_const_nulls: Vec::new(),
+            spv_binding_vars: Vec::new(),
+            spv_shared_vars: Vec::new(),
+            spv_local_vars: Vec::new(),
+            spv_val_ids: Vec::new(),
+            spv_field_ty_ids: Vec::new(),
+            spv_defined_ids: Vec::new(),
         }
     }
 
@@ -218,6 +246,19 @@ impl EmitWorkspace {
             spv_debug: AlignedVec::with_capacity(spv_words / 4),
             text_out: AlignedVec::with_capacity(text_bytes),
             text_aux: AlignedVec::with_capacity(text_bytes / 2),
+            spv_vec_tys: Vec::with_capacity(8),
+            spv_ptr_tys: Vec::with_capacity(16),
+            spv_const_u32s: Vec::with_capacity(16),
+            spv_const_i32s: Vec::with_capacity(8),
+            spv_const_f32s: Vec::with_capacity(16),
+            spv_const_f64s: Vec::with_capacity(4),
+            spv_const_nulls: Vec::with_capacity(8),
+            spv_binding_vars: Vec::with_capacity(8),
+            spv_shared_vars: Vec::with_capacity(4),
+            spv_local_vars: Vec::with_capacity(8),
+            spv_val_ids: Vec::with_capacity(64),
+            spv_field_ty_ids: Vec::with_capacity(16),
+            spv_defined_ids: Vec::with_capacity(128),
         }
     }
 
@@ -236,6 +277,19 @@ impl EmitWorkspace {
             s.clear();
         }
         self.spv_debug.clear();
+        self.spv_vec_tys.clear();
+        self.spv_ptr_tys.clear();
+        self.spv_const_u32s.clear();
+        self.spv_const_i32s.clear();
+        self.spv_const_f32s.clear();
+        self.spv_const_f64s.clear();
+        self.spv_const_nulls.clear();
+        self.spv_binding_vars.clear();
+        self.spv_shared_vars.clear();
+        self.spv_local_vars.clear();
+        self.spv_val_ids.clear();
+        self.spv_field_ty_ids.clear();
+        self.spv_defined_ids.clear();
     }
 
     /// Borrow the last emitted UTF-8 text artifact without copying.

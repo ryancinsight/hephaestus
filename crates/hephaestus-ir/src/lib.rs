@@ -210,10 +210,80 @@ mod tests {
             .unwrap();
         assert_eq!(cache.stats().entries, 2);
 
-        // 3rd unique key exceeds capacity 2 -> bounded eviction clears before insert.
+        // 3rd unique key exceeds capacity 2 -> FIFO evicts oldest (saxpy SPIR-V) while keeping WGSL hit.
         let _ = cache.compile_cached::<MslTarget>(&unary, &mut ws).unwrap();
         assert_eq!(cache.stats().evictions, 1);
-        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().entries, 2);
+        assert!(cache.get::<SpirvTarget>(&saxpy).is_none());
+        assert!(cache.get::<WgslIrTarget>(&saxpy).is_some());
+        assert!(cache.get::<MslTarget>(&unary).is_some());
+    }
+
+    #[test]
+    fn validator_rejects_uniform_field_past_block_size_and_hlsl_wraps_packoffset() {
+        let mut b = ComputeBuilder::new("oob_uniform", WorkgroupSize::new_1d(32));
+        let u = b.uniform_buffer("u", 0, 0, &[("a", IrType::Scalar(ScalarType::F32))]);
+        let dst = b.storage_buffer::<f32>("dst", 0, 1, BufferAccess::ReadWrite);
+        let gid = b.builtin(BuiltinId::GlobalIdX);
+        let x = b.load_uniform::<f32>(u, 0);
+        b.store_storage(dst, gid, x);
+        let mut module = b.build().unwrap();
+        if let BindingKind::Uniform { byte_size, .. } = &mut module.bindings[0].kind {
+            *byte_size = 2;
+        }
+        assert!(matches!(
+            validate_module(&module),
+            Err(IrError::TypeMismatch { .. })
+        ));
+
+        // Verify overflowing f16 vector uniform fields pack at exact byte offsets without panicking.
+        let mut h = ComputeBuilder::new("hlsl_f16_wrap", WorkgroupSize::new_1d(32));
+        let dst_h = h.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let uh = h.uniform_buffer(
+            "u",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)),
+                ("b", IrType::Scalar(ScalarType::F32)),
+                ("c", IrType::Vec3(ScalarType::F16)),
+            ],
+        );
+        let gid_h = h.builtin(BuiltinId::GlobalIdX);
+        let uc = h.load_uniform_raw(uh, 2);
+        let uc0 = h.vec_extract(uc, 0);
+        let ucf = h.cast_raw(uc0, ScalarType::F32);
+        h.store_storage_raw(dst_h, gid_h.raw(), ucf);
+        let hm = h.build().unwrap();
+        let mut ws = EmitWorkspace::new();
+        let hlsl = HlslTarget::emit(&hm, &mut ws).unwrap();
+        assert!(hlsl.contains("packoffset(c0.z)"), "{hlsl}");
+        assert!(hlsl.contains("packoffset(c0.w)"), "{hlsl}");
+
+        // Also confirm a forced offset-12 `Vec3(F16)` wraps slot 1 cleanly onto `c1` without panic.
+        let mut h2 = ComputeBuilder::new("hlsl_f16_cross_reg", WorkgroupSize::new_1d(32));
+        let dst_h2 = h2.storage_buffer::<f32>("dst", 0, 0, BufferAccess::ReadWrite);
+        let uh2 = h2.uniform_buffer(
+            "u",
+            0,
+            1,
+            &[
+                ("a", IrType::Scalar(ScalarType::F32)),
+                ("b", IrType::Scalar(ScalarType::F32)),
+                ("c", IrType::Scalar(ScalarType::F32)),
+                ("d", IrType::Vec3(ScalarType::F16)),
+            ],
+        );
+        let gid_h2 = h2.builtin(BuiltinId::GlobalIdX);
+        let ud2 = h2.load_uniform_raw(uh2, 3);
+        let ud20 = h2.vec_extract(ud2, 0);
+        let ud2f = h2.cast_raw(ud20, ScalarType::F32);
+        h2.store_storage_raw(dst_h2, gid_h2.raw(), ud2f);
+        let mut hm2 = h2.build().unwrap();
+        hm2.uniform_fields[3].offset = 12;
+        let hlsl2 = HlslTarget::emit(&hm2, &mut ws).unwrap();
+        assert!(hlsl2.contains("packoffset(c0.w)"), "{hlsl2}");
+        assert!(hlsl2.contains("packoffset(c1)"), "{hlsl2}");
     }
 
     #[test]
