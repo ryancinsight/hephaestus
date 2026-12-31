@@ -31,13 +31,12 @@ fn read_back(device: &WgpuDevice, buffer: &hephaestus_wgpu::WgpuBuffer<f32>) -> 
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
     assert_eq!(actual.len(), expected.len(), "length mismatch");
     for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        let bound = f64::from(tolerance * want.abs().max(1.0));
-        eunomia::assert_close!(
-            &format!("index {index}"),
-            got,
-            want,
-            eunomia::Tol::abs(bound)
-        );
+        let tol = eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(
+            tolerance * want.abs().max(1.0),
+        )));
+        if eunomia::CloseComparable::check_close(got, want, tol).is_err() {
+            eunomia::assert_close!(&format!("index {index}"), got, want, tol);
+        }
     }
 }
 

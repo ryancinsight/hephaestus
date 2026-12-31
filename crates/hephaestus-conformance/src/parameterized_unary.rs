@@ -51,13 +51,16 @@ fn assert_close(actual: [f32; 6], expected: [f32; 6], name: &str, clause: &str) 
     // unit roundoffs at the largest operand scale for backend math-library
     // variation without masking a branch or parameter defect.
     let tolerance = f64::from(64.0 * f32::EPSILON);
+    let tol = eunomia::CloseTolerance::from(eunomia::Tol::rel(tolerance, tolerance));
     for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-        eunomia::assert_close!(
-            &format!("{name}: {clause} index {index}"),
-            actual,
-            expected,
-            eunomia::Tol::rel(tolerance, tolerance)
-        );
+        if eunomia::CloseComparable::check_close(actual, expected, tol).is_err() {
+            eunomia::assert_close!(
+                &format!("{name}: {clause} index {index}"),
+                actual,
+                expected,
+                tol
+            );
+        }
     }
 }
 

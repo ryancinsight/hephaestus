@@ -60,13 +60,12 @@ pub(crate) fn assert_close(actual: f32, expected: f32, tolerance: f32) {
 pub(crate) fn assert_close_slice(got: &[f32], expected: &[f32], abs_tol: f32, rel_tol: f32) {
     assert_eq!(got.len(), expected.len());
     for (index, (&got, &expected)) in got.iter().zip(expected.iter()).enumerate() {
-        let tolerance = f64::from(abs_tol.max(rel_tol * expected.abs().max(1.0)));
-        eunomia::assert_close!(
-            &format!("slice mismatch at {index}"),
-            got,
-            expected,
-            eunomia::Tol::abs(tolerance)
-        );
+        let tol = eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(
+            abs_tol.max(rel_tol * expected.abs().max(1.0)),
+        )));
+        if eunomia::CloseComparable::check_close(got, expected, tol).is_err() {
+            eunomia::assert_close!(&format!("slice mismatch at {index}"), got, expected, tol);
+        }
     }
 }
 
