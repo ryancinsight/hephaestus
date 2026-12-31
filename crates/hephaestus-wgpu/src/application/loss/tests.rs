@@ -260,11 +260,8 @@ fn device_or_skip() -> Option<WgpuDevice> {
 fn assert_close(actual: f32, expected: f32, operation_count: u16) {
     let roundoff = f32::from(operation_count) * f32::EPSILON;
     let gamma = roundoff / (1.0 - roundoff);
-    let bound = 2.0 * gamma * expected.abs().max(1.0);
-    assert!(
-        (actual - expected).abs() <= bound,
-        "actual {actual}, expected {expected}, derived bound {bound}"
-    );
+    let bound = f64::from(2.0 * gamma * expected.abs().max(1.0));
+    eunomia::assert_close!(actual, expected, eunomia::Tol::abs(bound));
 }
 
 fn assert_invalid(error: HephaestusError, expected: &str) {

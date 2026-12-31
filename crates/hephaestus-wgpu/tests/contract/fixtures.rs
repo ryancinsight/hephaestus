@@ -47,21 +47,19 @@ pub(crate) fn assert_dispatch_message<T>(result: hephaestus_wgpu::Result<T>, exp
 }
 
 pub(crate) fn assert_close(actual: f32, expected: f32, tolerance: f32) {
-    assert!(
-        (actual - expected).abs() <= tolerance,
-        "got {actual}, expected {expected}, tolerance {tolerance}"
-    );
+    eunomia::assert_close!(actual, expected, eunomia::Tol::abs(f64::from(tolerance)));
 }
 
 #[cfg(any(feature = "decomposition", feature = "sparse"))]
 pub(crate) fn assert_close_slice(got: &[f32], expected: &[f32], abs_tol: f32, rel_tol: f32) {
     assert_eq!(got.len(), expected.len());
     for (index, (&got, &expected)) in got.iter().zip(expected.iter()).enumerate() {
-        let tolerance = abs_tol.max(rel_tol * expected.abs().max(1.0));
-        assert!(
-            (got - expected).abs() <= tolerance,
-            "slice mismatch at {index}: got {got}, expected {expected}, tolerance {tolerance}"
-        );
+        let tol = eunomia::CloseTolerance::from(eunomia::Tol::abs(f64::from(
+            abs_tol.max(rel_tol * expected.abs().max(1.0)),
+        )));
+        if eunomia::CloseComparable::check_close(got, expected, tol).is_err() {
+            eunomia::assert_close!(&format!("slice mismatch at {index}"), got, expected, tol);
+        }
     }
 }
 
