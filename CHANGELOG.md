@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.51.16] - 2026-12-31
+
+`hephaestus-ir` 0.1.10, `hephaestus-wgpu` 0.51.16, `hephaestus-metal` 0.51.16.
+
+### Changed
+
+- [patch] ir (`fusion.rs`, #714): stack-first inline storage (`INLINE_DAG_CAP = 64`) for `FusedExprGraph::with_live_nodes`, `required_inputs_and_params`, `fingerprint`, and `emit_dag`, eliminating heap allocations for DAGs with `<= 64` nodes (spilling cleanly to `Vec` beyond `64`; verified with `spirv-val` and live GPU).
+- [patch] wgpu (`application/ir_dispatch.rs`, `application/adaptive_ir.rs`, `application/vector/kernels.rs`, `tests/contracts.rs`, #714, addresses #709, #710): extract `WgpuIrPipeline::validate_and_create_bind_group` and add `dispatch_batched_retaining` for safe pooled uniform lifetime inside `BatchGuard`; cache `DeviceProfile` on `WgpuAdaptiveIrExecutor` keyed by `Weak<WgpuIrPipelineCache>` (`n=65537` fused single-pass dropped `220 µs -> 161 µs`, `2.57×` vs `413 µs` unfused 3-pass, `max_vs_cpu=1.570e-6`), deduplicate elementwise/map-reduce paths via monomorphized helpers, add `execute_fused_graph_map_reduce` and `execute_fused_elementwise_batched` (`n=65537` batched 3-stage distinct uniforms `226 µs` vs `2107 µs` sync, `9.32×`, `max_err_vs_cpu=1.045e-6`, `0.000e0` vs sync); collapse `vector/kernels.rs` IR and fallback generators via `VectorIrOp` and `binary_vector_source<T, const SCALE_SOURCE: bool>`; add bounded per-case timing diagnostics to `contracts.rs` (Apple Metal profile identified `qr_accumulated_q_matches_host_reference` at `17.58 s / 24.85 s`, `70.7%`).
+
 ## [0.51.14] - 2026-12-31
 
 `hephaestus-ir` 0.1.9, `hephaestus-wgpu` 0.51.14, `hephaestus-metal` 0.51.14.

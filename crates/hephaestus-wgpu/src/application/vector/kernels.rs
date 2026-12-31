@@ -58,50 +58,30 @@ pub(super) struct AxpyKernel<T>(pub(super) PhantomData<T>);
 /// `target = source + factor * target`, in place.
 pub(super) struct XpayKernel<T>(pub(super) PhantomData<T>);
 
-fn ir_scale_f32_source() -> Option<String> {
+#[derive(Clone, Copy)]
+enum VectorIrOp {
+    Scale,
+    Axpy,
+    Xpay,
+}
+
+fn ir_vector_f32_source(op: VectorIrOp) -> Option<String> {
     use hephaestus_ir::{
         BufferAccess, BuiltinId, CompareOp, ComputeBuilder, EmitWorkspace, IrTarget, IrType,
         ScalarType, WgslIrTarget, WorkgroupSize,
     };
-    let mut b = ComputeBuilder::new("scale", WorkgroupSize::new_1d(WORKGROUP_WIDTH));
-    let dst = b.storage_buffer::<f32>("destination", 0, 0, BufferAccess::ReadWrite);
-    let params = b.uniform_buffer(
-        "params",
-        0,
-        1,
-        &[
-            ("len", IrType::Scalar(ScalarType::U32)),
-            ("factor", IrType::Scalar(ScalarType::F32)),
-            ("pad0", IrType::Scalar(ScalarType::U32)),
-            ("pad1", IrType::Scalar(ScalarType::U32)),
-        ],
-    );
-    let gid = b.builtin(BuiltinId::GlobalIdX);
-    let len = b.load_uniform::<u32>(params, 0);
-    let in_bounds = b.compare(CompareOp::Lt, gid, len);
-    b.if_then(in_bounds, |b| {
-        let f = b.load_uniform::<f32>(params, 1);
-        let cur = b.load_storage::<f32>(dst, gid);
-        let next = b.mul(cur, f);
-        b.store_storage(dst, gid, next);
-    });
-    let module = b.build().ok()?;
-    let mut ws = EmitWorkspace::with_capacity(64, 1024);
-    WgslIrTarget::emit(&module, &mut ws).ok().map(str::to_owned)
-}
-
-fn ir_axpy_or_xpay_f32_source(entry: &str, scale_source: bool) -> Option<String> {
-    use hephaestus_ir::{
-        BufferAccess, BuiltinId, CompareOp, ComputeBuilder, EmitWorkspace, IrTarget, IrType,
-        ScalarType, WgslIrTarget, WorkgroupSize,
+    let (entry, has_source, params_binding) = match op {
+        VectorIrOp::Scale => ("scale", false, 1),
+        VectorIrOp::Axpy => ("axpy", true, 2),
+        VectorIrOp::Xpay => ("xpay", true, 2),
     };
     let mut b = ComputeBuilder::new(entry, WorkgroupSize::new_1d(WORKGROUP_WIDTH));
     let dst = b.storage_buffer::<f32>("destination", 0, 0, BufferAccess::ReadWrite);
-    let src = b.storage_buffer::<f32>("source", 0, 1, BufferAccess::ReadOnly);
+    let src = has_source.then(|| b.storage_buffer::<f32>("source", 0, 1, BufferAccess::ReadOnly));
     let params = b.uniform_buffer(
         "params",
         0,
-        2,
+        params_binding,
         &[
             ("len", IrType::Scalar(ScalarType::U32)),
             ("factor", IrType::Scalar(ScalarType::F32)),
@@ -115,11 +95,17 @@ fn ir_axpy_or_xpay_f32_source(entry: &str, scale_source: bool) -> Option<String>
     b.if_then(in_bounds, |b| {
         let f = b.load_uniform::<f32>(params, 1);
         let d = b.load_storage::<f32>(dst, gid);
-        let s = b.load_storage::<f32>(src, gid);
-        let next = if scale_source {
-            b.fma(f, s, d)
-        } else {
-            b.fma(f, d, s)
+        let next = match (op, src) {
+            (VectorIrOp::Scale, _) => b.mul(d, f),
+            (VectorIrOp::Axpy, Some(src_buf)) => {
+                let s = b.load_storage::<f32>(src_buf, gid);
+                b.fma(f, s, d)
+            }
+            (VectorIrOp::Xpay, Some(src_buf)) => {
+                let s = b.load_storage::<f32>(src_buf, gid);
+                b.fma(f, d, s)
+            }
+            _ => unreachable!("binary vector op always declares source buffer"),
         };
         b.store_storage(dst, gid, next);
     });
@@ -129,8 +115,9 @@ fn ir_axpy_or_xpay_f32_source(entry: &str, scale_source: bool) -> Option<String>
 }
 
 fn scale_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
+    // Standard WGSL has no `f64`, so keep `f64` on the native WGSL template below.
     if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
-        && let Some(src) = ir_scale_f32_source()
+        && let Some(src) = ir_vector_f32_source(VectorIrOp::Scale)
     {
         return src;
     }
@@ -157,13 +144,25 @@ fn scale(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
-fn axpy_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
-    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
-        && let Some(src) = ir_axpy_or_xpay_f32_source("axpy", true)
-    {
-        return src;
+fn binary_vector_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>, const SCALE_SOURCE: bool>(
+    entry: &str,
+) -> String {
+    // Standard WGSL has no `f64`, so keep `f64` on the native WGSL template below.
+    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>() {
+        let op = if SCALE_SOURCE {
+            VectorIrOp::Axpy
+        } else {
+            VectorIrOp::Xpay
+        };
+        if let Some(src) = ir_vector_f32_source(op) {
+            return src;
+        }
     }
-    let madd = T::madd_expr("f", "source[index]", "destination[index]");
+    let madd = if SCALE_SOURCE {
+        T::madd_expr("f", "source[index]", "destination[index]")
+    } else {
+        T::madd_expr("f", "destination[index]", "source[index]")
+    };
     let load = T::factor_expr("params");
     format!(
         r#"{prelude}{params}
@@ -173,38 +172,7 @@ fn axpy_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
 @group(0) @binding(2) var<uniform> params: Params;
 
 @compute @workgroup_size(256)
-fn axpy(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let index = gid.x;
-    if (index < params.len) {{
-        let f: {ty} = {load};
-        destination[index] = {madd};
-    }}
-}}
-"#,
-        params = T::PARAMS_DECL,
-        prelude = T::PRELUDE,
-        ty = T::TYPE_TOKEN,
-        load = load,
-    )
-}
-
-fn xpay_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
-    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
-        && let Some(src) = ir_axpy_or_xpay_f32_source("xpay", false)
-    {
-        return src;
-    }
-    let madd = T::madd_expr("f", "destination[index]", "source[index]");
-    let load = T::factor_expr("params");
-    format!(
-        r#"{prelude}{params}
-
-@group(0) @binding(0) var<storage, read_write> destination: array<{ty}>;
-@group(0) @binding(1) var<storage, read> source: array<{ty}>;
-@group(0) @binding(2) var<uniform> params: Params;
-
-@compute @workgroup_size(256)
-fn xpay(@builtin(global_invocation_id) gid: vec3<u32>) {{
+fn {entry}(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let index = gid.x;
     if (index < params.len) {{
         let f: {ty} = {load};
@@ -261,7 +229,7 @@ impl<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>> KernelSource<Wgsl> for AxpyKern
     const ENTRY: &'static str = "axpy";
 
     fn source(&self) -> Cow<'static, str> {
-        Cow::Owned(axpy_source::<T>())
+        Cow::Owned(binary_vector_source::<T, true>("axpy"))
     }
 }
 
@@ -269,6 +237,6 @@ impl<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>> KernelSource<Wgsl> for XpayKern
     const ENTRY: &'static str = "xpay";
 
     fn source(&self) -> Cow<'static, str> {
-        Cow::Owned(xpay_source::<T>())
+        Cow::Owned(binary_vector_source::<T, false>("xpay"))
     }
 }

@@ -240,6 +240,9 @@ use contract_case_registry::{CONTRACT_CASES, EXPECTED_CONTRACT_CASES};
 
 #[test]
 fn integration_contract_cases_share_process_devices() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
     // Cache setup failure before case-level panic aggregation so a required
     // adapter failure is reported once rather than retried by every GPU case.
     let _cached_device = device_or_skip();
@@ -249,10 +252,53 @@ fn integration_contract_cases_share_process_devices() {
         "the consolidated integration contract must retain every migrated case"
     );
 
-    let failures = CONTRACT_CASES
-        .iter()
-        .filter_map(|(name, case)| std::panic::catch_unwind(case).is_err().then_some(*name))
-        .collect::<Vec<_>>();
+    let verbose = std::env::var_os("HEPHAESTUS_CONTRACT_TIMING").is_some_and(|v| v == "1");
+    let suite_start = Instant::now();
+    let mut timings: Vec<(&'static str, Duration)> = Vec::with_capacity(CONTRACT_CASES.len());
+    let mut failures = Vec::new();
+    let mut stderr = std::io::stderr();
+
+    for &(name, case) in CONTRACT_CASES {
+        if verbose {
+            let _ = writeln!(stderr, "[contract start] {name}");
+            let _ = stderr.flush();
+        }
+        let case_start = Instant::now();
+        let failed = std::panic::catch_unwind(case).is_err();
+        let elapsed = case_start.elapsed();
+        timings.push((name, elapsed));
+        if failed {
+            failures.push(name);
+        }
+        if verbose || elapsed >= Duration::from_secs(2) {
+            let status = if failed { "FAIL" } else { "ok" };
+            let _ = writeln!(
+                stderr,
+                "[contract end] {name}: {status} in {:.1} ms",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+            let _ = stderr.flush();
+        }
+    }
+
+    let total = suite_start.elapsed();
+    if verbose || total >= Duration::from_secs(15) {
+        timings.sort_unstable_by_key(|&(_, d)| std::cmp::Reverse(d));
+        let _ = writeln!(
+            stderr,
+            "[contract summary] {} cases in {:.2} s; top 10 slowest:",
+            CONTRACT_CASES.len(),
+            total.as_secs_f64()
+        );
+        for (name, elapsed) in timings.iter().take(10) {
+            let _ = writeln!(
+                stderr,
+                "  {:>8.1} ms  {name}",
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
+        let _ = stderr.flush();
+    }
 
     assert!(
         failures.is_empty(),

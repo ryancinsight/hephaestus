@@ -631,3 +631,78 @@ fn reduce_max_and_min_emit_exact_ieee_infinities_and_pass_spirv_val() {
         );
     }
 }
+
+#[test]
+fn large_dag_spills_cleanly_past_inline_cap_with_dead_nodes_and_passes_spirv_val() {
+    // Exercise the heap-spill path past INLINE_DAG_CAP = 64 with unreachable dead nodes.
+    let mut dirty = FusedExprGraph::<f32>::new();
+    for i in 0..40_u16 {
+        let dead_in = dirty.input(100 + i);
+        let _ = dirty.unary(hephaestus_ir::UnaryOp::Neg, dead_in);
+    }
+    let x = dirty.input(0);
+    let mut acc_dirty = x;
+    let mut clean = FusedExprGraph::<f32>::new();
+    let cx = clean.input(0);
+    let mut acc_clean = cx;
+    for step in 1..=36_u32 {
+        let c_dirty = dirty.constant(step as f32 * 0.01);
+        acc_dirty = dirty.binary(BinaryOp::Add, acc_dirty, c_dirty);
+        let c_clean = clean.constant(step as f32 * 0.01);
+        acc_clean = clean.binary(BinaryOp::Add, acc_clean, c_clean);
+    }
+    assert!(dirty.len() > 64, "expected >64 nodes, got {}", dirty.len());
+    assert!(clean.len() > 64, "expected >64 nodes, got {}", clean.len());
+    assert_eq!(dirty.required_inputs_and_params(acc_dirty), (1, 0));
+    assert_eq!(
+        dirty.fingerprint(acc_dirty),
+        clean.fingerprint(acc_clean),
+        "fingerprint past inline cap must stay invariant to unreachable dead nodes"
+    );
+
+    let spec = KernelSpecialization {
+        workgroup_size: WorkgroupSize::new_1d(64),
+        elements_per_thread: 1,
+        fusion_policy: FusionPolicy::Balanced,
+        shared_mem_budget_bytes: 16 * 1024,
+    };
+    let module = synthesize_fused_graph_elementwise("large_dag", &dirty, acc_dirty, 1, 0, spec)
+        .expect("synthesize large DAG");
+    let mut ws = EmitWorkspace::new();
+    let report = compile_all_targets(&module, &mut ws).expect("all 5 targets lower");
+    assert!(report.spirv_words > 32);
+    let wgsl = WgslIrTarget::emit(&module, &mut ws).expect("WGSL");
+    assert!(
+        !wgsl.contains("in_100"),
+        "dead nodes past inline cap must not be emitted:\n{wgsl}"
+    );
+
+    let require = std::env::var("HEPHAESTUS_REQUIRE_SPIRV_VAL").is_ok_and(|v| v == "1");
+    let has_spirv_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_spirv_val {
+        assert!(
+            !require,
+            "HEPHAESTUS_REQUIRE_SPIRV_VAL=1 but spirv-val missing"
+        );
+        return;
+    }
+    let spv_path =
+        std::env::temp_dir().join(format!("heph_ir_large_dag_{}.spv", std::process::id()));
+    let words = SpirvTarget::emit(&module, &mut ws).expect("SPIR-V");
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&spv_path, &bytes).expect("write spv");
+    let out = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.1"])
+        .arg(&spv_path)
+        .output()
+        .expect("run spirv-val");
+    let _ = std::fs::remove_file(&spv_path);
+    assert!(
+        out.status.success(),
+        "spirv-val rejected large_dag:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

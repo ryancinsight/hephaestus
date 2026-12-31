@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-metal"
-version = "0.51.15"
+version = "0.51.16"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
