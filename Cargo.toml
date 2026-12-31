@@ -29,10 +29,10 @@ categories = ["science", "hardware-support"]
 hephaestus-conformance = { path = "crates/hephaestus-conformance" }
 hephaestus-core = { version = "0.53.4", path = "crates/hephaestus-core" }
 hephaestus-ir = { version = "0.1.6", path = "crates/hephaestus-ir" }
-hephaestus-wgpu = { version = "0.51.11", path = "crates/hephaestus-wgpu" }
-hephaestus-cuda = { version = "0.51.6", path = "crates/hephaestus-cuda", default-features = false }
+hephaestus-wgpu = { version = "0.51.12", path = "crates/hephaestus-wgpu" }
+hephaestus-cuda = { version = "0.51.7", path = "crates/hephaestus-cuda", default-features = false }
 hephaestus-rocm = { version = "0.51.6", path = "crates/hephaestus-rocm", default-features = false }
-hephaestus-metal = { version = "0.51.11", path = "crates/hephaestus-metal" }
+hephaestus-metal = { version = "0.51.12", path = "crates/hephaestus-metal" }
 
 # â”€â”€ GPU â”€â”€
 # Hephaestus owns the Atlas WGPU ABI; consumers pin this exact major.
@@ -68,7 +68,7 @@ syn = { version = "3.0.10", features = ["full", "visit"] }
 aequitas = { version = "0.14.4", default-features = false }
 # Scalar-only by default: members that derive `Pod`/`Zeroable` enable the
 # `derive` feature themselves, so the requirement states what each crate uses.
-eunomia = { version = "0.14.1", default-features = false }
+eunomia = { version = "0.14.6", default-features = false }
 # leto host-side layout metadata (shape/strides/offset + broadcast) reused as
 # the backend-agnostic indexing vocabulary per atlas ADR 0001. Layout/array
 # types are shared with the operation layer below.

@@ -236,10 +236,12 @@ pub(super) fn laplacian_storage_length_mismatch_is_rejected_before_launch() {
 fn assert_close_slice(got: &[f32], expected: &[f32], abs_tol: f32, rel_tol: f32) {
     assert_eq!(got.len(), expected.len());
     for (index, (&got, &expected)) in got.iter().zip(expected.iter()).enumerate() {
-        let tolerance = abs_tol.max(rel_tol * expected.abs().max(1.0));
-        assert!(
-            (got - expected).abs() <= tolerance,
-            "slice mismatch at {index}: got {got}, expected {expected}, tolerance {tolerance}"
+        let tolerance = f64::from(abs_tol.max(rel_tol * expected.abs().max(1.0)));
+        eunomia::assert_close!(
+            &format!("slice mismatch at {index}"),
+            got,
+            expected,
+            eunomia::Tol::abs(tolerance)
         );
     }
 }

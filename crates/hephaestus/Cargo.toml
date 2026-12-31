@@ -31,10 +31,10 @@ hephaestus-ir = { path = "../hephaestus-ir", version = "0.1.6", optional = true 
 # so `cuda`/`rocm` -- which need a vendor toolkit present at build time -- are
 # never pulled in by default. Runtime backend selection still probes the actual
 # machine; these features govern what is compiled in, not what is chosen.
-hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.11", default-features = false, optional = true }
-hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.6", default-features = false, optional = true }
+hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.12", default-features = false, optional = true }
+hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.7", default-features = false, optional = true }
 hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.6", default-features = false, optional = true }
-hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.11", default-features = false, optional = true }
+hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.12", default-features = false, optional = true }
 hephaestus-host = { path = "../hephaestus-host", version = "0.50.6", optional = true }
 eunomia = { workspace = true }
 themis = { workspace = true }

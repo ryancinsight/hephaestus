@@ -408,9 +408,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "eunomia"
-version = "0.14.1"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "620c451f2d519bc3fe36957d1dd0f94ddf2e65bf08dd4ede4bc99406bbe5e21e"
+checksum = "7b2ea8357044793e7c0545bf2b149e82d76663f1aa208f7c287c08ff35224e78"
 dependencies = [
  "eunomia-derive",
  "libm",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.51.6"
+version = "0.51.7"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.51.11"
+version = "0.51.12"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.51.11"
+version = "0.51.12"
 dependencies = [
  "aequitas",
  "criterion",

@@ -50,13 +50,13 @@ fn assert_close(actual: [f32; 6], expected: [f32; 6], name: &str, clause: &str) 
     // at most three native-f32 arithmetic operations. The bound allows 64
     // unit roundoffs at the largest operand scale for backend math-library
     // variation without masking a branch or parameter defect.
-    let tolerance = 64.0 * f32::EPSILON;
+    let tolerance = f64::from(64.0 * f32::EPSILON);
     for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-        let scale = actual.abs().max(expected.abs()).max(1.0);
-        assert!(
-            (actual - expected).abs() <= tolerance * scale,
-            "{name}: {clause} index {index}: actual {actual} expected {expected} bound {}",
-            tolerance * scale
+        eunomia::assert_close!(
+            &format!("{name}: {clause} index {index}"),
+            actual,
+            expected,
+            eunomia::Tol::rel(tolerance, tolerance)
         );
     }
 }

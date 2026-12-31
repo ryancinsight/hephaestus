@@ -22,9 +22,12 @@ fn device_or_skip() -> Option<MetalDevice> {
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
     assert_eq!(actual.len(), expected.len(), "length mismatch");
     for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (got - want).abs() <= tolerance * want.abs().max(1.0),
-            "index {index}: got {got}, expected {want}"
+        let bound = f64::from(tolerance * want.abs().max(1.0));
+        eunomia::assert_close!(
+            &format!("index {index}"),
+            got,
+            want,
+            eunomia::Tol::abs(bound)
         );
     }
 }

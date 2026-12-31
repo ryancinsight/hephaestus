@@ -24,14 +24,10 @@ fn gpu_device() -> Option<WgpuDevice> {
 }
 
 fn assert_close(got: &[f32], exp: &[f32], tol: f32, label: &str) {
-    assert_eq!(got.len(), exp.len(), "{label}: length mismatch");
-    for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
-        assert!(
-            g.is_finite() && (g - e).abs() <= tol,
-            "{label}[{i}]: got={g} exp={e} diff={} tol={tol}",
-            (g - e).abs()
-        );
+    for (i, &g) in got.iter().enumerate() {
+        assert!(g.is_finite(), "{label}[{i}]: non-finite {g}");
     }
+    eunomia::assert_slice_close!(label, got, exp, eunomia::Tol::abs(f64::from(tol)));
 }
 
 fn f16_vec(src: &[f32]) -> Vec<F16> {

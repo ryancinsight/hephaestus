@@ -33,13 +33,12 @@ fn per_iteration(elapsed: Duration) -> Duration {
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
-    assert_eq!(actual.len(), expected.len());
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        assert!(
-            (actual - expected).abs() <= tolerance,
-            "provider mismatch at {index}: got {actual}, expected {expected}"
-        );
-    }
+    eunomia::assert_slice_close!(
+        "provider mismatch",
+        actual,
+        expected,
+        eunomia::Tol::abs(f64::from(tolerance))
+    );
 }
 
 fn main() {

@@ -44,14 +44,7 @@ fn tridiagonal_csr() -> leto_ops::CsrMatrix<f32> {
 }
 
 fn assert_close_slice(got: &[f32], expected: &[f32], abs_tol: f32) {
-    assert_eq!(got.len(), expected.len());
-    for (index, (&got, &expected)) in got.iter().zip(expected.iter()).enumerate() {
-        let diff = (got - expected).abs();
-        assert!(
-            diff <= abs_tol,
-            "index {index}: got {got}, expected {expected}, diff {diff}, tol {abs_tol}"
-        );
-    }
+    eunomia::assert_slice_close!(got, expected, eunomia::Tol::abs(f64::from(abs_tol)));
 }
 
 fn bench_spmv(device: &WgpuDevice, cpu_csr: &leto_ops::CsrMatrix<f32>) {

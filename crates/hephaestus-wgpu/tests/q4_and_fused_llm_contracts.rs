@@ -60,14 +60,10 @@ fn dl_f16_as_f32(dev: &WgpuDevice, buf: &WgpuBuffer<F16>) -> Vec<f32> {
 }
 
 fn assert_close_f32(got: &[f32], exp: &[f32], tol: f32, label: &str) {
-    assert_eq!(got.len(), exp.len(), "{label}: len mismatch");
-    for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
-        assert!(
-            g.is_finite() && (g - e).abs() <= tol,
-            "{label}[{i}]: got={g} exp={e} diff={} tol={tol}",
-            (g - e).abs()
-        );
+    for (i, &g) in got.iter().enumerate() {
+        assert!(g.is_finite(), "{label}[{i}]: non-finite {g}");
     }
+    eunomia::assert_slice_close!(label, got, exp, eunomia::Tol::abs(f64::from(tol)));
 }
 
 fn q4_dot_ref(a_row: &[f32], q_row: &[u32], sb_row: &[u32], k: usize) -> f64 {

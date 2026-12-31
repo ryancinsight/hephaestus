@@ -29,13 +29,12 @@ fn elapsed_per_iter(elapsed: Duration) -> Duration {
 }
 
 fn assert_close_slice(got: &[f32], expected: &[f32]) {
-    assert_eq!(got.len(), expected.len());
-    for (index, (&got, &expected)) in got.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (got - expected).abs() <= f32::EPSILON,
-            "sync profile mismatch at {index}: got {got}, expected {expected}"
-        );
-    }
+    eunomia::assert_slice_close!(
+        "sync profile mismatch",
+        got,
+        expected,
+        eunomia::Tol::abs(f64::from(f32::EPSILON))
+    );
 }
 
 fn profile_blocked_lu_sync(device: &WgpuDevice) {
