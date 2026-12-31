@@ -32,6 +32,7 @@ use crate::validate::MAX_WORKGROUP_INVOCATIONS;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const INLINE_DAG_CAP: usize = 64;
 
 #[inline]
 const fn fnv_mix(mut hash: u64, value: u64) -> u64 {
@@ -1107,13 +1108,10 @@ impl<T: IrScalar> FusedExprGraph<T> {
         self.intern(ExprNode::GeluTanh(x))
     }
 
-    fn live_nodes(&self, root: ExprNodeId) -> Vec<bool> {
-        let nodes = self.nodes.as_slice();
-        let count = (root.0 as usize) + 1;
-        let bound = count.min(nodes.len());
-        let mut live = vec![false; bound];
+    fn mark_live_nodes(nodes: &[u64], live: &mut [bool]) {
+        let bound = live.len();
         if bound == 0 {
-            return live;
+            return;
         }
         live[bound - 1] = true;
         for i in (0..bound).rev() {
@@ -1152,36 +1150,46 @@ impl<T: IrScalar> FusedExprGraph<T> {
                 }
             }
         }
-        live
+    }
+
+    /// Run `f` with the reverse-reachability liveness slice for `root`.
+    /// Uses stack storage for DAGs with `<= 64` nodes and spills to `Vec` only beyond that.
+    fn with_live_nodes<R>(&self, root: ExprNodeId, f: impl FnOnce(&[u64], &[bool]) -> R) -> R {
+        let nodes = self.nodes.as_slice();
+        let bound = ((root.0 as usize) + 1).min(nodes.len());
+        if bound <= INLINE_DAG_CAP {
+            let mut stack = [false; INLINE_DAG_CAP];
+            let live = &mut stack[..bound];
+            Self::mark_live_nodes(nodes, live);
+            f(&nodes[..bound], live)
+        } else {
+            let mut heap = vec![false; bound];
+            Self::mark_live_nodes(nodes, &mut heap);
+            f(&nodes[..bound], &heap)
+        }
     }
 
     /// Return `(required_inputs, required_params)` for nodes reachable from `root`.
     #[must_use]
     pub fn required_inputs_and_params(&self, root: ExprNodeId) -> (u16, u16) {
-        let nodes = self.nodes.as_slice();
-        let live = self.live_nodes(root);
-        let mut req_in = 0_u16;
-        let mut req_params = 0_u16;
-        for (i, &is_live) in live.iter().enumerate() {
-            if !is_live {
-                continue;
+        self.with_live_nodes(root, |nodes, live| {
+            let mut req_in = 0_u16;
+            let mut req_params = 0_u16;
+            for (i, &is_live) in live.iter().enumerate() {
+                if !is_live {
+                    continue;
+                }
+                match ExprNode::unpack(nodes[i]) {
+                    ExprNode::Input(slot) => req_in = req_in.max(slot.saturating_add(1)),
+                    ExprNode::Param(field) => req_params = req_params.max(field.saturating_add(1)),
+                    _ => {}
+                }
             }
-            match ExprNode::unpack(nodes[i]) {
-                ExprNode::Input(slot) => req_in = req_in.max(slot.saturating_add(1)),
-                ExprNode::Param(field) => req_params = req_params.max(field.saturating_add(1)),
-                _ => {}
-            }
-        }
-        (req_in, req_params)
+            (req_in, req_params)
+        })
     }
 
-    /// Deterministic structural fingerprint of the **live** subgraph reachable from `root`.
-    #[must_use]
-    pub fn fingerprint(&self, root: ExprNodeId) -> u64 {
-        let mut h = fnv_mix(FNV_OFFSET, T::SCALAR_TYPE as u64);
-        let live = self.live_nodes(root);
-        let nodes = self.nodes.as_slice();
-        let mut remap = vec![u16::MAX; live.len()];
+    fn hash_live_nodes(nodes: &[u64], live: &[bool], remap: &mut [u16], mut h: u64) -> u64 {
         let mut dense_id = 0_u16;
         for (i, &is_live) in live.iter().enumerate() {
             if !is_live {
@@ -1217,90 +1225,113 @@ impl<T: IrScalar> FusedExprGraph<T> {
         h
     }
 
+    /// Deterministic structural fingerprint of the **live** subgraph reachable from `root`.
+    #[must_use]
+    pub fn fingerprint(&self, root: ExprNodeId) -> u64 {
+        let base = fnv_mix(FNV_OFFSET, T::SCALAR_TYPE as u64);
+        self.with_live_nodes(root, |nodes, live| {
+            let count = live.len();
+            if count <= INLINE_DAG_CAP {
+                let mut stack_remap = [u16::MAX; INLINE_DAG_CAP];
+                Self::hash_live_nodes(nodes, live, &mut stack_remap[..count], base)
+            } else {
+                let mut heap_remap = vec![u16::MAX; count];
+                Self::hash_live_nodes(nodes, live, &mut heap_remap, base)
+            }
+        })
+    }
+
     fn emit_dag(
         &self,
         b: &mut ComputeBuilder,
         ctx: &FusedEvalContext<'_>,
         root: ExprNodeId,
     ) -> TypedValue<T> {
-        let nodes = self.nodes.as_slice();
-        let live = self.live_nodes(root);
-        let count = live.len();
-        let mut emitted: [Option<ValueId>; 64] = [None; 64];
-        let mut heap_emitted: Vec<Option<ValueId>> = if count > 64 {
-            vec![None; count]
-        } else {
-            Vec::new()
-        };
-        let slot_slice = if count > 64 {
-            &mut heap_emitted[..]
-        } else {
-            &mut emitted[..count]
-        };
-
-        for (i, &word) in nodes[..count].iter().enumerate() {
-            if !live[i] {
-                continue;
-            }
-            let node = ExprNode::unpack(word);
-            let val: TypedValue<T> = match node {
-                ExprNode::Input(slot) => b.load_storage::<T>(ctx.inputs[slot as usize], ctx.index),
-                ExprNode::Param(field) => {
-                    let params = ctx
-                        .params
-                        .expect("invariant: Param node requires params binding");
-                    b.load_uniform::<T>(params, field + 1)
-                }
-                ExprNode::ConstBits(bits) => {
-                    if T::SCALAR_TYPE.is_float() {
-                        emit_float_const::<T>(b, f32::from_bits(bits))
-                    } else if T::SCALAR_TYPE == ScalarType::I32 {
-                        TypedValue::from_raw(b.const_i32(bits.cast_signed()).raw())
-                    } else {
-                        TypedValue::from_raw(b.const_u32(bits).raw())
-                    }
-                }
-                ExprNode::Unary(op, x) => {
-                    let vx = TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"));
-                    b.unary(op, vx)
-                }
-                ExprNode::Binary(op, lhs, rhs) => {
-                    let vl = TypedValue::from_raw(slot_slice[lhs.0 as usize].expect("DAG order"));
-                    let vr = TypedValue::from_raw(slot_slice[rhs.0 as usize].expect("DAG order"));
-                    b.binary(op, vl, vr)
-                }
-                ExprNode::Fma(a, bb, c) => {
-                    let va = TypedValue::from_raw(slot_slice[a.0 as usize].expect("DAG order"));
-                    let vb = TypedValue::from_raw(slot_slice[bb.0 as usize].expect("DAG order"));
-                    let vc = TypedValue::from_raw(slot_slice[c.0 as usize].expect("DAG order"));
-                    b.fma(va, vb, vc)
-                }
-                ExprNode::Clamp(x, lo, hi) => {
-                    let vx = TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"));
-                    let vl = TypedValue::from_raw(slot_slice[lo.0 as usize].expect("DAG order"));
-                    let vh = TypedValue::from_raw(slot_slice[hi.0 as usize].expect("DAG order"));
-                    b.clamp(vx, vl, vh)
-                }
-                ExprNode::Relu(x) => emit_relu(
-                    b,
-                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
-                ),
-                ExprNode::Sigmoid(x) => emit_sigmoid(
-                    b,
-                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
-                ),
-                ExprNode::Silu(x) => emit_silu(
-                    b,
-                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
-                ),
-                ExprNode::GeluTanh(x) => emit_gelu_tanh(
-                    b,
-                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
-                ),
+        self.with_live_nodes(root, |nodes, live| {
+            let count = live.len();
+            let mut emitted: [Option<ValueId>; INLINE_DAG_CAP] = [None; INLINE_DAG_CAP];
+            let mut heap_emitted: Vec<Option<ValueId>> = if count > INLINE_DAG_CAP {
+                vec![None; count]
+            } else {
+                Vec::new()
             };
-            slot_slice[i] = Some(val.raw());
-        }
-        TypedValue::from_raw(slot_slice[root.0 as usize].expect("root node emitted"))
+            let slot_slice = if count > INLINE_DAG_CAP {
+                &mut heap_emitted[..]
+            } else {
+                &mut emitted[..count]
+            };
+
+            for (i, &word) in nodes.iter().enumerate() {
+                if !live[i] {
+                    continue;
+                }
+                let node = ExprNode::unpack(word);
+                let val: TypedValue<T> = match node {
+                    ExprNode::Input(slot) => {
+                        b.load_storage::<T>(ctx.inputs[slot as usize], ctx.index)
+                    }
+                    ExprNode::Param(field) => {
+                        let params = ctx
+                            .params
+                            .expect("invariant: Param node requires params binding");
+                        b.load_uniform::<T>(params, field + 1)
+                    }
+                    ExprNode::ConstBits(bits) => {
+                        if T::SCALAR_TYPE.is_float() {
+                            emit_float_const::<T>(b, f32::from_bits(bits))
+                        } else if T::SCALAR_TYPE == ScalarType::I32 {
+                            TypedValue::from_raw(b.const_i32(bits.cast_signed()).raw())
+                        } else {
+                            TypedValue::from_raw(b.const_u32(bits).raw())
+                        }
+                    }
+                    ExprNode::Unary(op, x) => {
+                        let vx = TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"));
+                        b.unary(op, vx)
+                    }
+                    ExprNode::Binary(op, lhs, rhs) => {
+                        let vl =
+                            TypedValue::from_raw(slot_slice[lhs.0 as usize].expect("DAG order"));
+                        let vr =
+                            TypedValue::from_raw(slot_slice[rhs.0 as usize].expect("DAG order"));
+                        b.binary(op, vl, vr)
+                    }
+                    ExprNode::Fma(a, bb, c) => {
+                        let va = TypedValue::from_raw(slot_slice[a.0 as usize].expect("DAG order"));
+                        let vb =
+                            TypedValue::from_raw(slot_slice[bb.0 as usize].expect("DAG order"));
+                        let vc = TypedValue::from_raw(slot_slice[c.0 as usize].expect("DAG order"));
+                        b.fma(va, vb, vc)
+                    }
+                    ExprNode::Clamp(x, lo, hi) => {
+                        let vx = TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"));
+                        let vl =
+                            TypedValue::from_raw(slot_slice[lo.0 as usize].expect("DAG order"));
+                        let vh =
+                            TypedValue::from_raw(slot_slice[hi.0 as usize].expect("DAG order"));
+                        b.clamp(vx, vl, vh)
+                    }
+                    ExprNode::Relu(x) => emit_relu(
+                        b,
+                        TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                    ),
+                    ExprNode::Sigmoid(x) => emit_sigmoid(
+                        b,
+                        TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                    ),
+                    ExprNode::Silu(x) => emit_silu(
+                        b,
+                        TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                    ),
+                    ExprNode::GeluTanh(x) => emit_gelu_tanh(
+                        b,
+                        TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                    ),
+                };
+                slot_slice[i] = Some(val.raw());
+            }
+            TypedValue::from_raw(slot_slice[count - 1].expect("root node emitted"))
+        })
     }
 }
 

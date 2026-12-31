@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-ir"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "eunomia",
  "hephaestus-core",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.51.15"
+version = "0.51.16"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.51.15"
+version = "0.51.16"
 dependencies = [
  "aequitas",
  "criterion",

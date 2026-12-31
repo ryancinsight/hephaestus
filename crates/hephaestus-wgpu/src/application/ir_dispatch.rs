@@ -18,6 +18,7 @@ use hephaestus_ir::{
 };
 
 use crate::WgpuDevice;
+use crate::infrastructure::pool::PooledBuffer;
 
 /// Default maximum cached [`WgpuIrPipeline`] objects retained per [`WgpuDevice`].
 pub const DEFAULT_IR_PIPELINE_CACHE_CAPACITY: usize = 256;
@@ -172,118 +173,12 @@ impl WgpuIrPipeline {
     /// # Errors
     /// Returns [`HephaestusError::InvalidConfiguration`] if `buffers.len()` does not match
     /// the kernel's binding count.
-    pub fn dispatch_sync(
+    fn validate_and_create_bind_group(
         &self,
         device: &WgpuDevice,
         buffers: &[&wgpu::Buffer],
         workgroups: [u32; 3],
-    ) -> Result<()> {
-        if !Arc::ptr_eq(&self.owner, &device.pipeline_cache) {
-            return Err(HephaestusError::DispatchFailed {
-                message: "WgpuIrPipeline belongs to a different WGPU device".to_string(),
-            });
-        }
-        if buffers.len() != self.binding_slots.len() {
-            return Err(HephaestusError::InvalidConfiguration {
-                message: format!(
-                    "expected {} buffer bindings for IR pipeline, got {}",
-                    self.binding_slots.len(),
-                    buffers.len()
-                ),
-            });
-        }
-        if workgroups.contains(&0) {
-            return Ok(());
-        }
-        let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
-        if workgroups.iter().any(|&w| w > max_wg) {
-            return Err(HephaestusError::DispatchFailed {
-                message: format!(
-                    "IR pipeline workgroups {workgroups:?} exceed device limit {max_wg}"
-                ),
-            });
-        }
-        device.flush_batch()?;
-        let submission = device.scoped_operation("hephaestus-ir-dispatch", || {
-            let bind_group = if buffers.is_empty() {
-                device
-                    .inner()
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hephaestus-ir-bg"),
-                        layout: &self.bind_group_layout,
-                        entries: &[],
-                    })
-            } else if buffers.len() <= 16 {
-                let entries: [wgpu::BindGroupEntry<'_>; 16] = core::array::from_fn(|i| {
-                    let idx = i.min(buffers.len() - 1);
-                    wgpu::BindGroupEntry {
-                        binding: self.binding_slots[idx],
-                        resource: buffers[idx].as_entire_binding(),
-                    }
-                });
-                device
-                    .inner()
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hephaestus-ir-bg"),
-                        layout: &self.bind_group_layout,
-                        entries: &entries[..buffers.len()],
-                    })
-            } else {
-                let entries: Vec<wgpu::BindGroupEntry<'_>> = self
-                    .binding_slots
-                    .iter()
-                    .zip(buffers.iter())
-                    .map(|(&slot, buf)| wgpu::BindGroupEntry {
-                        binding: slot,
-                        resource: buf.as_entire_binding(),
-                    })
-                    .collect();
-                device
-                    .inner()
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("hephaestus-ir-bg"),
-                        layout: &self.bind_group_layout,
-                        entries: &entries,
-                    })
-            };
-            let mut encoder =
-                device
-                    .inner()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("hephaestus-ir-encoder"),
-                    });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("hephaestus-ir-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
-            }
-            Ok(device.queue().submit(Some(encoder.finish())))
-        })?;
-        let _ = device.inner().poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        });
-        Ok(())
-    }
-
-    /// Encode this pipeline dispatch into the device's active command batch (or
-    /// submit immediately if no batch guard is open), avoiding per-dispatch
-    /// queue-submit and poll overhead across multi-kernel pipelines.
-    ///
-    /// # Errors
-    /// Returns [`HephaestusError::InvalidConfiguration`] if `buffers.len()` does
-    /// not match the kernel's binding count or [`HephaestusError::DispatchFailed`]
-    /// if the pipeline belongs to another device or exceeds workgroup limits.
-    pub fn dispatch_batched(
-        &self,
-        device: &WgpuDevice,
-        buffers: &[&wgpu::Buffer],
-        workgroups: [u32; 3],
-    ) -> Result<()> {
+    ) -> Result<Option<wgpu::BindGroup>> {
         if !Arc::ptr_eq(&self.owner, &device.pipeline_cache) {
             return Err(HephaestusError::DispatchFailed {
                 message: "WgpuIrPipeline belongs to a different WGPU device".to_owned(),
@@ -299,7 +194,7 @@ impl WgpuIrPipeline {
             });
         }
         if workgroups.contains(&0) {
-            return Ok(());
+            return Ok(None);
         }
         let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
         if workgroups.iter().any(|&w| w > max_wg) {
@@ -350,11 +245,92 @@ impl WgpuIrPipeline {
                     entries: &entries,
                 })
         };
-        device.submit_pass_or_batch("hephaestus-ir-pass", [], |pass| {
+        Ok(Some(bind_group))
+    }
+
+    /// Synchronously dispatch this compiled IR pipeline on `device`.
+    ///
+    /// # Errors
+    /// Returns [`HephaestusError::InvalidConfiguration`] if `buffers.len()` does
+    /// not match the kernel's binding count or [`HephaestusError::DispatchFailed`]
+    /// if the pipeline belongs to another device or exceeds workgroup limits.
+    pub fn dispatch_sync(
+        &self,
+        device: &WgpuDevice,
+        buffers: &[&wgpu::Buffer],
+        workgroups: [u32; 3],
+    ) -> Result<()> {
+        let Some(bind_group) = self.validate_and_create_bind_group(device, buffers, workgroups)?
+        else {
+            return Ok(());
+        };
+        device.flush_batch()?;
+        let submission = device.scoped_operation("hephaestus-ir-dispatch", || {
+            let mut encoder =
+                device
+                    .inner()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("hephaestus-ir-encoder"),
+                    });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hephaestus-ir-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+            }
+            Ok(device.queue().submit(Some(encoder.finish())))
+        })?;
+        let _ = device.inner().poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        });
+        Ok(())
+    }
+
+    /// Encode this pipeline dispatch into the device's active command batch (or
+    /// submit immediately if no batch guard is open), retaining any pooled
+    /// uniform buffers until the batch submits.
+    ///
+    /// # Errors
+    /// Returns [`HephaestusError::InvalidConfiguration`] if `buffers.len()` does
+    /// not match the kernel's binding count or [`HephaestusError::DispatchFailed`]
+    /// if the pipeline belongs to another device or exceeds workgroup limits.
+    pub(crate) fn dispatch_batched_retaining(
+        &self,
+        device: &WgpuDevice,
+        buffers: &[&wgpu::Buffer],
+        retained: impl IntoIterator<Item = PooledBuffer>,
+        workgroups: [u32; 3],
+    ) -> Result<()> {
+        let Some(bind_group) = self.validate_and_create_bind_group(device, buffers, workgroups)?
+        else {
+            return Ok(());
+        };
+        device.submit_pass_or_batch("hephaestus-ir-pass", retained, |pass| {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
         })
+    }
+
+    /// Encode this pipeline dispatch into the device's active command batch (or
+    /// submit immediately if no batch guard is open), avoiding per-dispatch
+    /// queue-submit and poll overhead across multi-kernel pipelines.
+    ///
+    /// # Errors
+    /// Returns [`HephaestusError::InvalidConfiguration`] if `buffers.len()` does
+    /// not match the kernel's binding count or [`HephaestusError::DispatchFailed`]
+    /// if the pipeline belongs to another device or exceeds workgroup limits.
+    pub fn dispatch_batched(
+        &self,
+        device: &WgpuDevice,
+        buffers: &[&wgpu::Buffer],
+        workgroups: [u32; 3],
+    ) -> Result<()> {
+        self.dispatch_batched_retaining(device, buffers, core::iter::empty(), workgroups)
     }
 }
 

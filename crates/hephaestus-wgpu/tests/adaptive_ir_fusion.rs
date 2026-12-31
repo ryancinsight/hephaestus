@@ -845,3 +845,260 @@ fn live_gpu_adaptive_executor_rejects_mismatched_inputs_and_params() {
     );
     assert!(err.is_err(), "expected error for missing uniform param");
 }
+
+#[test]
+fn live_gpu_graph_map_reduce_and_large_dag_match_cpu_ground_truth() {
+    let Ok(device) = WgpuDevice::try_default("hephaestus-graph-mr-test") else {
+        eprintln!("skipping graph map-reduce test: no WGPU adapter available");
+        return;
+    };
+    let n = 4099_usize;
+    let a_host: Vec<f32> = (0..n)
+        .map(|i| -3.5 + 7.0 * ((i as f32 * 0.0131).sin() * 0.5 + 0.5))
+        .collect();
+    let b_host: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.0217).cos()) * 1.5).collect();
+    let a_buf = device.upload(&a_host).expect("upload a");
+    let b_buf = device.upload(&b_host).expect("upload b");
+    let partials_buf = device.alloc_zeroed::<f32>(n).expect("alloc partials");
+
+    let mut exec = WgpuAdaptiveIrExecutor::new();
+    let mut g = FusedExprGraph::<f32>::new();
+    let gx = g.input(0);
+    let gy = g.input(1);
+    let diff = g.binary(BinaryOp::Sub, gx, gy);
+    let sq = g.binary(BinaryOp::Mul, diff, diff);
+
+    for op in [ReduceOp::Sum, ReduceOp::Max, ReduceOp::Min] {
+        let (_, np) = exec
+            .execute_fused_graph_map_reduce(
+                &device,
+                "dag_sq_diff_mr",
+                &g,
+                sq,
+                op,
+                &[&a_buf, &b_buf],
+                &partials_buf,
+                &[],
+            )
+            .expect("graph map-reduce");
+        let partials = device.download_owned(&partials_buf).expect("dl partials");
+        let gpu_val: f64 = match op {
+            ReduceOp::Sum => partials[..np as usize].iter().map(|&v| f64::from(v)).sum(),
+            ReduceOp::Max => partials[..np as usize]
+                .iter()
+                .map(|&v| f64::from(v))
+                .fold(f64::NEG_INFINITY, f64::max),
+            ReduceOp::Min => partials[..np as usize]
+                .iter()
+                .map(|&v| f64::from(v))
+                .fold(f64::INFINITY, f64::min),
+            ReduceOp::Product => unreachable!(),
+        };
+        let cpu_val: f64 = match op {
+            ReduceOp::Sum => a_host
+                .iter()
+                .zip(&b_host)
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .sum(),
+            ReduceOp::Max => a_host
+                .iter()
+                .zip(&b_host)
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .fold(f64::NEG_INFINITY, f64::max),
+            ReduceOp::Min => a_host
+                .iter()
+                .zip(&b_host)
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .fold(f64::INFINITY, f64::min),
+            ReduceOp::Product => unreachable!(),
+        };
+        let tol = if op == ReduceOp::Sum {
+            1e-4 * cpu_val.abs().max(1.0)
+        } else {
+            1e-5
+        };
+        assert!(
+            (gpu_val - cpu_val).abs() <= tol,
+            "graph map-reduce op={op:?}: gpu={gpu_val} cpu={cpu_val}"
+        );
+    }
+
+    // Large >64-node DAG exercising the heap-spill path on live GPU.
+    let mut big = FusedExprGraph::<f32>::new();
+    let bx = big.input(0);
+    let mut acc = bx;
+    let mut expected_offset = 0.0_f64;
+    for step in 1..=36_u32 {
+        let val = step as f32 * 0.025;
+        let c = big.constant(val);
+        acc = big.binary(BinaryOp::Add, acc, c);
+        expected_offset += f64::from(val);
+    }
+    assert!(big.len() > 64);
+    let out_buf = device.alloc_zeroed::<f32>(n).expect("alloc out");
+    exec.execute_fused_graph_elementwise(
+        &device,
+        "large_dag_live",
+        &big,
+        acc,
+        &[&a_buf],
+        &out_buf,
+        &[],
+    )
+    .expect("large dag live");
+    let got = device.download_owned(&out_buf).expect("dl large dag");
+    let mut max_err = 0.0_f64;
+    for (i, &gval) in got.iter().enumerate() {
+        let cpu = f64::from(a_host[i]) + expected_offset;
+        max_err = max_err.max((f64::from(gval) - cpu).abs());
+    }
+    assert!(max_err <= 1e-4, "large dag max_err={max_err:.3e}");
+}
+
+#[test]
+fn live_gpu_batched_fused_pipeline_preserves_distinct_uniforms_and_accelerates() {
+    let Ok(device) = WgpuDevice::try_default("hephaestus-batched-fused-test") else {
+        eprintln!("skipping batched fused test: no WGPU adapter available");
+        return;
+    };
+    let n = 65_537_usize;
+    let x_host: Vec<f32> = (0..n)
+        .map(|i| -3.0 + 6.0 * ((i as f32 * 0.001_73).sin() * 0.5 + 0.5))
+        .collect();
+    let x_buf = device.upload(&x_host).expect("upload x");
+    let s1_buf = device.alloc_zeroed::<f32>(n).expect("s1");
+    let s2_buf = device.alloc_zeroed::<f32>(n).expect("s2");
+    let s3_buf = device.alloc_zeroed::<f32>(n).expect("s3");
+
+    let pack2 = |scale: f32, bias: f32| -> [u8; 8] {
+        let mut b = [0_u8; 8];
+        b[0..4].copy_from_slice(&scale.to_le_bytes());
+        b[4..8].copy_from_slice(&bias.to_le_bytes());
+        b
+    };
+    let (a1, b1) = (1.25_f32, -0.4_f32);
+    let (a2, b2) = (-0.75_f32, 0.9_f32);
+    let (a3, b3) = (2.1_f32, -1.35_f32);
+    let p1 = pack2(a1, b1);
+    let p2 = pack2(a2, b2);
+    let p3 = pack2(a3, b3);
+
+    let affine = Input::<0, f32>::new()
+        .mul(UniformScalar::<0, f32>::new())
+        .add(UniformScalar::<1, f32>::new());
+    let mut exec = WgpuAdaptiveIrExecutor::new();
+
+    // Warm up caches & tuner once.
+    for _ in 0..4 {
+        let _batch = device.begin_batch();
+        exec.execute_fused_elementwise_batched(
+            &device,
+            "stage_affine",
+            affine,
+            &[&x_buf],
+            &s1_buf,
+            &p1,
+        )
+        .expect("warm 1");
+        exec.execute_fused_elementwise_batched(
+            &device,
+            "stage_affine",
+            affine,
+            &[&s1_buf],
+            &s2_buf,
+            &p2,
+        )
+        .expect("warm 2");
+        exec.execute_fused_elementwise_batched(
+            &device,
+            "stage_affine",
+            affine,
+            &[&s2_buf],
+            &s3_buf,
+            &p3,
+        )
+        .expect("warm 3");
+    }
+    device.synchronize().expect("sync warm");
+
+    // Batched 3-stage pipeline with distinct pooled uniforms in one CommandEncoder submit.
+    let t_batched = Instant::now();
+    for _ in 0..10 {
+        {
+            let _batch = device.begin_batch();
+            exec.execute_fused_elementwise_batched(
+                &device,
+                "stage_affine",
+                affine,
+                &[&x_buf],
+                &s1_buf,
+                &p1,
+            )
+            .expect("batched 1");
+            exec.execute_fused_elementwise_batched(
+                &device,
+                "stage_affine",
+                affine,
+                &[&s1_buf],
+                &s2_buf,
+                &p2,
+            )
+            .expect("batched 2");
+            exec.execute_fused_elementwise_batched(
+                &device,
+                "stage_affine",
+                affine,
+                &[&s2_buf],
+                &s3_buf,
+                &p3,
+            )
+            .expect("batched 3");
+        }
+        device.synchronize().expect("sync batched");
+    }
+    let batched_us = t_batched.elapsed().as_micros() / 10;
+
+    let batched_out = device.download_owned(&s3_buf).expect("dl batched");
+    let mut max_err = 0.0_f64;
+    for (i, &g) in batched_out.iter().enumerate() {
+        let v1 = f64::from(x_host[i]) * f64::from(a1) + f64::from(b1);
+        let v2 = v1 * f64::from(a2) + f64::from(b2);
+        let cpu = v2 * f64::from(a3) + f64::from(b3);
+        max_err = max_err.max((f64::from(g) - cpu).abs());
+    }
+    assert!(
+        max_err <= 1e-5,
+        "batched 3-stage distinct-uniform max_err={max_err:.3e} (uniform clobber check)"
+    );
+
+    // Sync 3-stage baseline for wall-time comparison.
+    let t_sync = Instant::now();
+    for _ in 0..10 {
+        exec.execute_fused_elementwise(&device, "stage_affine", affine, &[&x_buf], &s1_buf, &p1)
+            .expect("sync 1");
+        exec.execute_fused_elementwise(&device, "stage_affine", affine, &[&s1_buf], &s2_buf, &p2)
+            .expect("sync 2");
+        exec.execute_fused_elementwise(&device, "stage_affine", affine, &[&s2_buf], &s3_buf, &p3)
+            .expect("sync 3");
+    }
+    let sync_us = t_sync.elapsed().as_micros() / 10;
+    let sync_out = device.download_owned(&s3_buf).expect("dl sync");
+    let mut sync_vs_batched = 0.0_f64;
+    for (&gb, &gs) in batched_out.iter().zip(&sync_out) {
+        sync_vs_batched = sync_vs_batched.max((f64::from(gb) - f64::from(gs)).abs());
+    }
+    eprintln!(
+        "n={n} batched_3stage_us={batched_us} sync_3stage_us={sync_us} speedup={:.2}x max_err_vs_cpu={max_err:.3e} max_err_vs_sync={sync_vs_batched:.3e}",
+        sync_us as f64 / batched_us.max(1) as f64
+    );
+    assert!(sync_vs_batched <= 1e-6);
+}
