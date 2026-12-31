@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import tomllib
@@ -56,24 +57,50 @@ def fixture_environment(workspace: Path) -> dict[str, str]:
     return env
 
 
+def run_bounded_control(
+    command: list[str], workspace: Path, env: dict[str, str], timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    # The hosted controls run on Linux. Give each command its
+    # own signal group, and use regular-file capture so escaped descendants
+    # cannot hold an output pipe open after the outer deadline.
+    with tempfile.TemporaryFile(mode="w+b") as log:
+        process = subprocess.Popen(
+            command, cwd=workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The group exited while its deadline was expiring.
+            process.wait(timeout=5)
+            log.seek(0)
+            raise AssertionError(
+                f"outer fixture deadline expired after {timeout}s\n"
+                + log.read().decode(errors="replace")
+            ) from error
+        log.seek(0)
+        return subprocess.CompletedProcess(
+            command, process.returncode, log.read().decode(errors="replace"),
+        )
+
+
 def run_control(workspace: Path, mode: str) -> None:
     env = fixture_environment(workspace)
     env["WGPU_CONTRACT_PROGRESS_CONTROL"] = mode
-    result = subprocess.run(
+    result = run_bounded_control(
         [
             "cargo", "+1.95.0", "nextest", "run", "--workspace", "--locked", "--offline",
             "--profile", "default", "--config-file", str(ROOT / ".config/nextest.toml"),
             "-E", SELECTOR,
         ],
-        cwd=workspace,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        workspace,
+        env,
         # Process guard only; nextest's existing 30/60-second test timeout is
         # the behavior under test, not changed by this outer deadline.
         timeout=110,
-        check=False,
     )
     output = ANSI.sub("", result.stdout)
     if SENTINEL in output:
