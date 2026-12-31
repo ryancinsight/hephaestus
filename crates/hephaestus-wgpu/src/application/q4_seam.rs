@@ -937,7 +937,7 @@ pub(crate) fn dispatch_q4_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     }
     let has_active_count = indirect_active_count.is_some();
     let required_storage = if has_active_count { 7 } else { 6 };
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    let max_storage = device.cached_limits().max_storage_buffers_per_shader_stage;
     if max_storage < required_storage {
         return Err(HephaestusError::Unsupported {
             message: format!(
@@ -1934,7 +1934,7 @@ pub(crate) fn dispatch_q8_gate_up_swiglu_opt<T: DialectScalar<Wgsl> + Pod>(
     }
     let has_active_count = indirect_active_count.is_some();
     let required_storage = if has_active_count { 7 } else { 6 };
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    let max_storage = device.cached_limits().max_storage_buffers_per_shader_stage;
     if max_storage < required_storage {
         return Err(HephaestusError::Unsupported {
             message: format!(

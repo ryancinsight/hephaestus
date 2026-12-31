@@ -86,14 +86,37 @@ mod native {
     use core::ffi::{c_char, c_void};
     use std::collections::HashMap;
     use std::ffi::{CStr, CString};
+    use std::hash::{Hash, Hasher};
     use std::ptr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    /// Synchronized cache of kernels compiled for one HIP device context.
-    pub(crate) type PipelineCache = Arc<Mutex<HashMap<PipelineKey, Arc<RocmKernel>>>>;
+    const CACHE_SHARDS: usize = 16;
 
-    pub(crate) fn new_cache() -> PipelineCache {
-        Arc::new(Mutex::new(HashMap::new()))
+    type PipelineSlot = Arc<OnceLock<Arc<RocmKernel>>>;
+    type PipelineShard = Mutex<HashMap<PipelineKey, PipelineSlot>>;
+
+    /// Sharded cache of kernels compiled for one HIP device context.
+    ///
+    /// Compiling happens outside all shard locks, coordinated per key via
+    /// `Arc<OnceLock<Arc<RocmKernel>>>`.
+    pub(crate) struct PipelineCache {
+        shards: [PipelineShard; CACHE_SHARDS],
+    }
+
+    impl PipelineCache {
+        #[inline]
+        fn shard_for(&self, key: &PipelineKey) -> &PipelineShard {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            let idx = (hasher.finish() as usize) & (CACHE_SHARDS - 1);
+            &self.shards[idx]
+        }
+    }
+
+    pub(crate) fn new_cache() -> Arc<PipelineCache> {
+        Arc::new(PipelineCache {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+        })
     }
 
     /// A loaded HIP module and its entry point, owned by the device cache.
@@ -275,12 +298,18 @@ mod native {
         func_name: &str,
         source: impl FnOnce() -> String,
     ) -> hephaestus_core::Result<Arc<RocmKernel>> {
-        if let Some(kernel) = device
-            .pipeline_cache
-            .lock()
-            .expect("ROCm pipeline cache mutex is not poisoned")
-            .get(&key)
-        {
+        let cell = {
+            let mut shard = device
+                .pipeline_cache
+                .shard_for(&key)
+                .lock()
+                .expect("ROCm pipeline cache shard mutex is not poisoned");
+            shard
+                .entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone()
+        };
+        if let Some(kernel) = cell.get() {
             return Ok(kernel.clone());
         }
 
@@ -321,12 +350,7 @@ mod native {
             function,
             context: device.context.clone(),
         });
-        let mut cache = device
-            .pipeline_cache
-            .lock()
-            .expect("ROCm pipeline cache mutex is not poisoned");
-        let kernel = cache.entry(key).or_insert_with(|| compiled.clone());
-        Ok(kernel.clone())
+        Ok(cell.get_or_init(|| compiled).clone())
     }
 
     pub(crate) fn launch_kernel(

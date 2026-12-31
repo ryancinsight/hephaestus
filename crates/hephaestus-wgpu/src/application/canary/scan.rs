@@ -69,14 +69,16 @@ pub fn require_expr_safe(
     width: CanaryWidth,
     operation: &'static str,
 ) -> Result<()> {
-    for builtin in scan_builtins(source) {
-        require_builtin(device, builtin, width, operation)?;
+    if !restricted_width_undefined(device, width) {
+        return Ok(());
     }
-    if restricted_width_undefined(device, width)
-        && let Some(token) = RESTRICTED_TOKENS
-            .iter()
-            .find(|token| calls(source.as_bytes(), token))
-    {
+    let bytes = source.as_bytes();
+    for &(builtin, token) in TOKENS {
+        if calls(bytes, token) {
+            return require_builtin(device, builtin, width, operation);
+        }
+    }
+    if let Some(token) = RESTRICTED_TOKENS.iter().find(|token| calls(bytes, token)) {
         let name = token.trim_end_matches('(');
         return Err(HephaestusError::Unsupported {
             message: format!(

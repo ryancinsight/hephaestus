@@ -275,8 +275,8 @@ where
             return Ok(());
         }
         let block_width = BlockWidth::DEFAULT;
-        let limits = device.limits();
-        validate_workgroup_width(block_width.get(), &limits)?;
+        let limits = device.cached_limits();
+        validate_workgroup_width(block_width.get(), limits)?;
         validate_storage_binding(
             input.buffer.raw().size(),
             limits.max_storage_buffer_binding_size,
@@ -351,7 +351,10 @@ where
         )?;
 
         let groups = workgroups(total, block_width)?;
-        validate_workgroup_limit(groups, device.limits().max_compute_workgroups_per_dimension)?;
+        validate_workgroup_limit(
+            groups,
+            device.cached_limits().max_compute_workgroups_per_dimension,
+        )?;
         let mut entries = BindGroupEntries::with_capacity(3);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,

@@ -415,7 +415,7 @@ impl WgpuDevice {
     /// exceeds the device's storage binding or buffer size limit, or any
     /// allocation error returned by WGPU.
     pub(crate) fn acquire_batch_scratch(&self, min_bytes: u64) -> Result<(wgpu::Buffer, bool)> {
-        let limits = self.device.limits();
+        let limits = self.cached_limits();
         let max_scratch = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
@@ -535,9 +535,9 @@ impl WgpuDevice {
             }
         };
         if let Some(discarded) = evicted {
-            // Clear cached bind groups referencing evicted/discarded scratch
-            // buffers so strong handles cannot accumulate past the pool cap.
-            self.bind_group_cache.clear();
+            // Evict only cached bind groups referencing the discarded scratch
+            // buffer instead of flushing the entire cache.
+            self.bind_group_cache.evict_buffer_refs(&[&discarded]);
             drop(discarded);
         }
     }
@@ -604,6 +604,10 @@ impl WgpuDevice {
         let buffer = self.get_uniform_buffer(padded_u64)?;
         if bytes.len() == padded_len {
             self.queue.write_buffer(&buffer, 0, bytes);
+        } else if padded_len <= 256 {
+            let mut padded = [0u8; 256];
+            padded[..bytes.len()].copy_from_slice(bytes);
+            self.queue.write_buffer(&buffer, 0, &padded[..padded_len]);
         } else {
             let mut padded = Vec::with_capacity(padded_len);
             padded.extend_from_slice(bytes);
@@ -614,10 +618,7 @@ impl WgpuDevice {
     }
 
     fn uniform_offset_alignment(&self) -> usize {
-        let min_align =
-            usize::try_from(self.device.limits().min_uniform_buffer_offset_alignment).unwrap_or(16);
-        let copy_align = usize::try_from(wgpu::COPY_BUFFER_ALIGNMENT).unwrap_or(4);
-        checked_round_up(min_align.max(16), copy_align).unwrap_or(256)
+        self.uniform_offset_alignment
     }
 
     fn stage_uniform_group<const N: usize>(

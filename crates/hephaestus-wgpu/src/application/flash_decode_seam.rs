@@ -896,11 +896,11 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let is_paged = block_indices.is_some();
-    if is_paged && device.limits().max_storage_buffers_per_shader_stage < 5 {
+    if is_paged && device.cached_limits().max_storage_buffers_per_shader_stage < 5 {
         return Err(HephaestusError::Unsupported {
             message: format!(
                 "flash_decode_paged requires max_storage_buffers_per_shader_stage >= 5, device has {}",
-                device.limits().max_storage_buffers_per_shader_stage
+                device.cached_limits().max_storage_buffers_per_shader_stage
             ),
         });
     }
@@ -910,7 +910,7 @@ fn dispatch_flash_decode<T: DialectScalar<Wgsl> + Pod>(
     let split_len = total_visible.div_ceil(num_splits);
     let d_cap = d_cap_for_head_dim(cfg.d_head);
 
-    let max_wg = device.limits().max_compute_workgroups_per_dimension as usize;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension as usize;
     if cfg.batch > max_wg || cfg.n_q > max_wg || num_splits > max_wg {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(
@@ -1102,7 +1102,7 @@ fn splitk_partials_bytes(
         u64::try_from(partial_bytes).map_err(|_| HephaestusError::InvalidConfiguration {
             message: "flash_decode split scratch byte size overflows u64".to_string(),
         })?;
-    let limits = device.limits();
+    let limits = device.cached_limits();
     let max_scratch = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
@@ -1185,7 +1185,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
     }
 
     let is_paged = block_indices.is_some();
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    let max_storage = device.cached_limits().max_storage_buffers_per_shader_stage;
     let fused_min_storage = if is_paged { 7 } else { 6 };
 
     let _ = to_u32(q.len(), "flash_decode_two_tier q.len")?;
@@ -1200,7 +1200,7 @@ fn dispatch_flash_decode_two_tier<T: DialectScalar<Wgsl> + Pod>(
 
     let d_cap = d_cap_for_head_dim(cfg.d_head);
     let d_cap_u32 = u32::try_from(d_cap).expect("d_cap fits u32");
-    let max_wg = device.limits().max_compute_workgroups_per_dimension as usize;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension as usize;
     let batch_u32 = to_u32(cfg.batch, "flash_decode_two_tier batch")?;
 
     if max_storage >= fused_min_storage {
@@ -1801,7 +1801,7 @@ fn dispatch_flash_decode_multi_query<T: DialectScalar<Wgsl> + Pod>(
         && v.raw().size().is_multiple_of(vec4_bytes)
         && out.raw().size().is_multiple_of(vec4_bytes);
 
-    let max_wg = device.limits().max_compute_workgroups_per_dimension as usize;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension as usize;
     if cfg.batch > max_wg || cfg.n_q > max_wg || seq_q > max_wg {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(

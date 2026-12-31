@@ -154,7 +154,7 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<WgpuDevice, P, [WgslStorageB
                 });
             }
         }
-        let max_wg = device.limits().max_compute_workgroups_per_dimension;
+        let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
         if grid.x > max_wg || grid.y > max_wg || grid.z > max_wg {
             return Err(HephaestusError::DispatchFailed {
                 message: format!(

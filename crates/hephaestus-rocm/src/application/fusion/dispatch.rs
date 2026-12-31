@@ -111,8 +111,8 @@ fn validate_common<T: Pod>(
 fn metadata_for_elementwise<T: Pod>(
     inputs: &[DynamicStridedView<'_, RocmBuffer<T>>],
     output: DynamicStridedView<'_, RocmBuffer<T>>,
-) -> Result<Vec<FusionLayoutInfo>> {
-    let mut metadata = Vec::with_capacity(inputs.len() + 1);
+) -> Result<smallvec::SmallVec<[FusionLayoutInfo; 8]>> {
+    let mut metadata = smallvec::SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted = input
             .layout
@@ -217,7 +217,8 @@ fn fusion_key<T: 'static>(
     rank.hash(&mut hasher);
     input_count.hash(&mut hasher);
     reduction
-        .map(|reduction| format!("{reduction:?}"))
+        .as_ref()
+        .map(core::mem::discriminant)
         .hash(&mut hasher);
     expression.hash(&mut hasher);
     PipelineKey::Fusion(hasher.finish())
@@ -259,14 +260,16 @@ where
         spec.reduction,
         &spec.expression,
     );
-    let kernel_source = source()?;
-    let kernel = cached_kernel(device, key, spec.entry, move || kernel_source)?;
+    let kernel = cached_kernel(device, key, spec.entry, move || {
+        source().expect("ROCm fusion source validated before cache lookup")
+    })?;
     let metadata_buffer = device.upload(metadata)?;
     let grid = grid_size(output_len, BlockWidth::DEFAULT)?;
-    let mut device_ptrs: Vec<DevicePtr> = input_buffers.iter().map(|buffer| buffer.raw()).collect();
+    let mut device_ptrs: smallvec::SmallVec<[DevicePtr; 8]> =
+        input_buffers.iter().map(|buffer| buffer.raw()).collect();
     let mut output_value: DevicePtr = output.buffer.raw();
     let mut metadata_value: DevicePtr = metadata_buffer.raw();
-    let mut args: Vec<*mut core::ffi::c_void> = device_ptrs
+    let mut args: smallvec::SmallVec<[*mut core::ffi::c_void; 10]> = device_ptrs
         .iter_mut()
         .map(|ptr| ptr as *mut DevicePtr as *mut core::ffi::c_void)
         .collect();

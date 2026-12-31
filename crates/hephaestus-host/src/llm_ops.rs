@@ -861,15 +861,12 @@ fn rms_norm_residual_host<T: HostLlmFloat>(
     hidden: usize,
     eps: f32,
 ) -> Result<()> {
-    let x_vec = x.read().to_vec();
-    let res_vec = residual.read().to_vec();
-    let w_vec = weight.read().to_vec();
     validate_rms_norm_residual_shape(
-        x_vec.len(),
-        res_vec.len(),
-        w_vec.len(),
-        out_sum.read().len(),
-        out_norm.read().len(),
+        x.len(),
+        residual.len(),
+        weight.len(),
+        out_sum.len(),
+        out_norm.len(),
         rows,
         hidden,
         eps,
@@ -877,6 +874,41 @@ fn rms_norm_residual_host<T: HostLlmFloat>(
     if rows == 0 || hidden == 0 {
         return Ok(());
     }
+    let out_sum_aliases_x = out_sum.aliases(x);
+    let out_sum_aliases_res = out_sum.aliases(residual);
+    let out_norm_aliases_x = out_norm.aliases(x);
+    let out_norm_aliases_res = out_norm.aliases(residual);
+    let out_norm_aliases_sum = out_norm.aliases(out_sum);
+    let out_aliases_w = out_sum.aliases(weight) || out_norm.aliases(weight);
+
+    let x_vec = (out_sum_aliases_x || out_norm_aliases_x).then(|| x.read().to_vec());
+    let res_vec = (out_sum_aliases_res || out_norm_aliases_res).then(|| residual.read().to_vec());
+    let w_vec = out_aliases_w.then(|| weight.read().to_vec());
+
+    let x_guard = x_vec.is_none().then(|| x.read());
+    let res_guard = (res_vec.is_none() && !residual.aliases(x)).then(|| residual.read());
+    let w_guard =
+        (w_vec.is_none() && !weight.aliases(x) && !weight.aliases(residual)).then(|| weight.read());
+
+    let x_slice: &[T] = x_vec
+        .as_deref()
+        .or_else(|| x_guard.as_ref().map(|g| g.as_slice()))
+        .expect("x slice");
+    let res_slice: &[T] = res_vec
+        .as_deref()
+        .or_else(|| res_guard.as_ref().map(|g| g.as_slice()))
+        .unwrap_or(x_slice);
+    let w_slice: &[T] = w_vec
+        .as_deref()
+        .or_else(|| w_guard.as_ref().map(|g| g.as_slice()))
+        .unwrap_or_else(|| {
+            if weight.aliases(x) {
+                x_slice
+            } else {
+                res_slice
+            }
+        });
+
     let mut sum_out = vec![T::from_f32_val(0.0); rows * hidden];
     let mut norm_out = vec![T::from_f32_val(0.0); rows * hidden];
     #[allow(clippy::cast_precision_loss)]
@@ -885,8 +917,8 @@ fn rms_norm_residual_host<T: HostLlmFloat>(
         let base = r * hidden;
         let mut sum_sq = 0.0_f64;
         for d in 0..hidden {
-            let s =
-                f64::from(x_vec[base + d].to_f32_val()) + f64::from(res_vec[base + d].to_f32_val());
+            let s = f64::from(x_slice[base + d].to_f32_val())
+                + f64::from(res_slice[base + d].to_f32_val());
             #[allow(clippy::cast_possible_truncation)]
             let s_f32 = s as f32;
             sum_out[base + d] = T::from_f32_val(s_f32);
@@ -895,15 +927,24 @@ fn rms_norm_residual_host<T: HostLlmFloat>(
         let scale = 1.0_f64 / (sum_sq * inv_h + f64::from(eps)).sqrt();
         for d in 0..hidden {
             let s = f64::from(sum_out[base + d].to_f32_val());
-            let w = f64::from(w_vec[d].to_f32_val());
+            let w = f64::from(w_slice[d].to_f32_val());
             #[allow(clippy::cast_possible_truncation)]
             {
                 norm_out[base + d] = T::from_f32_val((s * scale * w) as f32);
             }
         }
     }
-    out_sum.write().copy_from_slice(&sum_out);
-    out_norm.write().copy_from_slice(&norm_out);
+    drop(w_guard);
+    drop(res_guard);
+    drop(x_guard);
+    if out_norm_aliases_sum {
+        let mut g = out_sum.write();
+        g.copy_from_slice(&sum_out);
+        g.copy_from_slice(&norm_out);
+    } else {
+        out_sum.write().copy_from_slice(&sum_out);
+        out_norm.write().copy_from_slice(&norm_out);
+    }
     Ok(())
 }
 
@@ -919,22 +960,23 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
     v_cache: &HostBuffer<T>,
     cfg: QkNormRopeKvWriteConfig,
 ) -> Result<()> {
-    let qkv_v = qkv.read().to_vec();
-    let qw_v = q_norm_weight.read().to_vec();
-    let kw_v = k_norm_weight.read().to_vec();
-    let cos_v = cos.read().to_vec();
-    let sin_v = sin.read().to_vec();
     validate_qk_norm_rope_kv_write_config(
-        qkv_v.len(),
-        qw_v.len(),
-        kw_v.len(),
-        cos_v.len(),
-        sin_v.len(),
-        q_out.read().len(),
-        k_cache.read().len(),
-        v_cache.read().len(),
+        qkv.len(),
+        q_norm_weight.len(),
+        k_norm_weight.len(),
+        cos.len(),
+        sin.len(),
+        q_out.len(),
+        k_cache.len(),
+        v_cache.len(),
         cfg,
     )?;
+    if q_out.aliases(k_cache) || q_out.aliases(v_cache) || k_cache.aliases(v_cache) {
+        return Err(HephaestusError::InvalidConfiguration {
+            message: "qk_norm_rope_kv_write output buffers (q_out, k_cache, v_cache) must not alias each other"
+                .to_string(),
+        });
+    }
     if cfg.batch == 0 || cfg.seq_len == 0 || cfg.d_head == 0 {
         return Ok(());
     }
@@ -943,9 +985,46 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
     #[allow(clippy::cast_precision_loss)]
     let inv_d = 1.0_f64 / (cfg.d_head as f64);
 
-    let mut q_buf = q_out.read().to_vec();
-    let mut k_buf = k_cache.read().to_vec();
-    let mut v_buf = v_cache.read().to_vec();
+    // Clone inputs only when they alias a mutated output (deadlock/borrow safety).
+    let aliases_output =
+        |buf: &HostBuffer<T>| buf.aliases(q_out) || buf.aliases(k_cache) || buf.aliases(v_cache);
+    let qkv_v = aliases_output(qkv).then(|| qkv.read().to_vec());
+    let qw_v = aliases_output(q_norm_weight).then(|| q_norm_weight.read().to_vec());
+    let kw_v = aliases_output(k_norm_weight).then(|| k_norm_weight.read().to_vec());
+    let cos_v = aliases_output(cos).then(|| cos.read().to_vec());
+    let sin_v = aliases_output(sin).then(|| sin.read().to_vec());
+
+    let qkv_guard = qkv_v.is_none().then(|| qkv.read());
+    let qw_guard = qw_v.is_none().then(|| q_norm_weight.read());
+    let kw_guard = kw_v.is_none().then(|| k_norm_weight.read());
+    let cos_guard = cos_v.is_none().then(|| cos.read());
+    let sin_guard = sin_v.is_none().then(|| sin.read());
+
+    let qkv_s: &[T] = qkv_v
+        .as_deref()
+        .or_else(|| qkv_guard.as_ref().map(|g| g.as_slice()))
+        .expect("qkv");
+    let qw_s: &[T] = qw_v
+        .as_deref()
+        .or_else(|| qw_guard.as_ref().map(|g| g.as_slice()))
+        .expect("qw");
+    let kw_s: &[T] = kw_v
+        .as_deref()
+        .or_else(|| kw_guard.as_ref().map(|g| g.as_slice()))
+        .expect("kw");
+    let cos_s: &[T] = cos_v
+        .as_deref()
+        .or_else(|| cos_guard.as_ref().map(|g| g.as_slice()))
+        .expect("cos");
+    let sin_s: &[T] = sin_v
+        .as_deref()
+        .or_else(|| sin_guard.as_ref().map(|g| g.as_slice()))
+        .expect("sin");
+
+    // Mutate disjoint KV/Q output caches directly in place (zero full-cache copy).
+    let mut q_buf = q_out.write();
+    let mut k_buf = k_cache.write();
+    let mut v_buf = v_cache.write();
     let mut head_tmp = vec![0.0_f64; cfg.d_head];
 
     for b in 0..cfg.batch {
@@ -958,22 +1037,22 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
                 let src = tok_base + h * cfg.d_head;
                 let mut sum_sq = 0.0_f64;
                 for d in 0..cfg.d_head {
-                    let v = f64::from(qkv_v[src + d].to_f32_val());
+                    let v = f64::from(qkv_s[src + d].to_f32_val());
                     head_tmp[d] = v;
                     sum_sq += v * v;
                 }
                 if cfg.apply_qk_norm {
                     let scale = 1.0_f64 / (sum_sq * inv_d + f64::from(cfg.eps)).sqrt();
                     for d in 0..cfg.d_head {
-                        head_tmp[d] *= scale * f64::from(qw_v[d].to_f32_val());
+                        head_tmp[d] *= scale * f64::from(qw_s[d].to_f32_val());
                     }
                 }
                 let dst = ((b * cfg.n_q + h) * cfg.seq_len + s) * cfg.d_head;
                 for d in 0..half {
                     let x0 = head_tmp[d];
                     let x1 = head_tmp[d + half];
-                    let c = f64::from(cos_v[rope_row + d].to_f32_val());
-                    let sn = f64::from(sin_v[rope_row + d].to_f32_val());
+                    let c = f64::from(cos_s[rope_row + d].to_f32_val());
+                    let sn = f64::from(sin_s[rope_row + d].to_f32_val());
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         q_buf[dst + d] = T::from_f32_val((x0 * c - x1 * sn) as f32);
@@ -987,14 +1066,14 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
                 let src = tok_base + (cfg.n_q + h) * cfg.d_head;
                 let mut sum_sq = 0.0_f64;
                 for d in 0..cfg.d_head {
-                    let v = f64::from(qkv_v[src + d].to_f32_val());
+                    let v = f64::from(qkv_s[src + d].to_f32_val());
                     head_tmp[d] = v;
                     sum_sq += v * v;
                 }
                 if cfg.apply_qk_norm {
                     let scale = 1.0_f64 / (sum_sq * inv_d + f64::from(cfg.eps)).sqrt();
                     for d in 0..cfg.d_head {
-                        head_tmp[d] *= scale * f64::from(kw_v[d].to_f32_val());
+                        head_tmp[d] *= scale * f64::from(kw_s[d].to_f32_val());
                     }
                 }
                 let dst =
@@ -1002,8 +1081,8 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
                 for d in 0..half {
                     let x0 = head_tmp[d];
                     let x1 = head_tmp[d + half];
-                    let c = f64::from(cos_v[rope_row + d].to_f32_val());
-                    let sn = f64::from(sin_v[rope_row + d].to_f32_val());
+                    let c = f64::from(cos_s[rope_row + d].to_f32_val());
+                    let sn = f64::from(sin_s[rope_row + d].to_f32_val());
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         k_buf[dst + d] = T::from_f32_val((x0 * c - x1 * sn) as f32);
@@ -1017,14 +1096,11 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
                 let src = tok_base + (cfg.n_q + cfg.n_kv + h) * cfg.d_head;
                 let dst =
                     ((b * cfg.n_kv + h) * cfg.kv_stride + (cfg.kv_write_offset + s)) * cfg.d_head;
-                v_buf[dst..dst + cfg.d_head].copy_from_slice(&qkv_v[src..src + cfg.d_head]);
+                v_buf[dst..dst + cfg.d_head].copy_from_slice(&qkv_s[src..src + cfg.d_head]);
             }
         }
     }
 
-    q_out.write().copy_from_slice(&q_buf);
-    k_cache.write().copy_from_slice(&k_buf);
-    v_cache.write().copy_from_slice(&v_buf);
     Ok(())
 }
 
@@ -1065,13 +1141,23 @@ fn q4_matmul_host<T: HostLlmFloat>(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
-    let q_v = q_weights.read().to_vec();
-    let sb_v = scales_biases.read().to_vec();
-    validate_q4_matmul_shapes(a_v.len(), q_v.len(), sb_v.len(), out.read().len(), m, n, k)?;
+    validate_q4_matmul_shapes(
+        a.len(),
+        q_weights.len(),
+        scales_biases.len(),
+        out.len(),
+        m,
+        n,
+        k,
+    )?;
     if m == 0 || n == 0 {
         return Ok(());
     }
+    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
+    let q_guard = q_weights.read();
+    let sb_guard = scales_biases.read();
+    let q_v: &[u32] = &q_guard;
+    let sb_v: &[u32] = &sb_guard;
     let words_per_row = k / Q4_WEIGHTS_PER_U32;
     let groups_per_row = k / Q4_GROUP_SIZE;
     let mut res = vec![T::from_f32_val(0.0); m * n];
@@ -1085,6 +1171,8 @@ fn q4_matmul_host<T: HostLlmFloat>(
             res[row * n + col] = T::from_f32_val(val);
         }
     }
+    drop(sb_guard);
+    drop(q_guard);
     out.write().copy_from_slice(&res);
     Ok(())
 }
@@ -1101,18 +1189,13 @@ fn q4_gate_up_swiglu_host<T: HostLlmFloat>(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
-    let gq_v = gate_q.read().to_vec();
-    let gsb_v = gate_sb.read().to_vec();
-    let uq_v = up_q.read().to_vec();
-    let usb_v = up_sb.read().to_vec();
     validate_q4_gate_up_swiglu_shapes(
-        a_v.len(),
-        gq_v.len(),
-        gsb_v.len(),
-        uq_v.len(),
-        usb_v.len(),
-        out.read().len(),
+        a.len(),
+        gate_q.len(),
+        gate_sb.len(),
+        up_q.len(),
+        up_sb.len(),
+        out.len(),
         m,
         n,
         k,
@@ -1120,6 +1203,15 @@ fn q4_gate_up_swiglu_host<T: HostLlmFloat>(
     if m == 0 || n == 0 {
         return Ok(());
     }
+    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
+    let gq_guard = gate_q.read();
+    let gsb_guard = gate_sb.read();
+    let uq_guard = up_q.read();
+    let usb_guard = up_sb.read();
+    let gq_v: &[u32] = &gq_guard;
+    let gsb_v: &[u32] = &gsb_guard;
+    let uq_v: &[u32] = &uq_guard;
+    let usb_v: &[u32] = &usb_guard;
     let words_per_row = k / Q4_WEIGHTS_PER_U32;
     let groups_per_row = k / Q4_GROUP_SIZE;
     let mut res = vec![T::from_f32_val(0.0); m * n];
@@ -1145,6 +1237,10 @@ fn q4_gate_up_swiglu_host<T: HostLlmFloat>(
             }
         }
     }
+    drop(usb_guard);
+    drop(uq_guard);
+    drop(gsb_guard);
+    drop(gq_guard);
     out.write().copy_from_slice(&res);
     Ok(())
 }
@@ -1186,13 +1282,23 @@ fn q8_matmul_host<T: HostLlmFloat>(
     n: usize,
     k: usize,
 ) -> Result<()> {
-    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
-    let q_v = q_weights.read().to_vec();
-    let sb_v = scales_biases.read().to_vec();
-    validate_q8_matmul_shapes(a_v.len(), q_v.len(), sb_v.len(), out.read().len(), m, n, k)?;
+    validate_q8_matmul_shapes(
+        a.len(),
+        q_weights.len(),
+        scales_biases.len(),
+        out.len(),
+        m,
+        n,
+        k,
+    )?;
     if m == 0 || n == 0 {
         return Ok(());
     }
+    let a_v: Vec<f32> = a.read().iter().map(|&v| v.to_f32_val()).collect();
+    let q_guard = q_weights.read();
+    let sb_guard = scales_biases.read();
+    let q_v: &[u32] = &q_guard;
+    let sb_v: &[u32] = &sb_guard;
     let words_per_row = k / Q8_WEIGHTS_PER_U32;
     let groups_per_row = k / Q8_GROUP_SIZE;
     let mut res = vec![T::from_f32_val(0.0); m * n];
@@ -1206,6 +1312,8 @@ fn q8_matmul_host<T: HostLlmFloat>(
             res[row * n + col] = T::from_f32_val(val);
         }
     }
+    drop(sb_guard);
+    drop(q_guard);
     out.write().copy_from_slice(&res);
     Ok(())
 }

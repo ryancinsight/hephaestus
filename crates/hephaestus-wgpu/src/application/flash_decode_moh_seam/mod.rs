@@ -155,7 +155,7 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
     let num_splits = choose_num_splits(max_vis, b.saturating_mul(cfg.base.n_q));
     let is_split = num_splits > 1;
     let split_len = max_vis.div_ceil(num_splits);
-    let limits = device.limits();
+    let limits = device.cached_limits();
     if limits.max_storage_buffers_per_shader_stage < 5 {
         return Err(HephaestusError::Unsupported {
             message: format!(
@@ -286,7 +286,7 @@ pub(crate) fn dispatch_flash_decode_head_masked<T: DialectScalar<Wgsl> + Pod>(
         .ok_or_else(|| HephaestusError::InvalidConfiguration {
             message: "flash_decode_head_masked split partials bytes overflow u64".to_owned(),
         })?;
-    let limits = device.limits();
+    let limits = device.cached_limits();
     let max_scratch = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
@@ -408,7 +408,7 @@ pub(crate) fn dispatch_flash_decode_multi_query_head_masked<T: DialectScalar<Wgs
     {
         return Ok(());
     }
-    let limits = device.limits();
+    let limits = device.cached_limits();
     if limits.max_storage_buffers_per_shader_stage < 5 {
         return Err(HephaestusError::Unsupported {
             message: format!(

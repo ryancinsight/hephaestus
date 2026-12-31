@@ -74,7 +74,7 @@ where
     let layout_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<GpuMatrixLayout>(1)?)?;
 
     let identity_value_size = WgpuDevice::byte_size::<T>(1)?;
-    let identity_alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment)
+    let identity_alignment = u64::from(device.cached_limits().min_uniform_buffer_offset_alignment)
         .max(wgpu::COPY_BUFFER_ALIGNMENT);
     let (one_offset, identity_buffer_size) = identity_buffer_layout::<T>(identity_alignment)?;
     let identity_buffer = device.get_uniform_buffer(identity_buffer_size)?;

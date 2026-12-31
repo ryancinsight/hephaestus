@@ -110,8 +110,8 @@ fn validate_common<T>(
 fn metadata_for_elementwise<T>(
     inputs: &[DynamicStridedView<'_, CudaBuffer<T>>],
     output: DynamicStridedView<'_, CudaBuffer<T>>,
-) -> Result<Vec<FusionLayoutInfo>> {
-    let mut metadata = Vec::with_capacity(inputs.len() + 1);
+) -> Result<smallvec::SmallVec<[FusionLayoutInfo; 8]>> {
+    let mut metadata = smallvec::SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted = input
             .layout
@@ -235,14 +235,17 @@ where
         reduction: spec.reduction,
         expression: spec.expression,
     };
-    let kernel_source = source()?;
-    let kernel = cached_fusion_kernel(device, key, spec.entry, move || kernel_source)?;
+    let kernel = cached_fusion_kernel(device, key, spec.entry, move || {
+        source().expect("CUDA fusion source validated before cache lookup")
+    })?;
     let metadata_buffer = device.upload(metadata)?;
     let grid = grid_size(output_len, BlockWidth::DEFAULT)?;
-    let mut input_values: Vec<u64> = input_buffers.iter().map(|buffer| buffer.raw()).collect();
+    let mut input_values: smallvec::SmallVec<[u64; 8]> =
+        input_buffers.iter().map(|buffer| buffer.raw()).collect();
     let mut output_value = output.buffer.raw();
     let mut metadata_value = metadata_buffer.raw();
-    let mut args: Vec<*mut c_void> = Vec::with_capacity(input_values.len() + 2);
+    let mut args: smallvec::SmallVec<[*mut c_void; 10]> =
+        smallvec::SmallVec::with_capacity(input_values.len() + 2);
     for value in &mut input_values {
         args.push(core::ptr::from_mut(value).cast());
     }

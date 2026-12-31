@@ -1038,7 +1038,7 @@ fn dispatch_rms_norm_residual<T: DialectScalar<Wgsl> + Pod>(
     }
     let in_place_sum = alias_x || alias_res;
     let required_storage = if in_place_sum { 4 } else { 5 };
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    let max_storage = device.cached_limits().max_storage_buffers_per_shader_stage;
     if max_storage < required_storage {
         return Err(HephaestusError::Unsupported {
             message: format!(
@@ -1317,7 +1317,7 @@ fn dispatch_qk_norm_rope_kv_write<T: DialectScalar<Wgsl> + Pod>(
     if cfg.batch == 0 || cfg.seq_len == 0 || cfg.d_head == 0 || (cfg.n_q == 0 && cfg.n_kv == 0) {
         return Ok(());
     }
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    let max_storage = device.cached_limits().max_storage_buffers_per_shader_stage;
     if max_storage < 8 {
         return Err(HephaestusError::Unsupported {
             message: format!(
@@ -1605,7 +1605,7 @@ fn dispatch_q_norm_rope<T: DialectScalar<Wgsl> + Pod>(
     }
     let in_place = out.aliases(q);
     let required_storage = if in_place { 4 } else { 5 };
-    let max_storage = device.limits().max_storage_buffers_per_shader_stage;
+    let max_storage = device.cached_limits().max_storage_buffers_per_shader_stage;
     if max_storage < required_storage {
         return Err(HephaestusError::Unsupported {
             message: format!(

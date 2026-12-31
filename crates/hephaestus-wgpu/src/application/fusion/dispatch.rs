@@ -37,11 +37,9 @@ fn validate_binding_count(device: &WgpuDevice, input_count: usize) -> Result<()>
             .ok_or_else(|| HephaestusError::InvalidConfiguration {
                 message: "fusion binding count overflows usize".to_string(),
             })?;
-    let limit =
-        usize::try_from(device.limits().max_storage_buffers_per_shader_stage).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
-                message: "WGPU storage-buffer binding limit does not fit usize".to_string(),
-            }
+    let limit = usize::try_from(device.cached_limits().max_storage_buffers_per_shader_stage)
+        .map_err(|_| HephaestusError::InvalidConfiguration {
+            message: "WGPU storage-buffer binding limit does not fit usize".to_string(),
         })?;
     if required > limit {
         return Err(HephaestusError::InvalidConfiguration {
@@ -319,15 +317,12 @@ where
         resource: metadata_buffer.as_entire_binding(),
     });
     let bind_group = checked_bind_group(device, &pipeline, spec.label, &entries)?;
+    drop(entries);
     let groups = workgroups(output_len, hephaestus_core::BlockWidth::DEFAULT)?;
-    device.submit_or_batch(spec.label, [], |encoder| {
-        crate::application::pipeline::encode_compute_pass(
-            encoder,
-            &pipeline,
-            &bind_group,
-            groups,
-            spec.label,
-        );
+    device.submit_pass_or_batch_retained(spec.label, None, |pass| {
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
     })
 }
 

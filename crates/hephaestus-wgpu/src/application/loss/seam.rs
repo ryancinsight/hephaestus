@@ -286,7 +286,7 @@ fn require_extended_precision(device: &WgpuDevice) -> Result<()> {
 }
 
 fn require_arithmetic_storage(device: &WgpuDevice, required_storage: u32) -> Result<()> {
-    let limits = device.limits();
+    let limits = device.cached_limits();
     // WGPU 30 counts the uniform buffer against the combined budget too.
     let required_combined = required_storage + 1;
     if limits.max_storage_buffers_per_shader_stage >= required_storage

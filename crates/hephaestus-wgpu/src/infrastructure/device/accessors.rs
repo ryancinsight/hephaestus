@@ -41,28 +41,42 @@ impl WgpuDevice {
     #[must_use]
     #[inline]
     pub fn features(&self) -> wgpu::Features {
-        self.device.features()
+        self.enabled_features
     }
 
     /// Return the WGPU limits for this provider.
     #[must_use]
     #[inline]
     pub fn limits(&self) -> wgpu::Limits {
-        self.device.limits()
+        (*self.enabled_limits).clone()
+    }
+
+    /// Borrow the cached enabled WGPU limits without hitting `wgpu-core`'s hub lock.
+    #[must_use]
+    #[inline]
+    pub(crate) fn cached_limits(&self) -> &wgpu::Limits {
+        &self.enabled_limits
+    }
+
+    /// Cached WGPU backend discriminant (avoids `device.adapter_info()` allocation/lock).
+    #[must_use]
+    #[inline]
+    pub(crate) fn backend(&self) -> wgpu::Backend {
+        self.backend
     }
 
     /// The enabled device limits mapped into the backend-neutral Hephaestus vocabulary.
     #[must_use]
     #[inline]
     pub fn device_limits(&self) -> DeviceLimits {
-        Self::device_limits_from_wgpu(&self.device.limits())
+        Self::device_limits_from_wgpu(&self.enabled_limits)
     }
 
     /// Return true when the acquired device has `feature` enabled.
     #[must_use]
     #[inline]
     pub fn supports_device_feature(&self, feature: DeviceFeature) -> bool {
-        self.device.features().contains(Self::wgpu_feature(feature))
+        self.enabled_features.contains(Self::wgpu_feature(feature))
     }
 
     /// Snapshot hit/miss/eviction counters for the bounded runtime-fusion pipeline cache.

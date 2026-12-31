@@ -65,7 +65,7 @@ fn require_ctc_storage(device: &WgpuDevice) -> Result<()> {
     // buffer against the combined budget too.
     const REQUIRED_STORAGE: u32 = 7;
     const REQUIRED_COMBINED: u32 = 8;
-    let limits = device.limits();
+    let limits = device.cached_limits();
     if limits.max_storage_buffers_per_shader_stage >= REQUIRED_STORAGE
         && limits.max_buffers_and_acceleration_structures_per_shader_stage >= REQUIRED_COMBINED
     {
