@@ -24,8 +24,8 @@ name = "hephaestus"
 # Declared directly rather than inherited: `default-features = false` cannot
 # override a workspace dependency, and the facade must be able to strip the
 # contract layer's defaults so `--no-default-features` means what it says.
-hephaestus-core = { path = "../hephaestus-core", version = "0.53.4", default-features = false }
-hephaestus-ir = { path = "../hephaestus-ir", version = "0.1.6", optional = true }
+hephaestus-core = { path = "../hephaestus-core", version = "0.53.5", default-features = false }
+hephaestus-ir = { path = "../hephaestus-ir", version = "0.1.7", optional = true }
 
 # Backends are optional so a consumer pays for only the devices it targets, and
 # so `cuda`/`rocm` -- which need a vendor toolkit present at build time -- are
@@ -33,9 +33,9 @@ hephaestus-ir = { path = "../hephaestus-ir", version = "0.1.6", optional = true 
 # machine; these features govern what is compiled in, not what is chosen.
 hephaestus-wgpu = { path = "../hephaestus-wgpu", version = "0.51.12", default-features = false, optional = true }
 hephaestus-cuda = { path = "../hephaestus-cuda", version = "0.51.7", default-features = false, optional = true }
-hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.6", default-features = false, optional = true }
+hephaestus-rocm = { path = "../hephaestus-rocm", version = "0.51.7", default-features = false, optional = true }
 hephaestus-metal = { path = "../hephaestus-metal", version = "0.51.12", default-features = false, optional = true }
-hephaestus-host = { path = "../hephaestus-host", version = "0.50.6", optional = true }
+hephaestus-host = { path = "../hephaestus-host", version = "0.50.7", optional = true }
 eunomia = { workspace = true }
 themis = { workspace = true }
 

@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-core"
-version = "0.53.4"
+version = "0.53.5"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
