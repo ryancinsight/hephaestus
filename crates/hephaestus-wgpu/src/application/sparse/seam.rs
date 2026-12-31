@@ -81,9 +81,14 @@ where
 
     fn dispatch_apply(
         &self,
-        _device: &WgpuDevice,
+        device: &WgpuDevice,
         prepared: &Self::PreparedApply<'_>,
     ) -> Result<()> {
+        if !std::ptr::eq(prepared.device().inner(), device.inner()) {
+            return Err(hephaestus_core::HephaestusError::DispatchFailed {
+                message: "prepared spmv belongs to a different WGPU device".to_string(),
+            });
+        }
         prepared.dispatch();
         Ok(())
     }

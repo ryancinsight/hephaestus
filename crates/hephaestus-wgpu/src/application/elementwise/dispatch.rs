@@ -63,6 +63,7 @@ pub(crate) fn encode_elementwise(
     uniforms: impl IntoIterator<Item = PooledBuffer>,
     groups: u32,
 ) -> Result<()> {
+    let groups = crate::application::pipeline::validate_workgroups_1d(device, groups, label)?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {

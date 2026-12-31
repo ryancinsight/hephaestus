@@ -152,6 +152,22 @@ macro_rules! impl_host_sparse_depth_loop {
                         ac[3] = 0;
                         return Ok(());
                     }
+                    if remain.aliases(cum_halt)
+                        || remain.aliases(active_mask)
+                        || remain.aliases(out_active_rows)
+                        || remain.aliases(out_active_count)
+                        || cum_halt.aliases(active_mask)
+                        || cum_halt.aliases(out_active_rows)
+                        || cum_halt.aliases(out_active_count)
+                        || active_mask.aliases(out_active_rows)
+                        || active_mask.aliases(out_active_count)
+                        || out_active_rows.aliases(out_active_count)
+                    {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: "mol_halt_step output buffers must not alias each other"
+                                .to_string(),
+                        });
+                    }
                     let mut rem = remain.write();
                     let mut ch = cum_halt.write();
                     let mut am = active_mask.write();
@@ -280,6 +296,15 @@ macro_rules! impl_host_sparse_depth_loop {
                         router_b,
                         cfg,
                     )?;
+                    if out_selected_rows.aliases(out_active_count)
+                        || out_selected_weights.aliases(out_active_count)
+                        || out_selected_rows.aliases(out_selected_weights)
+                    {
+                        return Err(HephaestusError::DispatchFailed {
+                            message: "mod_route_tokens output buffers must not alias each other"
+                                .to_string(),
+                        });
+                    }
                     let mut sr = out_selected_rows.write();
                     let mut sw = out_selected_weights.write();
                     let mut n_active = 0usize;
@@ -984,3 +1009,72 @@ macro_rules! impl_host_sparse_depth_loop {
 }
 
 impl_host_sparse_depth_loop!(f32, eunomia::F16);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hephaestus_core::ComputeDevice;
+
+    #[test]
+    fn rejects_aliased_outputs_without_deadlocking() {
+        let dev = HostDevice;
+        let ops = HostSparseDepthLoopOps;
+        let h = dev.upload(&[1.0_f32, 2.0]).expect("h");
+        let n = dev.upload(&[1.0_f32, 1.0]).expect("n");
+        let gw = dev.upload(&[0.5_f32, 0.5]).expect("gw");
+        let shared_f32 = dev.upload(&[1.0_f32, 1.0]).expect("shared_f32");
+        let am = dev.upload(&[1_u32]).expect("am");
+        let ar = dev.upload(&[0_u32]).expect("ar");
+        let ac = dev.upload(&[0_u32; 4]).expect("ac");
+        let mw = dev.upload(&[0.0_f32, 0.0]).expect("mw");
+
+        let cfg = MolHaltStepConfig {
+            rows: 1,
+            hidden: 2,
+            has_pre_norm: false,
+            norm_eps: 1e-5,
+            norm_feature_weight: 0.0,
+            hard_exit: false,
+            allow_exit: false,
+            is_last_loop: false,
+            is_first_accum: true,
+            exit_threshold: 0.9,
+        };
+        assert!(
+            ops.mol_halt_step_into(
+                &dev,
+                &h,
+                &n,
+                &gw,
+                0.0,
+                &shared_f32,
+                &shared_f32,
+                &am,
+                &mw,
+                &ar,
+                &ac,
+                cfg
+            )
+            .is_err()
+        );
+
+        let rcfg = ModRouteConfig {
+            batch: 1,
+            seq_len: 1,
+            hidden: 2,
+            capacity: 1,
+            has_pre_norm: false,
+            norm_eps: 1e-5,
+            norm_feature_weight: 0.0,
+            has_parent_active: false,
+            use_threshold: false,
+            threshold: 0.5,
+        };
+        let rw = dev.upload(&[0.5_f32, 0.5]).expect("rw");
+        let sw = dev.upload(&[0.0_f32]).expect("sw");
+        assert!(
+            ops.mod_route_tokens_into(&dev, &h, &n, &rw, 0.0, &am, &ac, &sw, &ac, rcfg)
+                .is_err()
+        );
+    }
+}

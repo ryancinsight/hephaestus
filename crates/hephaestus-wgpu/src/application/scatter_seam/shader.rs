@@ -38,7 +38,7 @@ const WGSL_SCATTER_ND_META: &str = r"struct ScatterNdMeta {
 
 pub(super) fn scatter_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> smeta: ScatterNdMeta;
 @group(0) @binding(1) var<storage, read> indices: array<u32>;
 @group(0) @binding(2) var<storage, read> src: array<{ty}>;
@@ -98,6 +98,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_SCATTER_ND_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )
@@ -126,7 +127,7 @@ const WGSL_SCATTER_COPY_META: &str = r"struct ScatterCopyMeta {
 
 pub(super) fn scatter_copy_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> cmeta: ScatterCopyMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
@@ -153,6 +154,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_SCATTER_COPY_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )

@@ -2,7 +2,7 @@
 
 use super::GpuCsrMatrix;
 use crate::application::linalg::MatmulZero;
-use crate::application::pipeline::{cached_pipeline, workgroups};
+use crate::application::pipeline::{cached_pipeline, validate_workgroups_1d, workgroups};
 use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -28,6 +28,7 @@ pub struct PreparedSpmv<T> {
     bind_group: wgpu::BindGroup,
     groups: u32,
     _meta_buffer: PooledBuffer,
+    _dummy_buffers: Vec<wgpu::Buffer>,
     marker: PhantomData<T>,
 }
 
@@ -68,9 +69,9 @@ impl<T> PreparedSpmv<T> {
     }
 }
 
-fn spmv_shader_source<T: MatmulZero>(width: BlockWidth) -> String {
+fn spmv_shader_source<T: DialectScalar<Wgsl> + MatmulZero>(width: BlockWidth) -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct SpmvMeta {{
     offsets: vec4<u32>,
 }}
@@ -84,7 +85,7 @@ struct SpmvMeta {{
 @compute @workgroup_size({wg})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let row = gid.x;
-    if (row >= arrayLength(&y)) {{
+    if (row >= sparse_meta.offsets.y) {{
         return;
     }}
 
@@ -98,10 +99,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     y[row] = acc;
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         zero = T::WGSL_ZERO,
     )
+}
+
+fn dummy_storage_buffer(device: &WgpuDevice, label: &'static str) -> wgpu::Buffer {
+    device.inner().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
 }
 
 /// Prepare `y = A · x` for repeated dispatch into a fixed output buffer.
@@ -111,6 +122,20 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
     x: &WgpuBuffer<T>,
     y: &WgpuBuffer<T>,
 ) -> Result<PreparedSpmv<T>> {
+    if !a.values().belongs_to(&device.pipeline_cache)
+        || !a.indices().belongs_to(&device.pipeline_cache)
+        || !x.belongs_to(&device.pipeline_cache)
+        || !y.belongs_to(&device.pipeline_cache)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "spmv operands must belong to the dispatch device".to_string(),
+        });
+    }
+    if y.aliases(x) || y.aliases(a.values()) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "spmv output buffer must not alias input or matrix values".to_string(),
+        });
+    }
     let (nrows, ncols) = a.shape();
     if x.len() != ncols {
         return Err(HephaestusError::LengthMismatch {
@@ -126,11 +151,11 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
     }
 
     let width = BlockWidth::DEFAULT;
-    let groups = workgroups(nrows, width)?;
+    let groups = validate_workgroups_1d(device, workgroups(nrows, width)?, "hephaestus-spmv")?;
     let meta = SpmvMeta {
         offsets: [
             to_u32(a.row_ptr_offset(), "CSR row pointer offset")?,
-            0,
+            to_u32(nrows, "CSR row count")?,
             0,
             0,
         ],
@@ -150,6 +175,46 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
     device
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+    let mut dummy_buffers = Vec::new();
+    let values_binding = if a.values().buffer.size() == 0 {
+        let buf = dummy_storage_buffer(device, "hephaestus-spmv-dummy-values");
+        let idx = dummy_buffers.len();
+        dummy_buffers.push(buf);
+        (true, idx)
+    } else {
+        (false, 0)
+    };
+    let x_binding = if x.buffer.size() == 0 {
+        let buf = dummy_storage_buffer(device, "hephaestus-spmv-dummy-x");
+        let idx = dummy_buffers.len();
+        dummy_buffers.push(buf);
+        (true, idx)
+    } else {
+        (false, 0)
+    };
+    let y_binding = if y.buffer.size() == 0 {
+        let buf = dummy_storage_buffer(device, "hephaestus-spmv-dummy-y");
+        let idx = dummy_buffers.len();
+        dummy_buffers.push(buf);
+        (true, idx)
+    } else {
+        (false, 0)
+    };
+    let values_res = if values_binding.0 {
+        dummy_buffers[values_binding.1].as_entire_binding()
+    } else {
+        a.values().buffer.as_entire_binding()
+    };
+    let x_res = if x_binding.0 {
+        dummy_buffers[x_binding.1].as_entire_binding()
+    } else {
+        x.buffer.as_entire_binding()
+    };
+    let y_res = if y_binding.0 {
+        dummy_buffers[y_binding.1].as_entire_binding()
+    } else {
+        y.logical_binding()
+    };
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -162,7 +227,7 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: a.values().buffer.as_entire_binding(),
+                    resource: values_res,
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -170,11 +235,11 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: x.buffer.as_entire_binding(),
+                    resource: x_res,
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: y.logical_binding(),
+                    resource: y_res,
                 },
             ],
         });
@@ -185,6 +250,7 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
         bind_group,
         groups,
         _meta_buffer: meta_buffer,
+        _dummy_buffers: dummy_buffers,
         marker: PhantomData,
     })
 }
@@ -227,4 +293,46 @@ pub fn spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
     let mut y = device.alloc_uninitialized::<T>(nrows)?;
     spmv_into(device, a, x, &mut y)?;
     Ok(y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spmv_f16_shader_emits_prelude_and_uses_uniform_row_bound() {
+        let src = spmv_shader_source::<eunomia::F16>(BlockWidth::DEFAULT);
+        assert!(src.starts_with("enable f16;"));
+        assert!(src.contains("if (row >= sparse_meta.offsets.y)"));
+        assert!(!src.contains("arrayLength(&y)"));
+    }
+
+    #[test]
+    fn spmv_handles_all_zero_csr_empty_cols_and_rejects_alias() {
+        let Ok(device) = WgpuDevice::try_default("r5-spmv-test") else {
+            return;
+        };
+        let a = GpuCsrMatrix::from_parts(&device, &[] as &[f32], &[], &[0, 0, 0, 0], 3, 4)
+            .expect("all-zero csr");
+        let x = device.upload(&[1.0_f32, 2.0, 3.0, 4.0]).expect("x");
+        let y = spmv(&device, &a, &x).expect("all-zero spmv");
+        assert_eq!(
+            device.download_owned(&y).expect("dl"),
+            vec![0.0_f32, 0.0, 0.0]
+        );
+
+        let a_empty_cols = GpuCsrMatrix::from_parts(&device, &[] as &[f32], &[], &[0, 0, 0], 2, 0)
+            .expect("ncols=0 csr");
+        let x_empty = device.alloc_uninitialized::<f32>(0).expect("x_empty");
+        let y_empty = spmv(&device, &a_empty_cols, &x_empty).expect("ncols=0 spmv");
+        assert_eq!(
+            device.download_owned(&y_empty).expect("dl"),
+            vec![0.0_f32, 0.0]
+        );
+
+        let a_sq =
+            GpuCsrMatrix::from_parts(&device, &[1.0_f32], &[0], &[0, 1, 1], 2, 2).expect("sq csr");
+        let aliased = device.upload(&[1.0_f32, 2.0]).expect("aliased");
+        assert!(prepare_spmv(&device, &a_sq, &aliased, &aliased).is_err());
+    }
 }

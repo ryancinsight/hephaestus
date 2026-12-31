@@ -61,7 +61,7 @@ pub(super) struct XpayKernel<T>(pub(super) PhantomData<T>);
 fn scale_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
     let load = T::factor_expr("params");
     format!(
-        r#"{params}
+        r#"{prelude}{params}
 
 @group(0) @binding(0) var<storage, read_write> destination: array<{ty}>;
 @group(0) @binding(1) var<uniform> params: Params;
@@ -76,6 +76,7 @@ fn scale(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         params = T::PARAMS_DECL,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         load = load,
     )
@@ -85,7 +86,7 @@ fn axpy_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
     let madd = T::madd_expr("f", "source[index]", "destination[index]");
     let load = T::factor_expr("params");
     format!(
-        r#"{params}
+        r#"{prelude}{params}
 
 @group(0) @binding(0) var<storage, read_write> destination: array<{ty}>;
 @group(0) @binding(1) var<storage, read> source: array<{ty}>;
@@ -101,6 +102,7 @@ fn axpy(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         params = T::PARAMS_DECL,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         load = load,
     )
@@ -110,7 +112,7 @@ fn xpay_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
     let madd = T::madd_expr("f", "destination[index]", "source[index]");
     let load = T::factor_expr("params");
     format!(
-        r#"{params}
+        r#"{prelude}{params}
 
 @group(0) @binding(0) var<storage, read_write> destination: array<{ty}>;
 @group(0) @binding(1) var<storage, read> source: array<{ty}>;
@@ -126,6 +128,7 @@ fn xpay(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         params = T::PARAMS_DECL,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         load = load,
     )

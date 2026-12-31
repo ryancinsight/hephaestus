@@ -39,7 +39,7 @@ const WGSL_INDEX_PUT_ND_META: &str = r"struct IndexPutNdMeta {
 
 pub(super) fn index_put_replace_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> smeta: IndexPutNdMeta;
 @group(0) @binding(1) var<storage, read> indices: array<u32>;
 @group(0) @binding(2) var<storage, read> values: array<{ty}>;
@@ -85,6 +85,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_INDEX_PUT_ND_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )
@@ -92,7 +93,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
 pub(super) fn index_put_accumulate_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> smeta: IndexPutNdMeta;
 @group(0) @binding(1) var<storage, read> indices: array<u32>;
 @group(0) @binding(2) var<storage, read> values: array<{ty}>;
@@ -148,6 +149,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_INDEX_PUT_ND_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )
@@ -176,7 +178,7 @@ const WGSL_INDEX_PUT_COPY_META: &str = r"struct IndexPutCopyMeta {
 
 pub(super) fn index_put_copy_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> cmeta: IndexPutCopyMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
@@ -203,6 +205,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_INDEX_PUT_COPY_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )

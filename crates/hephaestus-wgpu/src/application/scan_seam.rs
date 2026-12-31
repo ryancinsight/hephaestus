@@ -148,6 +148,11 @@ where
             return Ok(());
         };
 
+        let groups = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            prepared.groups,
+            "hephaestus-prepared-axis-scan",
+        )?;
         let mut encoder = device
             .inner()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -160,7 +165,7 @@ where
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(prepared.groups, 1, 1);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
         checked_submit(device, "hephaestus-prepared-axis-scan", encoder)
     }

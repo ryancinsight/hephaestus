@@ -56,7 +56,7 @@ const WGSL_WHERE_META: &str = r"struct WhereMeta {
 
 fn where_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> wmeta: WhereMeta;
 @group(0) @binding(1) var<storage, read> cond: array<{ty}>;
 @group(0) @binding(2) var<storage, read> on_true: array<{ty}>;
@@ -93,6 +93,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_WHERE_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )

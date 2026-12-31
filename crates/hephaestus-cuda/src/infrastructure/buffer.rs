@@ -70,6 +70,14 @@ impl<T> CudaBuffer<T> {
             .as_ref()
             .is_some_and(|context| std::sync::Arc::ptr_eq(context, device.cuda_context()))
     }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn owner_context(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::infrastructure::device::CudaContext>> {
+        self.context.as_ref()
+    }
 }
 
 impl<T> DeviceBuffer<T> for CudaBuffer<T> {

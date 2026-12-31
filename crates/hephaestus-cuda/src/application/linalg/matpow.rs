@@ -35,7 +35,7 @@ impl MatrixIdentityScalar for i32 {
 
 fn identity_shader_source<T: MatrixIdentityScalar>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 extern "C" __global__ void matrix_identity_kernel(
     {ty}* out,
     unsigned int rows,
@@ -50,6 +50,7 @@ extern "C" __global__ void matrix_identity_kernel(
     }}
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
     )
 }

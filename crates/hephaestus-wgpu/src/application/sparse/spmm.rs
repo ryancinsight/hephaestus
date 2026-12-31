@@ -3,7 +3,7 @@
 use super::GpuCsrMatrix;
 use crate::application::linalg::AsGpuMatrixOperand;
 use crate::application::linalg::MatmulZero;
-use crate::application::pipeline::{cached_pipeline, workgroups};
+use crate::application::pipeline::{cached_pipeline, validate_workgroups_1d, workgroups};
 use crate::application::strided::{map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -34,6 +34,7 @@ pub struct PreparedSpmm<T> {
     bind_group: wgpu::BindGroup,
     groups: u32,
     _meta_buffer: PooledBuffer,
+    _dummy_buffers: Vec<wgpu::Buffer>,
     marker: PhantomData<T>,
 }
 
@@ -74,9 +75,9 @@ impl<T> PreparedSpmm<T> {
     }
 }
 
-fn spmm_shader_source<T: MatmulZero>(width: BlockWidth) -> String {
+fn spmm_shader_source<T: DialectScalar<Wgsl> + MatmulZero>(width: BlockWidth) -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct SpmmMeta {{
     matrix_shape: vec2<u32>,
     b_shape: vec2<u32>,
@@ -116,15 +117,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     c[flat] = acc;
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         zero = T::WGSL_ZERO,
     )
 }
 
-fn spmm_dense_rhs_shader_source<T: MatmulZero>(width: BlockWidth) -> String {
+fn spmm_dense_rhs_shader_source<T: DialectScalar<Wgsl> + MatmulZero>(width: BlockWidth) -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct SpmmMeta {{
     matrix_shape: vec2<u32>,
     b_shape: vec2<u32>,
@@ -162,10 +164,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     c[flat] = acc;
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         zero = T::WGSL_ZERO,
     )
+}
+
+fn dummy_storage_buffer(device: &WgpuDevice, label: &'static str) -> wgpu::Buffer {
+    device.inner().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
 }
 
 /// Prepare `C = A · B` for repeated dispatch into a fixed output buffer.
@@ -175,8 +187,22 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
     b: &B,
     c: &mut WgpuBuffer<T>,
 ) -> Result<PreparedSpmm<T>> {
-    let (nrows, ncols) = a.shape();
     let b_op = b.as_operand();
+    if !a.values().belongs_to(&device.pipeline_cache)
+        || !a.indices().belongs_to(&device.pipeline_cache)
+        || !b_op.buffer.belongs_to(&device.pipeline_cache)
+        || !c.belongs_to(&device.pipeline_cache)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "spmm operands must belong to the dispatch device".to_string(),
+        });
+    }
+    if c.aliases(b_op.buffer) || c.aliases(a.values()) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "spmm output buffer must not alias input or matrix values".to_string(),
+        });
+    }
+    let (nrows, ncols) = a.shape();
     let [b_rows, bcols] = b_op.layout.shape();
 
     if b_rows != ncols {
@@ -222,7 +248,11 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
     };
 
     let width = BlockWidth::DEFAULT;
-    let groups = workgroups(expected_c_len, width)?;
+    let groups = validate_workgroups_1d(
+        device,
+        workgroups(expected_c_len, width)?,
+        "hephaestus-spmm",
+    )?;
     let pipeline = if b_op.layout.is_c_dense() {
         cached_pipeline(
             device,
@@ -251,6 +281,40 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
     device
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
+    let mut dummy_buffers = Vec::new();
+    let values_idx = if a.values().buffer.size() == 0 {
+        let idx = dummy_buffers.len();
+        dummy_buffers.push(dummy_storage_buffer(device, "hephaestus-spmm-dummy-values"));
+        Some(idx)
+    } else {
+        None
+    };
+    let b_idx = if b_op.buffer.buffer.size() == 0 {
+        let idx = dummy_buffers.len();
+        dummy_buffers.push(dummy_storage_buffer(device, "hephaestus-spmm-dummy-b"));
+        Some(idx)
+    } else {
+        None
+    };
+    let c_idx = if c.buffer.size() == 0 {
+        let idx = dummy_buffers.len();
+        dummy_buffers.push(dummy_storage_buffer(device, "hephaestus-spmm-dummy-c"));
+        Some(idx)
+    } else {
+        None
+    };
+    let values_res = values_idx.map_or_else(
+        || a.values().buffer.as_entire_binding(),
+        |idx| dummy_buffers[idx].as_entire_binding(),
+    );
+    let b_res = b_idx.map_or_else(
+        || b_op.buffer.buffer.as_entire_binding(),
+        |idx| dummy_buffers[idx].as_entire_binding(),
+    );
+    let c_res = c_idx.map_or_else(
+        || c.buffer.as_entire_binding(),
+        |idx| dummy_buffers[idx].as_entire_binding(),
+    );
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -263,7 +327,7 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: a.values().buffer.as_entire_binding(),
+                    resource: values_res,
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -271,11 +335,11 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: b_op.buffer.buffer.as_entire_binding(),
+                    resource: b_res,
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: c.buffer.as_entire_binding(),
+                    resource: c_res,
                 },
             ],
         });
@@ -286,6 +350,7 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
         bind_group,
         groups,
         _meta_buffer: meta_buffer,
+        _dummy_buffers: dummy_buffers,
         marker: PhantomData,
     })
 }

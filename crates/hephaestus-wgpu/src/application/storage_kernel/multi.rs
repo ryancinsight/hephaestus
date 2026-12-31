@@ -1,5 +1,5 @@
 use crate::application::bindings::BindGroupEntries;
-use crate::infrastructure::device::WgpuDevice;
+use crate::infrastructure::device::{PipelineCache, WgpuDevice};
 use eunomia::Pod;
 use hephaestus_core::{DispatchGrid, HephaestusError, MultiStorageKernel, Result};
 
@@ -9,9 +9,10 @@ use super::bindings::WgslStorageBindingLayout;
 /// Compiled WGSL kernel with N storage buffers and one uniform parameter block.
 #[derive(Debug)]
 pub struct WgslMultiStorageKernel {
+    owner: PipelineCache,
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    storage_count: usize,
+    storage_bindings: Vec<u32>,
     params_binding: u32,
     label: &'static str,
 }
@@ -104,9 +105,10 @@ impl WgslMultiStorageKernel {
             });
 
         Ok(Self {
+            owner: device.pipeline_cache.clone(),
             pipeline,
             bind_group_layout,
-            storage_count: storage_layouts.len(),
+            storage_bindings: storage_layouts.iter().map(|l| l.binding).collect(),
             params_binding,
             label,
         })
@@ -123,11 +125,41 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<WgpuDevice, P, [WgslStorageB
         params: &P,
         grid: DispatchGrid,
     ) -> Result<()> {
-        if N != self.storage_count {
+        if !std::sync::Arc::ptr_eq(&self.owner, &device.pipeline_cache) {
+            return Err(HephaestusError::DispatchFailed {
+                message: "WGSL multi-storage kernel belongs to a different WGPU device".to_string(),
+            });
+        }
+        if N != self.storage_bindings.len() {
             return Err(HephaestusError::DispatchFailed {
                 message: format!(
                     "WGSL multi-storage kernel expected {} storage bindings, got {N}",
-                    self.storage_count
+                    self.storage_bindings.len()
+                ),
+            });
+        }
+        for (expected, actual) in self.storage_bindings.iter().zip(bindings.iter()) {
+            if *expected != actual.binding {
+                return Err(HephaestusError::DispatchFailed {
+                    message: format!(
+                        "WGSL multi-storage kernel expected binding {expected}, got {}",
+                        actual.binding
+                    ),
+                });
+            }
+            if !std::sync::Arc::ptr_eq(actual.owner, &device.pipeline_cache) {
+                return Err(HephaestusError::DispatchFailed {
+                    message: "WGSL multi-storage binding belongs to a different WGPU device"
+                        .to_string(),
+                });
+            }
+        }
+        let max_wg = device.limits().max_compute_workgroups_per_dimension;
+        if grid.x > max_wg || grid.y > max_wg || grid.z > max_wg {
+            return Err(HephaestusError::DispatchFailed {
+                message: format!(
+                    "WGSL multi-storage dispatch grid ({}, {}, {}) exceeds device limit {max_wg}",
+                    grid.x, grid.y, grid.z
                 ),
             });
         }
@@ -135,11 +167,16 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<WgpuDevice, P, [WgslStorageB
             return Ok(());
         }
 
-        let params_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<P>(1)?)?;
-
-        device
-            .queue()
-            .write_buffer(&params_buffer, 0, eunomia::layout::bytes_of(params));
+        let raw_params = eunomia::layout::bytes_of(params);
+        let padded_len = raw_params.len().next_multiple_of(4).max(4);
+        let params_buffer = device.get_uniform_buffer(padded_len as u64)?;
+        if raw_params.len() == padded_len {
+            device.queue().write_buffer(&params_buffer, 0, raw_params);
+        } else {
+            let mut padded = vec![0u8; padded_len];
+            padded[..raw_params.len()].copy_from_slice(raw_params);
+            device.queue().write_buffer(&params_buffer, 0, &padded);
+        }
 
         let mut entries = BindGroupEntries::with_capacity(N + 1);
         for binding in bindings {
@@ -153,30 +190,33 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<WgpuDevice, P, [WgslStorageB
             resource: params_buffer.as_entire_binding(),
         });
 
-        let bind_group = device
-            .inner()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(self.label),
-                layout: &self.bind_group_layout,
-                entries: &entries,
-            });
-        let mut encoder = device
-            .inner()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(self.label),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(self.label),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(grid.x, grid.y, grid.z);
-        }
         device.flush_batch()?;
-        device.queue().submit(Some(encoder.finish()));
-        Ok(())
+        device.scoped_operation(self.label, || {
+            let bind_group = device
+                .inner()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(self.label),
+                    layout: &self.bind_group_layout,
+                    entries: &entries,
+                });
+            let mut encoder =
+                device
+                    .inner()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some(self.label),
+                    });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(self.label),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(grid.x, grid.y, grid.z);
+            }
+            device.queue().submit(Some(encoder.finish()));
+            Ok(())
+        })
     }
 }
 

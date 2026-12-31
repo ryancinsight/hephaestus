@@ -62,7 +62,7 @@ const WGSL_SORT_META: &str = r"struct SortMeta {
 
 fn sort_shader<T: DialectScalar<Wgsl>>(width: BlockWidth) -> String {
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> smeta: SortMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out_vals: array<{ty}>;
@@ -128,6 +128,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_SORT_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
     )

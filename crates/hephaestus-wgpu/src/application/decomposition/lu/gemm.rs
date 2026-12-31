@@ -236,6 +236,16 @@ pub(crate) fn gemm_trailing_update(
         let wg_y = u32::try_from(m.div_ceil(16)).map_err(|_| HephaestusError::DispatchFailed {
             message: format!("GEMM workgroup y {} exceeds u32", m.div_ceil(16)),
         })?;
+        let wg_x = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            wg_x,
+            "hephaestus-lu-gemm-x",
+        )?;
+        let wg_y = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            wg_y,
+            "hephaestus-lu-gemm-y",
+        )?;
         pass.dispatch_workgroups(wg_x, wg_y, 1);
     }
     device.flush_batch()?;

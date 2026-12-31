@@ -347,7 +347,8 @@ mod tests {
 
     #[test]
     fn target_capability_errors_are_explicit() {
-        // f64 arithmetic works on SPIR-V / HLSL / PTX, explicitly rejected on WGSL and MSL 2.3
+        // f64 arithmetic works on SPIR-V / PTX (and HLSL rejects f64 fract/rounding intrinsics),
+        // explicitly rejected on WGSL and MSL 2.3
         let mut b = ComputeBuilder::new("f64_scale", WorkgroupSize::new_1d(32));
         let buf = b.storage_buffer::<f64>("buf", 0, 0, BufferAccess::ReadWrite);
         let gid = b.builtin(BuiltinId::GlobalIdX);
@@ -361,7 +362,13 @@ mod tests {
 
         let mut ws = EmitWorkspace::new();
         assert!(SpirvTarget::emit(&m, &mut ws).is_ok());
-        assert!(HlslTarget::emit(&m, &mut ws).is_ok());
+        assert!(matches!(
+            HlslTarget::emit(&m, &mut ws),
+            Err(IrError::UnsupportedByTarget {
+                target: "hlsl-sm6.0",
+                ..
+            })
+        ));
         let ptx = PtxTarget::emit(&m, &mut ws).unwrap();
         assert!(ptx.contains("cvt.rmi.f64.f64 %d_tmp0"));
         assert!(!ptx.contains("cvt.rmi.f64.f64 %f_tmp0"));

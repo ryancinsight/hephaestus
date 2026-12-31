@@ -29,7 +29,7 @@ struct RankMeta {
 
 fn matrix_properties_shader_source<T: MatrixRankScalar>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct RankMeta {{
     unsigned int shape[2];
     int strides[2];
@@ -144,6 +144,7 @@ extern "C" __global__ void matrix_properties_kernel(
     }}
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN
     )
 }

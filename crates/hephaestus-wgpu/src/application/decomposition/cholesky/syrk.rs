@@ -235,6 +235,16 @@ pub(crate) fn syrk_trailing_update(
             u32::try_from(rows.div_ceil(16)).map_err(|_| HephaestusError::DispatchFailed {
                 message: format!("SYRK workgroup y {} exceeds u32", rows.div_ceil(16)),
             })?;
+        let wg_x = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            wg_x,
+            "hephaestus-syrk-x",
+        )?;
+        let wg_y = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            wg_y,
+            "hephaestus-syrk-y",
+        )?;
         pass.dispatch_workgroups(wg_x, wg_y, 1);
     }
 

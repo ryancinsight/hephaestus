@@ -436,6 +436,13 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                         writeln!(w, " _v{} = max(_v{}, _v{});", dst.0, lhs.0, rhs.0)
                             .map_err(fmt_err)?;
                     }
+                    BinaryOp::Rem if ty.scalar() == ScalarType::F64 => {
+                        return Err(IrError::UnsupportedByTarget {
+                            target: "hlsl-sm6.0",
+                            detail: "f64 remainder (fmod) is not supported natively in HLSL SM 6.0"
+                                .to_string(),
+                        });
+                    }
                     BinaryOp::Rem if ty.scalar().is_float() => {
                         writeln!(w, " _v{} = fmod(_v{}, _v{});", dst.0, lhs.0, rhs.0)
                             .map_err(fmt_err)?;
@@ -474,12 +481,17 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                             | UnaryOp::Cos
                             | UnaryOp::Tan
                             | UnaryOp::Tanh
+                            | UnaryOp::Floor
+                            | UnaryOp::Ceil
+                            | UnaryOp::Round
+                            | UnaryOp::Trunc
+                            | UnaryOp::Fract
                     )
                 {
                     return Err(IrError::UnsupportedByTarget {
                         target: "hlsl-sm6.0",
                         detail: format!(
-                            "f64 transcendental/root intrinsic {op:?} is not supported natively in HLSL SM 6.0"
+                            "f64 intrinsic {op:?} is not supported natively in HLSL SM 6.0"
                         ),
                     });
                 }
@@ -678,4 +690,59 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
 
     w.push_str("}\n");
     Ok(ws.text_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ComputeBuilder, EmitWorkspace, TypedValue, UnaryOp, WorkgroupSize};
+
+    #[test]
+    fn rejects_unsupported_f64_rem_and_rounding_intrinsics() {
+        for op in [
+            UnaryOp::Floor,
+            UnaryOp::Ceil,
+            UnaryOp::Round,
+            UnaryOp::Trunc,
+            UnaryOp::Fract,
+        ] {
+            let mut b = ComputeBuilder::new("f64_unary", WorkgroupSize::new_1d(1));
+            let buf = b.storage_buffer::<f64>("buf", 0, 0, BufferAccess::ReadWrite);
+            let zero = b.const_u32(0);
+            let x = b.load_storage::<f64>(buf, zero);
+            let y: TypedValue<f64> = TypedValue::from_raw(b.unary_raw(op, x.raw()));
+            b.store_storage(buf, zero, y);
+            let module = b.build().expect("valid f64 IR");
+            let mut ws = EmitWorkspace::new();
+            let err = emit_hlsl(&module, &mut ws).expect_err("hlsl must reject f64 intrinsic");
+            assert!(
+                matches!(
+                    err,
+                    IrError::UnsupportedByTarget {
+                        target: "hlsl-sm6.0",
+                        ..
+                    }
+                ),
+                "unexpected error for {op:?}: {err:?}"
+            );
+        }
+
+        let mut b = ComputeBuilder::new("f64_rem", WorkgroupSize::new_1d(1));
+        let buf = b.storage_buffer::<f64>("buf", 0, 0, BufferAccess::ReadWrite);
+        let zero = b.const_u32(0);
+        let x = b.load_storage::<f64>(buf, zero);
+        let y: TypedValue<f64> =
+            TypedValue::from_raw(b.binary_raw(BinaryOp::Rem, x.raw(), x.raw()));
+        b.store_storage(buf, zero, y);
+        let module = b.build().expect("valid f64 rem IR");
+        let mut ws = EmitWorkspace::new();
+        let err = emit_hlsl(&module, &mut ws).expect_err("hlsl must reject f64 fmod");
+        assert!(matches!(
+            err,
+            IrError::UnsupportedByTarget {
+                target: "hlsl-sm6.0",
+                ..
+            }
+        ));
+    }
 }

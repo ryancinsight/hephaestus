@@ -40,7 +40,7 @@ pub(crate) fn to_i32(value: isize, what: &str) -> Result<i32> {
 
 pub(crate) fn spmm_shader_source<T: DialectScalar<CudaC>>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct SpmmMeta {{
     unsigned int rows;
     unsigned int cols;
@@ -77,6 +77,7 @@ extern "C" __global__ void spmm_kernel(
     c[flat] = acc;
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN
     )
 }
@@ -238,4 +239,17 @@ pub fn spmv_many<
     x_batch: &B,
 ) -> Result<CudaBuffer<T>> {
     spmm(device, a, x_batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spmm_shader_source;
+
+    #[test]
+    fn f16_spmm_and_spmv_emit_cuda_fp16_prelude() {
+        let prelude =
+            <eunomia::F16 as hephaestus_core::DialectScalar<hephaestus_core::CudaC>>::PRELUDE;
+        assert!(spmm_shader_source::<eunomia::F16>().starts_with(prelude));
+        assert!(super::super::spmv::spmv_shader_source::<eunomia::F16>().starts_with(prelude));
+    }
 }

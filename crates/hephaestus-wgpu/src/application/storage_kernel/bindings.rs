@@ -1,4 +1,5 @@
 use crate::infrastructure::buffer::WgpuBuffer;
+use crate::infrastructure::device::PipelineCache;
 use crate::infrastructure::device::WgpuDevice;
 use eunomia::Pod;
 use hephaestus_core::MultiStorageDevice;
@@ -56,6 +57,7 @@ impl WgslStorageBindingLayout {
 pub struct WgslStorageBinding<'a> {
     pub(crate) binding: u32,
     pub(crate) buffer: &'a wgpu::Buffer,
+    pub(crate) owner: &'a PipelineCache,
 }
 
 impl<'a> WgslStorageBinding<'a> {
@@ -66,6 +68,7 @@ impl<'a> WgslStorageBinding<'a> {
         Self {
             binding,
             buffer: buffer.raw(),
+            owner: buffer.owner(),
         }
     }
 }

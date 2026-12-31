@@ -54,6 +54,10 @@ impl<T> RocmBuffer<T> {
     pub(crate) fn belongs_to(&self, device: &crate::RocmDevice) -> bool {
         Arc::ptr_eq(&self.context, &device.context)
     }
+
+    pub(crate) fn owner_context(&self) -> &Arc<RocmContext> {
+        &self.context
+    }
 }
 
 impl<T> DeviceBuffer<T> for RocmBuffer<T> {

@@ -15,7 +15,7 @@ use std::any::TypeId;
 
 fn kron_shader_source<T: DialectScalar<Wgsl>>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct MatrixLayout {{
     shape: vec2<u32>,
     strides: vec2<i32>,
@@ -70,6 +70,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(out_offset)] = a[u32(a_offset)] * b[u32(b_offset)];
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN
     )
 }

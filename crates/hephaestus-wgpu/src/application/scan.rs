@@ -171,6 +171,11 @@ where
     device
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&dispatch.meta));
+    let groups = crate::application::pipeline::validate_workgroups_1d(
+        device,
+        dispatch.groups,
+        "hephaestus-axis-scan",
+    )?;
     let bind_group = device
         .inner()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -203,7 +208,7 @@ where
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(dispatch.groups, 1, 1);
+        pass.dispatch_workgroups(groups, 1, 1);
     }
     device.flush_batch()?;
     device.queue().submit(Some(encoder.finish()));

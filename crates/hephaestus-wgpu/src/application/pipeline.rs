@@ -298,6 +298,17 @@ pub(crate) fn workgroups(len: usize, width: BlockWidth) -> Result<u32> {
     Ok(checked)
 }
 
+/// Validate a 1-D workgroup count against the device's per-dimension limit.
+pub(crate) fn validate_workgroups_1d(device: &WgpuDevice, groups: u32, label: &str) -> Result<u32> {
+    let limit = device.limits().max_compute_workgroups_per_dimension;
+    if groups > limit {
+        return Err(HephaestusError::DispatchFailed {
+            message: format!("{label} workgroup count {groups} exceeds device limit {limit}"),
+        });
+    }
+    Ok(groups)
+}
+
 /// Split a total workgroup count into a 2D `(groups_x, groups_y)` grid fitting
 /// within [`MAX_WORKGROUPS_PER_DIM`] per axis.
 pub(crate) fn workgroups_2d(total_groups: u32) -> Result<(u32, u32)> {

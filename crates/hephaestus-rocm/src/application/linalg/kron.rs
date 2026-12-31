@@ -15,11 +15,12 @@ struct KronKernel<T>(PhantomData<T>);
 
 fn shader_source<T: DialectScalar<HipC>>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 struct MatrixLayout {{
     unsigned int shape[2];
     int strides[2];
     unsigned int offset;
+    unsigned int _pad[3];
 }};
 
 extern "C" __global__ void kron_kernel(
@@ -59,6 +60,7 @@ extern "C" __global__ void kron_kernel(
     out[out_offset] = a[a_offset] * b[b_offset];
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
     )
 }
@@ -106,6 +108,14 @@ pub fn kron_into<T>(
 where
     T: DialectScalar<HipC> + Pod,
 {
+    if !lhs.buffer.belongs_to(device)
+        || !rhs.buffer.belongs_to(device)
+        || !out.buffer.belongs_to(device)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "Kronecker operands must belong to the dispatch device".to_string(),
+        });
+    }
     let expected_shape = output_shape(lhs.layout, rhs.layout)?;
     if out.layout.shape() != expected_shape {
         return Err(HephaestusError::DispatchFailed {
@@ -236,5 +246,17 @@ mod tests {
         assert!(source.contains("a_layout.strides[0]"));
         assert!(source.contains("out_layout.strides[1]"));
         assert!(source.contains("out[out_offset] = a[a_offset] * b[b_offset]"));
+        assert!(source.contains("unsigned int _pad[3];"));
+    }
+
+    #[test]
+    fn shader_includes_hip_prelude_for_scalar_dialect() {
+        let source = shader_source::<f32>();
+        assert!(
+            source.starts_with(
+                <f32 as hephaestus_core::DialectScalar<hephaestus_core::HipC>>::PRELUDE
+            )
+        );
+        assert!(source.contains("unsigned int _pad[3];"));
     }
 }

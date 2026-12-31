@@ -58,7 +58,7 @@ struct TopKKernel;
 fn topk_shader<T: DialectScalar<Wgsl>>(width: BlockWidth, axis: usize) -> String {
     let other = 1 - axis;
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> tmeta: TopKMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out_vals: array<{ty}>;
@@ -127,6 +127,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }}
 "#,
         meta = WGSL_TOPK_META,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         wg = width.get(),
         axis = axis,
