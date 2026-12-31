@@ -306,6 +306,23 @@ pub(crate) fn qr_r_buffer_contract_at_shape(
     }
 }
 
+// Test-only phase traces preserve both QR routes and the asynchronous boundary.
+#[cfg(feature = "decomposition")]
+fn qr_phase_begin(m: usize, n: usize, phase: &str) -> std::time::Instant {
+    super::super::contract_trace::contract_progress(format_args!(
+        "wgpu-contract qr-q {m}x{n} begin {phase}"
+    ));
+    std::time::Instant::now()
+}
+
+#[cfg(feature = "decomposition")]
+fn qr_phase_end(m: usize, n: usize, phase: &str, start: std::time::Instant) {
+    super::super::contract_trace::contract_progress(format_args!(
+        "wgpu-contract qr-q {m}x{n} end {phase} elapsed_ms={}",
+        start.elapsed().as_millis()
+    ));
+}
+
 #[cfg(feature = "decomposition")]
 pub(crate) fn qr_accumulated_q_contract_at_shape(
     device: &hephaestus_wgpu::WgpuDevice,
@@ -334,6 +351,7 @@ pub(crate) fn qr_accumulated_q_contract_at_shape(
     }
     let matrix = device.upload(&matrix_host).unwrap();
     let layout = Layout::c_contiguous([m, n]).unwrap();
+    let start = qr_phase_begin(m, n, "factor");
     let decomp = qr_decompose_blocked(
         device,
         StridedOperand {
@@ -343,11 +361,20 @@ pub(crate) fn qr_accumulated_q_contract_at_shape(
     )
     .unwrap();
 
+    qr_phase_end(m, n, "factor", start);
+    let start = qr_phase_begin(m, n, "submit-q");
     let q_buffer = decomp.accumulate_q(device).unwrap();
+    qr_phase_end(m, n, "submit-q", start);
     let mut q_gpu = vec![0.0f32; m * m];
+    // Asynchronous submission: this download includes outstanding device
+    // work and transfer. Do not insert a new synchronization.
+    let start = qr_phase_begin(m, n, "wait-and-download-q");
     device.download(&q_buffer, &mut q_gpu).unwrap();
+    qr_phase_end(m, n, "wait-and-download-q", start);
 
+    let start = qr_phase_begin(m, n, "host-q");
     let q_host_array = decomp.inner().q();
+    qr_phase_end(m, n, "host-q", start);
     assert_eq!(q_host_array.shape(), [m, m]);
     let q_host = leto::Storage::as_slice(q_host_array.storage());
 
@@ -360,6 +387,7 @@ pub(crate) fn qr_accumulated_q_contract_at_shape(
     // Q's columns are unit-norm, so the ‖v‖₂‖q‖₂ factors are O(1). The tree
     // reduction's own bound is the smaller of the two (depth log₂256 + m/256
     // against the host's m), so the sum of both bounds covers their difference.
+    let start = qr_phase_begin(m, n, "compare-q");
     let tolerance = 2.0 * (m * n.min(m)) as f32 * f32::EPSILON;
     for row in 0..m {
         for col in 0..m {
@@ -373,6 +401,8 @@ pub(crate) fn qr_accumulated_q_contract_at_shape(
             );
         }
     }
+
+    qr_phase_end(m, n, "compare-q", start);
 
     // Orthogonality (QᵀQ against I, order-independent) lives in the
     // `qr::tests::blocked_schedule_accumulates_orthogonal_q` unit test, which
