@@ -135,7 +135,7 @@ fn ensure_f16<T: 'static>(device: &WgpuDevice, op: &str) -> Result<()> {
 }
 
 fn check_storage_count(device: &WgpuDevice, need: u32, label: &str) -> Result<()> {
-    let limit = device.limits().max_storage_buffers_per_shader_stage;
+    let limit = device.cached_limits().max_storage_buffers_per_shader_stage;
     if limit < need {
         return Err(HephaestusError::Unsupported {
             message: format!("{label} requires {need} storage buffers per stage, limit is {limit}"),
@@ -413,7 +413,7 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         cacheable,
                     );
                     let wy = to_u32(max_rows, "gather wy")?;
-                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
                     if wy > max_wg {
                         return Err(HephaestusError::DispatchFailed {
                             message: format!("gather_rows wy ({wy}) exceeds limit ({max_wg})"),
@@ -592,7 +592,7 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                         cacheable,
                     );
                     let wy = to_u32(max_rows, "scatter wy")?;
-                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
                     if wy > max_wg {
                         return Err(HephaestusError::DispatchFailed {
                             message: format!("scatter_add_weighted_scaled_rows wy ({wy}) exceeds limit ({max_wg})"),
@@ -676,7 +676,7 @@ macro_rules! impl_wgpu_sparse_depth_loop {
                     };
                     let wx = to_u32(cfg.n_q, "fd n_q")?;
                     let wz = to_u32(max_rows, "fd max_rows")?;
-                    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+                    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
                     if wx > max_wg || wz > max_wg {
                         return Err(HephaestusError::DispatchFailed {
                             message: format!(

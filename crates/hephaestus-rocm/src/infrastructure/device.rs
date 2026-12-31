@@ -111,7 +111,7 @@ pub struct RocmDevice {
     pub(super) features: RocmDeviceFeatures,
     topology: Arc<themis::GpuTopology>,
     device_info: Arc<DeviceInfo>,
-    pub(crate) pipeline_cache: crate::application::pipeline::PipelineCache,
+    pub(crate) pipeline_cache: std::sync::Arc<crate::application::pipeline::PipelineCache>,
 }
 
 impl core::fmt::Debug for RocmDevice {

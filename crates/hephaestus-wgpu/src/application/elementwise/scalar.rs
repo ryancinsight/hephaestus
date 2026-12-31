@@ -62,11 +62,7 @@ where
     let groups = workgroups(out.len, width)?;
 
     let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
-    let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
-
-    device
-        .queue()
-        .write_buffer(&scalar_buffer, 0, &scalar_bytes);
+    let scalar_binding = device.stage_uniform(&scalar_bytes)?;
 
     let key = (
         std::any::TypeId::of::<ScalarOpWrapper<Op>>(),
@@ -89,7 +85,7 @@ where
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: scalar_buffer.as_entire_binding(),
+                    resource: scalar_binding.as_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -97,7 +93,8 @@ where
                 },
             ],
         });
-    device.submit_pass_or_batch("hephaestus-scalar", [scalar_buffer], |pass| {
+    let retained = scalar_binding.into_retained();
+    device.submit_pass_or_batch_retained("hephaestus-scalar", retained, |pass| {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(groups, 1, 1);

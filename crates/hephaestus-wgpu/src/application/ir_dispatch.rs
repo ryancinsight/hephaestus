@@ -195,7 +195,7 @@ impl WgpuIrPipeline {
         if workgroups.contains(&0) {
             return Ok(());
         }
-        let max_wg = device.limits().max_compute_workgroups_per_dimension;
+        let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
         if workgroups.iter().any(|&w| w > max_wg) {
             return Err(HephaestusError::DispatchFailed {
                 message: format!(
@@ -301,7 +301,7 @@ impl WgpuIrPipeline {
         if workgroups.contains(&0) {
             return Ok(());
         }
-        let max_wg = device.limits().max_compute_workgroups_per_dimension;
+        let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
         if workgroups.iter().any(|&w| w > max_wg) {
             return Err(HephaestusError::DispatchFailed {
                 message: format!(

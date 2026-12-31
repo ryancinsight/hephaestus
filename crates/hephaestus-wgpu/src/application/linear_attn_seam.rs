@@ -141,7 +141,7 @@ fn dispatch_invert_unit_lower_tri<T: DialectScalar<Wgsl> + Pod>(
     let batch_u32 = to_u32(batch, "invert_unit_lower_tri batch")?;
     let n_u32 = to_u32(n, "invert_unit_lower_tri n")?;
     let (grid_x, grid_y) = workgroups_2d(batch_u32)?;
-    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
     if grid_x > max_wg || grid_y > max_wg {
         return Err(HephaestusError::InvalidConfiguration {
             message: format!(

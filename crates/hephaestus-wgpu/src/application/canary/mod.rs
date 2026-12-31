@@ -42,9 +42,11 @@ mod verdict;
 
 pub use probe::{PrecisionGrade, PrecisionReport, probe_exp_routine, probe_precision};
 pub(crate) use scan::require_template_safe;
+pub(crate) use scan::token_width;
 #[cfg(test)]
-pub(crate) use scan::{RESTRICTED_TOKENS, calls, token_width};
+pub(crate) use scan::{RESTRICTED_TOKENS, calls};
 pub use scan::{require_expr_safe, scan_builtins};
+pub(crate) use verdict::restricted_width_undefined;
 pub use verdict::{
     BuiltinVerdict, CanaryWidth, MathBuiltin, builtin_verdict, require_builtin, width_of,
 };

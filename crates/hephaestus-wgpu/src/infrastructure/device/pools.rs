@@ -159,7 +159,7 @@ impl WgpuDevice {
     pub fn allocate_uninitialized_slab<T: Pod>(&self, len: usize) -> Result<WgpuBuffer<T>> {
         validate_buffer_size::<T>(len)?;
         let padded_bytes = self.storage_size::<T>(len)?;
-        let max_buf = self.device.limits().max_buffer_size;
+        let max_buf = self.cached_limits().max_buffer_size;
         let buffer = match size_class_bytes(padded_bytes) {
             Some((class_index, slab_bytes)) if slab_bytes <= max_buf => {
                 if let Some(reused) = self.storage_pool.take(class_index) {

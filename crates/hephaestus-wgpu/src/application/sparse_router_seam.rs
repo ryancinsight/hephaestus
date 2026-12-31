@@ -373,7 +373,7 @@ fn build_meta(
 
 fn check_grid(device: &WgpuDevice, rows: usize, op: &str) -> Result<u32> {
     let wg_x = to_u32(rows, op)?;
-    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
     if wg_x > max_wg {
         return Err(HephaestusError::DispatchFailed {
             message: format!("{op} grid ({wg_x}, 1, 1) exceeds {max_wg}"),
@@ -388,7 +388,7 @@ fn check_storage_limits(
     sizes: &[u64],
     op: &str,
 ) -> Result<()> {
-    let limits = device.limits();
+    let limits = device.cached_limits();
     if limits.max_storage_buffers_per_shader_stage < required_buffers {
         return Err(HephaestusError::Unsupported {
             message: format!(

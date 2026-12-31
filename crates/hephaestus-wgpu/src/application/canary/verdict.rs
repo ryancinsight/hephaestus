@@ -101,7 +101,7 @@ const fn blocked_cause(builtin: MathBuiltin) -> &'static str {
 /// The backend is read from the live `wgpu::Device`, so a device wrapped
 /// without recorded adapter info is judged like an acquired one.
 pub(crate) fn restricted_width_undefined(device: &WgpuDevice, width: CanaryWidth) -> bool {
-    width == CanaryWidth::F64 && device.inner().adapter_info().backend == wgpu::Backend::Vulkan
+    width == CanaryWidth::F64 && device.backend() == wgpu::Backend::Vulkan
 }
 
 /// Report the verdict for one builtin at one width on this device.

@@ -336,16 +336,27 @@ pub(super) fn prepare<T: WgslAttentionScalar>(
     if elements == 0 {
         return Ok(PreparedAttentionKernel::empty(device));
     }
-    // The softmax stages call `exp`; the composed source is scanned so the
-    // stages without it stay available where `exp` is blocked.
-    let source = shader();
-    canary::require_template_safe::<T>(device, &source, label)?;
-    let pipeline = try_cached_pipeline(
-        device,
-        (kernel, TypeId::of::<T>(), WORKGROUP_WIDTH.get()),
-        label,
-        move || source,
-    )?;
+    // The softmax stages call `exp`; skip formatting the WGSL shader on warm
+    // cache hits when the canary cannot block this scalar width on this backend.
+    let needs_canary = canary::token_width(T::TYPE_TOKEN)
+        .is_some_and(|width| canary::restricted_width_undefined(device, width));
+    let pipeline = if needs_canary {
+        let source = shader();
+        canary::require_template_safe::<T>(device, &source, label)?;
+        try_cached_pipeline(
+            device,
+            (kernel, TypeId::of::<T>(), WORKGROUP_WIDTH.get()),
+            label,
+            move || source,
+        )?
+    } else {
+        try_cached_pipeline(
+            device,
+            (kernel, TypeId::of::<T>(), WORKGROUP_WIDTH.get()),
+            label,
+            shader,
+        )?
+    };
     let metadata_buffer = metadata_buffer(device, metadata)?;
     let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 6]> =
         storage_entries.iter().cloned().collect();

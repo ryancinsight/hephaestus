@@ -113,7 +113,7 @@ fn pick_pipeline<T: DialectScalar<Wgsl>>(
 }
 
 fn check_grid_3d(device: &WgpuDevice, wx: u32, wy: u32, wz: u32, label: &str) -> Result<()> {
-    let max_wg = device.limits().max_compute_workgroups_per_dimension;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension;
     if wx > max_wg || wy > max_wg || wz > max_wg {
         return Err(HephaestusError::DispatchFailed {
             message: format!("{label} grid ({wx}, {wy}, {wz}) exceeds {max_wg}"),
@@ -128,7 +128,7 @@ fn check_storage_limits(
     sizes: &[u64],
     label: &str,
 ) -> Result<()> {
-    let limits = device.limits();
+    let limits = device.cached_limits();
     if limits.max_storage_buffers_per_shader_stage < required_buffers {
         return Err(HephaestusError::Unsupported {
             message: format!(

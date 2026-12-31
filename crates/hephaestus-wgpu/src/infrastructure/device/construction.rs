@@ -24,12 +24,25 @@ impl WgpuDevice {
     #[must_use]
     #[inline]
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
+        let limits = device.limits();
+        let enabled_features = device.features();
+        let backend = device.adapter_info().backend;
+        let min_align = usize::try_from(limits.min_uniform_buffer_offset_alignment).unwrap_or(16);
+        let copy_align = usize::try_from(wgpu::COPY_BUFFER_ALIGNMENT).unwrap_or(4);
+        let uniform_offset_alignment = min_align
+            .max(16)
+            .checked_next_multiple_of(copy_align)
+            .unwrap_or(256);
         Self {
             device,
             queue,
             adapter_info: None,
             adapter_features: None,
             adapter_limits: None,
+            enabled_limits: Arc::new(limits),
+            enabled_features,
+            backend,
+            uniform_offset_alignment,
             topology: None,
             device_info: None,
             pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
@@ -146,6 +159,7 @@ impl WgpuDevice {
 
     pub(super) fn with_adapter_metadata(mut self, adapter: &wgpu::Adapter) -> Self {
         let info = adapter.get_info();
+        self.backend = info.backend;
         self.topology = Some(Arc::new(Self::topology_from_adapter(adapter)));
         self.device_info = Some(Arc::new(Self::device_info_from_adapter_info(&info, 0)));
         self.adapter_info = Some(info);

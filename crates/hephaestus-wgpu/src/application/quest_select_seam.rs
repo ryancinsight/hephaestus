@@ -613,7 +613,7 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
     let middle_avail = recent_start - sink_end;
     let middle_pick = cfg.top_k_blocks.min(middle_avail);
     let d_cap = d_cap_for_head_dim(cfg.d_head);
-    let max_wg = device.limits().max_compute_workgroups_per_dimension as usize;
+    let max_wg = device.cached_limits().max_compute_workgroups_per_dimension as usize;
     let (grid_x, grid_y) = if cfg.per_kv_head {
         (cfg.n_kv, cfg.batch)
     } else {
@@ -655,7 +655,7 @@ pub(crate) fn dispatch_quest_select_blocks<T: DialectScalar<Wgsl> + Pod>(
     let max_scratch = device
         .limits()
         .max_storage_buffer_binding_size
-        .min(device.limits().max_buffer_size);
+        .min(device.cached_limits().max_buffer_size);
     let scores_bytes_opt = cfg
         .batch
         .checked_mul(cfg.n_kv)

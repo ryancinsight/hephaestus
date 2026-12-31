@@ -448,7 +448,7 @@ fn check_mlp_grid_and_bindings(
     op: &str,
 ) -> Result<u32> {
     let wg_x = to_u32(rows, op)?;
-    let limits = device.limits();
+    let limits = device.cached_limits();
     if wg_x > limits.max_compute_workgroups_per_dimension {
         return Err(HephaestusError::DispatchFailed {
             message: format!(
@@ -532,7 +532,7 @@ macro_rules! impl_wgpu_sparse_router_mlp {
                     cfg: SparseRouterMlpConfig,
                 ) -> Result<()> {
                     ensure_f16::<$ty>(device, "sparse_router_mlp_topk")?;
-                    let limit = device.limits().max_storage_buffers_per_shader_stage;
+                    let limit = device.cached_limits().max_storage_buffers_per_shader_stage;
                     if limit < 9 {
                         return Err(HephaestusError::Unsupported {
                             message: format!("sparse_router_mlp_topk needs 9 storage buffers, limit is {limit}"),
@@ -621,7 +621,7 @@ macro_rules! impl_wgpu_sparse_router_mlp {
                     moh_cfg: MohHeadExpandConfig,
                 ) -> Result<()> {
                     ensure_f16::<$ty>(device, "moh_router_mlp_weights")?;
-                    let limit = device.limits().max_storage_buffers_per_shader_stage;
+                    let limit = device.cached_limits().max_storage_buffers_per_shader_stage;
                     if limit < 8 {
                         return Err(HephaestusError::Unsupported {
                             message: format!("moh_router_mlp_weights needs 8 storage buffers, limit is {limit}"),

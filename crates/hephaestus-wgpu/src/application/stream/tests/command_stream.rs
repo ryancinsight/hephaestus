@@ -74,7 +74,7 @@ pub(crate) fn retained_dispatch_checks_limits_and_pads_uniforms() {
     let short = device
         .prepare(&CounterWithParams::<[u8; 2]>(PhantomData))
         .unwrap();
-    let over_limit = device.limits().max_compute_workgroups_per_dimension + 1;
+    let over_limit = device.cached_limits().max_compute_workgroups_per_dimension + 1;
     assert!(matches!(
         device.bind_dispatch(
             &short,
