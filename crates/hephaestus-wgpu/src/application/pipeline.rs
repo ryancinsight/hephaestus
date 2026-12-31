@@ -263,22 +263,26 @@ where
 /// Fetch a collision-safe cached pipeline for a runtime-generated fusion
 /// source while surfacing first-compilation validation.
 ///
-/// All callers for one key share one initialization attempt. The successful
-/// pipeline and validation failure are both memoized, so a first-use race
-/// cannot duplicate compilation or retry a rejected source.
+/// The `source` closure is invoked **only on cache miss**, avoiding WGSL
+/// string formatting and allocation on warm dispatches. All callers for one
+/// key share one initialization attempt; both the compiled pipeline and any
+/// validation failure are memoized inside the device's bounded FIFO cache.
 pub(crate) fn try_cached_fusion_pipeline(
     device: &WgpuDevice,
     key: FusionPipelineKey,
     label: &'static str,
-    source: impl FnOnce() -> String,
+    source: impl FnOnce() -> Result<String>,
 ) -> Result<wgpu::ComputePipeline> {
-    let cell = device
+    let (cell, _hit) = device
         .fusion_pipeline_cache
-        .get_or_insert_with(key, || std::sync::Arc::new(std::sync::OnceLock::new()))
+        .get_or_insert_cell(key)
         .map_err(|error| HephaestusError::DispatchFailed {
-            message: format!("pipeline cache rejected {label}: {error:?}"),
+            message: format!("pipeline cache rejected {label}: {error}"),
         })?;
-    cached_compilation(&cell, || compile_pipeline(device, label, source))
+    cached_compilation(&cell, || {
+        let wgsl = source()?;
+        compile_pipeline(device, label, || wgsl)
+    })
 }
 
 /// Maximum workgroups allowed along a single WebGPU dispatch dimension.

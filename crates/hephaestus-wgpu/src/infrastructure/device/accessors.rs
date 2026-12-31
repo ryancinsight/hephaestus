@@ -65,6 +65,19 @@ impl WgpuDevice {
         self.device.features().contains(Self::wgpu_feature(feature))
     }
 
+    /// Snapshot hit/miss/eviction counters for the bounded runtime-fusion pipeline cache.
+    #[must_use]
+    #[inline]
+    pub fn fusion_pipeline_cache_stats(&self) -> super::FusionPipelineCacheStats {
+        self.fusion_pipeline_cache.stats()
+    }
+
+    /// Clear all cached runtime-fusion compute pipelines on this device.
+    #[inline]
+    pub fn clear_fusion_pipeline_cache(&self) {
+        self.fusion_pipeline_cache.clear();
+    }
+
     /// Return true when subgroups are enabled and the adapter guarantees
     /// fixed 32-lane hardware subgroups (`subgroup_min_size == 32 &&
     /// subgroup_max_size == 32`, or Apple Silicon Metal where hardware SIMD

@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-ir"
-version = "0.1.7"
+version = "0.1.8"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -20,6 +20,9 @@ eunomia = { workspace = true }
 mnemosyne-arena = { workspace = true }
 moirai-sync = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+themis = { workspace = true }
 
 [lints]
 workspace = true

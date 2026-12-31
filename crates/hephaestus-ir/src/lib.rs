@@ -32,21 +32,35 @@
 //! assert!(wgsl.contains("@compute @workgroup_size(64, 1, 1)"));
 //! ```
 
+pub mod adaptive;
 pub mod arena;
 pub mod cache;
 pub mod error;
+pub mod fusion;
 pub mod ir;
 pub mod kernels;
 pub mod scalar;
 pub mod targets;
 pub mod validate;
 
+pub use adaptive::{
+    AdaptiveKernelPlanner, AdaptiveKernelTuner, AdaptiveTunerStats, DEFAULT_TUNER_CAPACITY,
+    FusionPolicy, KernelShapeHint, KernelSpecialization,
+};
 pub use arena::{AlignedTextWriter, EmitWorkspace, IrStringTable, StrRef};
 pub use cache::{
     CompiledArtifact, CompiledCacheStats, CompiledKernelCache, CompiledKernelKey,
     DEFAULT_KERNEL_CACHE_CAPACITY,
 };
 pub use error::{IrError, Result};
+pub use fusion::{
+    ConstF32, ConstI32, ConstScalarF32, ConstU32, ExprAdd, ExprClamp, ExprDiv, ExprFma,
+    ExprGeluTanh, ExprMax, ExprMin, ExprMul, ExprNode, ExprNodeId, ExprRelu, ExprSigmoid,
+    ExprSilu, ExprSquare, ExprSub, ExprUnary, FusedEvalContext, FusedExprGraph, Input, IrExpr,
+    IrExprExt, Literal, ReduceOp, UniformScalar, synthesize_fused_elementwise,
+    synthesize_fused_graph_elementwise, synthesize_fused_graph_map_reduce,
+    synthesize_fused_map_reduce,
+};
 pub use ir::{
     BinaryOp, BindingDecl, BindingId, BindingKind, BufferAccess, BuiltinId, CompareOp,
     ComputeBuilder, ComputeModule, Inst, LogicalOp, SharedDecl, SharedId, UnaryOp, UniformField,
@@ -809,6 +823,37 @@ int main(void) {
         f16_u_b.store_storage_raw(f16_dst, fgid.raw(), s4);
         let f16_u_mod = f16_u_b.build().unwrap();
 
+        let fused_elem = synthesize_fused_elementwise(
+            "fused_fma_silu_u4",
+            Input::<0, f32>::new()
+                .fma(UniformScalar::<0, f32>::new(), Input::<1, f32>::new())
+                .add(UniformScalar::<1, f32>::new())
+                .silu(),
+            2,
+            2,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 4,
+                fusion_policy: FusionPolicy::Aggressive,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+        let fused_mr = synthesize_fused_map_reduce(
+            "fused_sqdiff_sum",
+            Input::<0, f32>::new().sub(Input::<1, f32>::new()).square(),
+            ReduceOp::Sum,
+            2,
+            0,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 2,
+                fusion_policy: FusionPolicy::Aggressive,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+
         let kernels = [
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
@@ -817,6 +862,8 @@ int main(void) {
             edge_mod,
             vec_u_mod,
             f16_u_mod,
+            fused_elem,
+            fused_mr,
         ];
         let mut ws = EmitWorkspace::new();
         for kernel in &kernels {
@@ -1361,6 +1408,37 @@ int main(void) {
         kw_b.store_storage(kw_dst, lid, ssum);
         let kw_mod = kw_b.build().unwrap();
 
+        let fused_elem = synthesize_fused_elementwise(
+            "fused_fma_silu_u4",
+            Input::<0, f32>::new()
+                .fma(UniformScalar::<0, f32>::new(), Input::<1, f32>::new())
+                .add(UniformScalar::<1, f32>::new())
+                .silu(),
+            2,
+            2,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 4,
+                fusion_policy: FusionPolicy::Aggressive,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+        let fused_mr = synthesize_fused_map_reduce(
+            "fused_sqdiff_sum",
+            Input::<0, f32>::new().sub(Input::<1, f32>::new()).square(),
+            ReduceOp::Sum,
+            2,
+            0,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 2,
+                fusion_policy: FusionPolicy::Aggressive,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+
         vec![
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
@@ -1373,6 +1451,8 @@ int main(void) {
             vec_mod,
             f16_mod,
             kw_mod,
+            fused_elem,
+            fused_mr,
         ]
     }
 

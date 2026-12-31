@@ -162,9 +162,12 @@ pub use application::window::{
 pub use hephaestus_ir as ir;
 pub use wgpu;
 
+pub use application::adaptive_ir::WgpuAdaptiveIrExecutor;
 pub use infrastructure::bind_group_cache::BindGroupCacheStats;
 pub use infrastructure::buffer::WgpuBuffer;
-pub use infrastructure::device::{BatchGuard, WgpuDevice};
+pub use infrastructure::device::{
+    BatchGuard, DEFAULT_FUSION_PIPELINE_CACHE_CAPACITY, FusionPipelineCacheStats, WgpuDevice,
+};
 pub use infrastructure::executor::MoiraiDispatchExecutor;
 pub use infrastructure::storage_pool::StoragePoolStats;
 

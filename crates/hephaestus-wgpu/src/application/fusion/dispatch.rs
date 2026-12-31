@@ -9,6 +9,7 @@ use hephaestus_core::{
     FusedReduction, FusedReductionOps, FusionScalar, HephaestusError, MAX_FUSION_RANK, Result,
     Wgsl,
 };
+use smallvec::SmallVec;
 
 use crate::application::bindings::BindGroupEntries;
 use crate::application::canary;
@@ -124,7 +125,7 @@ fn validate_common<T>(
 fn metadata_for_elementwise<T>(
     inputs: &[DynamicStridedView<'_, WgpuBuffer<T>>],
     output: DynamicStridedView<'_, WgpuBuffer<T>>,
-) -> Result<Vec<FusionLayoutInfo>> {
+) -> Result<SmallVec<[FusionLayoutInfo; 8]>> {
     let output_len =
         output
             .layout
@@ -132,7 +133,7 @@ fn metadata_for_elementwise<T>(
             .map_err(|error| HephaestusError::DispatchFailed {
                 message: format!("fusion output layout rejected: {error}"),
             })?;
-    let mut metadata = Vec::with_capacity(inputs.len() + 1);
+    let mut metadata: SmallVec<[FusionLayoutInfo; 8]> = SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted = input
             .layout
@@ -149,7 +150,7 @@ fn metadata_for_elementwise<T>(
     }
     metadata.push(FusionLayoutInfo::from_layout(output.layout, Some((0, 1)))?);
     debug_assert_eq!(
-        metadata.last().map(|info| info.length),
+        metadata.last().map(|info: &FusionLayoutInfo| info.length),
         Some(u32::try_from(output_len).expect("invariant: metadata conversion validated length"))
     );
     Ok(metadata)
@@ -188,7 +189,7 @@ fn reduction_metadata<T>(
     inputs: &[DynamicStridedView<'_, WgpuBuffer<T>>],
     output: DynamicStridedView<'_, WgpuBuffer<T>>,
     axis: usize,
-) -> Result<(Vec<FusionLayoutInfo>, usize)>
+) -> Result<(SmallVec<[FusionLayoutInfo; 8]>, usize)>
 where
     T: Pod,
 {
@@ -229,7 +230,7 @@ where
         }
     }
     let axis_length = shape[axis];
-    let mut metadata = Vec::with_capacity(inputs.len() + 1);
+    let mut metadata = SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted =
             input
@@ -273,7 +274,6 @@ where
     if output_len == 0 {
         return Ok(());
     }
-    let source_key = Arc::<str>::from(spec.expression);
     let key = FusionPipelineKey {
         family: spec.family,
         scalar: TypeId::of::<T>(),
@@ -287,10 +287,9 @@ where
                 message: "fusion input count exceeds u32 range".to_string(),
             }
         })?,
-        expression: source_key,
+        expression: Arc::<str>::from(spec.expression),
     };
-    let shader_source = source()?;
-    let pipeline = try_cached_fusion_pipeline(device, key, spec.label, || shader_source)?;
+    let pipeline = try_cached_fusion_pipeline(device, key, spec.label, source)?;
     let metadata_buffer = device.upload(metadata)?;
     let output_binding =
         u32::try_from(input_buffers.len()).map_err(|_| HephaestusError::InvalidConfiguration {
@@ -346,21 +345,22 @@ where
     validate_expression_source(&expression_source)?;
     validate_common(device, inputs, output)?;
     let metadata = metadata_for_elementwise(inputs, output)?;
-    let source_expression = expression_source.into_owned();
-    canary::require_template_safe::<T>(device, &source_expression, "fused elementwise")?;
-    let pipeline_expression = source_expression.clone();
-    let input_buffers = inputs.iter().map(|input| input.buffer).collect::<Vec<_>>();
+    canary::require_template_safe::<T>(device, &expression_source, "fused elementwise")?;
+    let input_count = inputs.len();
+    let input_buffers: SmallVec<[&WgpuBuffer<T>; 8]> =
+        inputs.iter().map(|input| input.buffer).collect();
+    let expr_ref = expression_source.as_ref();
     submit(
         device,
         &input_buffers,
         output,
         &metadata,
         FusionKernelSpec {
-            expression: &pipeline_expression,
+            expression: expr_ref,
             family: TypeId::of::<FusedElementwiseKernel>(),
             label: "hephaestus-fused-elementwise",
         },
-        move || Ok(elementwise_source::<T>(inputs.len(), &source_expression)),
+        || Ok(elementwise_source::<T>(input_count, expr_ref)),
     )
 }
 
@@ -389,11 +389,11 @@ where
             message: format!("fused {reduction:?} reduction does not define an empty axis"),
         });
     }
-    let source_expression = expression_source.into_owned();
-    canary::require_template_safe::<T>(device, &source_expression, "fused reduction")?;
-    let pipeline_expression = format!("{reduction:?}:{source_expression}");
-    let shader_expression = source_expression.clone();
-    let mut empty_input_buffers = Vec::with_capacity(inputs.len());
+    canary::require_template_safe::<T>(device, &expression_source, "fused reduction")?;
+    let pipeline_expression = format!("{reduction:?}:{expression_source}");
+    let input_count = inputs.len();
+    let mut empty_input_buffers: SmallVec<[Option<WgpuBuffer<T>>; 8]> =
+        SmallVec::with_capacity(input_count);
     for input in inputs {
         empty_input_buffers.push(
             (input.buffer.len() == 0)
@@ -401,11 +401,12 @@ where
                 .transpose()?,
         );
     }
-    let input_buffers = inputs
+    let input_buffers: SmallVec<[&WgpuBuffer<T>; 8]> = inputs
         .iter()
         .zip(&empty_input_buffers)
         .map(|(input, replacement)| replacement.as_ref().map_or(input.buffer, |buffer| buffer))
-        .collect::<Vec<_>>();
+        .collect();
+    let expr_ref = expression_source.as_ref();
     submit(
         device,
         &input_buffers,
@@ -416,7 +417,7 @@ where
             family: TypeId::of::<FusedReductionKernel>(),
             label: "hephaestus-fused-reduction",
         },
-        move || reduction_source::<T>(inputs.len(), &shader_expression, reduction),
+        || reduction_source::<T>(input_count, expr_ref, reduction),
     )
 }
 
