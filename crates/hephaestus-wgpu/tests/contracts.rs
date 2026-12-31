@@ -4,13 +4,13 @@
 //! as one suite so process-local device caches remain reusable without reducing
 //! the value-semantic oracle set.
 
-use std::{
-    fmt,
-    io::{self, Write},
-    time::Instant,
-};
+use std::time::Instant;
 
 use hephaestus_wgpu::{HephaestusError, WgpuDevice};
+
+#[path = "contract_trace.rs"]
+mod contract_trace;
+use contract_trace::{contract_progress, report_unavailable_adapter, run_contract_cases};
 
 #[path = "device_features.rs"]
 mod device_features;
@@ -42,11 +42,7 @@ fn device_or_skip() -> Option<WgpuDevice> {
                     Some(device)
                 }
                 Err(error @ HephaestusError::AdapterUnavailable { .. }) => {
-                    if require_metal || std::env::var_os("HEPHAESTUS_WGPU_REQUIRE_DEVICE").is_some()
-                    {
-                        panic!("WGPU adapter required, but acquisition failed: {error}");
-                    }
-                    eprintln!("skipping WGPU integration contracts: adapter unavailable");
+                    report_unavailable_adapter(&error, require_metal);
                     None
                 }
                 Err(error) => panic!("WGPU integration contracts require a provider: {error}"),
@@ -244,14 +240,6 @@ mod contract_case_registry;
 
 use contract_case_registry::{CONTRACT_CASES, EXPECTED_CONTRACT_CASES};
 
-// Write to the process stderr (not libtest's thread-local capture), so nextest
-// retains completed lines even if it terminates this test before it returns.
-fn contract_progress(args: fmt::Arguments<'_>) {
-    let mut stderr = io::stderr().lock();
-    writeln!(stderr, "{args}").expect("write WGPU contract progress");
-    stderr.flush().expect("flush WGPU contract progress");
-}
-
 #[test]
 fn integration_contract_cases_share_process_devices() {
     contract_progress(format_args!("wgpu-contract device begin"));
@@ -270,29 +258,5 @@ fn integration_contract_cases_share_process_devices() {
         "the consolidated integration contract must retain every migrated case"
     );
 
-    let failures = CONTRACT_CASES
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (name, case))| {
-            let ordinal = index + 1;
-            contract_progress(format_args!(
-                "wgpu-contract {ordinal}/{} begin {name}",
-                CONTRACT_CASES.len()
-            ));
-            let start = Instant::now();
-            let failed = std::panic::catch_unwind(case).is_err();
-            contract_progress(format_args!(
-                "wgpu-contract {ordinal}/{} end {name} elapsed_ms={} failed={failed}",
-                CONTRACT_CASES.len(),
-                start.elapsed().as_millis()
-            ));
-            failed.then_some(*name)
-        })
-        .collect::<Vec<_>>();
-
-    assert!(
-        failures.is_empty(),
-        "integration contract cases failed: {}",
-        failures.join(", ")
-    );
+    run_contract_cases(CONTRACT_CASES);
 }
