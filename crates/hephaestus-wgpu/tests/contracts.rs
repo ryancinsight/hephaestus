@@ -4,6 +4,12 @@
 //! as one suite so process-local device caches remain reusable without reducing
 //! the value-semantic oracle set.
 
+use std::{
+    fmt,
+    io::{self, Write},
+    time::Instant,
+};
+
 use hephaestus_wgpu::{HephaestusError, WgpuDevice};
 
 #[path = "device_features.rs"]
@@ -238,11 +244,26 @@ mod contract_case_registry;
 
 use contract_case_registry::{CONTRACT_CASES, EXPECTED_CONTRACT_CASES};
 
+// Write to the process stderr (not libtest's thread-local capture), so nextest
+// retains completed lines even if it terminates this test before it returns.
+fn contract_progress(args: fmt::Arguments<'_>) {
+    let mut stderr = io::stderr().lock();
+    writeln!(stderr, "{args}").expect("write WGPU contract progress");
+    stderr.flush().expect("flush WGPU contract progress");
+}
+
 #[test]
 fn integration_contract_cases_share_process_devices() {
+    contract_progress(format_args!("wgpu-contract device begin"));
+    let acquisition_start = Instant::now();
     // Cache setup failure before case-level panic aggregation so a required
     // adapter failure is reported once rather than retried by every GPU case.
-    let _cached_device = device_or_skip();
+    let cached_device = device_or_skip();
+    contract_progress(format_args!(
+        "wgpu-contract device end elapsed_ms={} adapter={:?}",
+        acquisition_start.elapsed().as_millis(),
+        cached_device.as_ref().and_then(WgpuDevice::adapter_info)
+    ));
     assert_eq!(
         CONTRACT_CASES.len(),
         EXPECTED_CONTRACT_CASES,
@@ -251,7 +272,22 @@ fn integration_contract_cases_share_process_devices() {
 
     let failures = CONTRACT_CASES
         .iter()
-        .filter_map(|(name, case)| std::panic::catch_unwind(case).is_err().then_some(*name))
+        .enumerate()
+        .filter_map(|(index, (name, case))| {
+            let ordinal = index + 1;
+            contract_progress(format_args!(
+                "wgpu-contract {ordinal}/{} begin {name}",
+                CONTRACT_CASES.len()
+            ));
+            let start = Instant::now();
+            let failed = std::panic::catch_unwind(case).is_err();
+            contract_progress(format_args!(
+                "wgpu-contract {ordinal}/{} end {name} elapsed_ms={} failed={failed}",
+                CONTRACT_CASES.len(),
+                start.elapsed().as_millis()
+            ));
+            failed.then_some(*name)
+        })
         .collect::<Vec<_>>();
 
     assert!(
