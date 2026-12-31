@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.51.14] - 2026-12-31
+
+`hephaestus-ir` 0.1.9, `hephaestus-wgpu` 0.51.14, `hephaestus-metal` 0.51.14.
+
+### Fixed
+
+- [patch] ir (`fusion.rs`, `lib.rs`, #707): use exact IEEE `±inf` identities for floating-point `ReduceOp::Max`/`ReduceOp::Min` (`f32`, `f64`, and `f16` cast of `±inf`) instead of finite `±MIN`/`±MAX` (`±65504`), verified across `spirv-val`, `ptxas`, `dxc.exe`, and Apple `Metal.framework`; clamp `emit_gelu_tanh` argument to `[-15.0, 15.0]` before `tanh` to prevent `x^3` overflow to `NaN` on fast-math drivers; eliminate unreachable dead DAG nodes in `FusedExprGraph::emit_dag` and canonicalize `FusedExprGraph::fingerprint` over dense live-only node IDs; add `FusedExprGraph::strict_ieee()` preserving unfused rounding and `-0.0` sign bits; validate `required_inputs`/`required_params` in all four `synthesize_fused_*` entry points.
+- [patch] wgpu (`application/adaptive_ir.rs`, `tests/adaptive_ir_fusion.rs`, #707): validate `params_extra.len()` is a multiple of scalar byte size and mirror `ComputeBuilder::uniform_buffer` std140/WGSL alignment (`f64` at offset `8`, `f16` stepping by `4`) in `WgpuAdaptiveIrExecutor::upload_params<T>`; replace the constant-input benchmark test with non-uniform mixed-sign `n = 65_537` parity checks (`220 µs` fused vs `384 µs` unfused 3-pass, `1.75×` speedup, `max_vs_unfused = 1.907e-6`, `max_vs_cpu = 1.570e-6`, output range `15.276`), plus live GPU coverage across every tuner candidate, non-power-of-two tails `[1..4099]`, all-negative and `±inf` reductions, `gelu_tanh(±1e20)`, `dispatch_batched`, `WgpuVectorOps::<f32>`, and error rejections.
+
 ## [0.51.13] - 2026-12-31
 
 `hephaestus-ir` 0.1.8, `hephaestus-wgpu` 0.51.13, `hephaestus-metal` 0.51.13.
