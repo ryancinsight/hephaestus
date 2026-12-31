@@ -385,3 +385,249 @@ fn adaptive_tuner_converges_and_forwards_moirai_telemetry() {
     assert_eq!(stats.entries, 2);
     assert!(stats.evictions >= 1);
 }
+
+#[test]
+fn dead_nodes_are_eliminated_and_fingerprint_is_invariant() {
+    let spec = KernelSpecialization {
+        workgroup_size: WorkgroupSize::new_1d(64),
+        elements_per_thread: 2,
+        fusion_policy: FusionPolicy::Aggressive,
+        shared_mem_budget_bytes: 16 * 1024,
+    };
+
+    // Build a graph containing unreachable dead nodes referencing out-of-range Input(99).
+    let mut dirty = FusedExprGraph::<f32>::new();
+    let _dead_in = dirty.input(99);
+    let _dead_mul = dirty.binary(BinaryOp::Mul, _dead_in, _dead_in);
+    let a = dirty.input(0);
+    let b = dirty.input(1);
+    let c = dirty.input(2);
+    let ab = dirty.binary(BinaryOp::Mul, a, b);
+    let root_dirty = dirty.binary(BinaryOp::Add, ab, c);
+    assert_eq!(dirty.fma_contractions(), 1);
+    assert_eq!(dirty.required_inputs_and_params(root_dirty), (3, 0));
+
+    // Build an equivalent clean graph with no dead nodes.
+    let mut clean = FusedExprGraph::<f32>::new();
+    let ca = clean.input(0);
+    let cb = clean.input(1);
+    let cc = clean.input(2);
+    let cab = clean.binary(BinaryOp::Mul, ca, cb);
+    let root_clean = clean.binary(BinaryOp::Add, cab, cc);
+
+    assert_eq!(
+        dirty.fingerprint(root_dirty),
+        clean.fingerprint(root_clean),
+        "fingerprint must be invariant to unreachable dead nodes"
+    );
+
+    let module = synthesize_fused_graph_elementwise("dead_elim", &dirty, root_dirty, 3, 0, spec)
+        .expect("synthesis succeeds because dead Input(99) is eliminated");
+    let mut ws = EmitWorkspace::new();
+    let wgsl = WgslIrTarget::emit(&module, &mut ws).expect("WGSL");
+    assert!(
+        wgsl.matches("fma(").count() == 2,
+        "expected 2 unrolled contracted fma calls:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("in_99"),
+        "dead input must not be emitted:\n{wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches(" * ").count(),
+        1,
+        "only index stride (_wid.x * 128u) may multiply; dead/contracted mul must not be emitted:\n{wgsl}"
+    );
+}
+
+#[test]
+fn strict_ieee_mode_preserves_unfused_rounding_and_zero_sign() {
+    let mut g = FusedExprGraph::<f32>::strict_ieee();
+    assert!(g.is_strict_ieee());
+    let a = g.input(0);
+    let b = g.input(1);
+    let c = g.input(2);
+    let zero = g.constant(0.0);
+
+    let plus_zero = g.binary(BinaryOp::Add, a, zero);
+    assert_ne!(plus_zero, a, "strict_ieee must not fold x + 0.0");
+    let minus_zero = g.binary(BinaryOp::Sub, plus_zero, zero);
+    assert_ne!(minus_zero, plus_zero, "strict_ieee must not fold x - 0.0");
+    let ab = g.binary(BinaryOp::Mul, minus_zero, b);
+    let root = g.binary(BinaryOp::Add, ab, c);
+
+    assert_eq!(g.fold_hits(), 0);
+    assert_eq!(g.fma_contractions(), 0);
+
+    let spec = KernelSpecialization {
+        workgroup_size: WorkgroupSize::new_1d(64),
+        elements_per_thread: 1,
+        fusion_policy: FusionPolicy::Balanced,
+        shared_mem_budget_bytes: 16 * 1024,
+    };
+    let module = synthesize_fused_graph_elementwise("strict_unfused", &g, root, 3, 0, spec)
+        .expect("strict IEEE synthesis");
+    let mut ws = EmitWorkspace::new();
+    let wgsl = WgslIrTarget::emit(&module, &mut ws).expect("WGSL");
+    assert!(
+        !wgsl.contains("fma("),
+        "strict_ieee must not emit fma:\n{wgsl}"
+    );
+}
+
+#[test]
+fn synthesizers_reject_insufficient_inputs_and_params() {
+    let spec = KernelSpecialization {
+        workgroup_size: WorkgroupSize::new_1d(64),
+        elements_per_thread: 1,
+        fusion_policy: FusionPolicy::Balanced,
+        shared_mem_budget_bytes: 16 * 1024,
+    };
+
+    let expr_in = Input::<0, f32>::new().add(Input::<2, f32>::new());
+    let err = synthesize_fused_elementwise("bad_in", expr_in, 2, 0, spec)
+        .expect_err("expected missing binding error");
+    assert!(
+        matches!(
+            err,
+            hephaestus_ir::IrError::InvalidResourceRef {
+                kind: "binding",
+                handle: 2,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let expr_param = Input::<0, f32>::new().add(UniformScalar::<1, f32>::new());
+    let err = synthesize_fused_elementwise("bad_param", expr_param, 1, 1, spec)
+        .expect_err("expected missing uniform param error");
+    assert!(
+        matches!(
+            err,
+            hephaestus_ir::IrError::InvalidResourceRef {
+                kind: "uniform field",
+                handle: 1,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let err = synthesize_fused_map_reduce("bad_mr_in", expr_in, ReduceOp::Sum, 1, 0, spec)
+        .expect_err("expected missing map-reduce binding error");
+    assert!(matches!(
+        err,
+        hephaestus_ir::IrError::InvalidResourceRef {
+            kind: "binding",
+            handle: 2,
+            ..
+        }
+    ));
+
+    let mut g = FusedExprGraph::<f32>::new();
+    let ga = g.input(0);
+    let gp = g.param(2);
+    let gr = g.binary(BinaryOp::Add, ga, gp);
+    let err = synthesize_fused_graph_elementwise("bad_dag_param", &g, gr, 1, 2, spec)
+        .expect_err("expected missing DAG uniform param error");
+    assert!(matches!(
+        err,
+        hephaestus_ir::IrError::InvalidResourceRef {
+            kind: "uniform field",
+            handle: 2,
+            ..
+        }
+    ));
+
+    let err = synthesize_fused_graph_map_reduce("bad_dag_mr", &g, gr, ReduceOp::Max, 0, 3, spec)
+        .expect_err("expected missing DAG map-reduce binding error");
+    assert!(matches!(
+        err,
+        hephaestus_ir::IrError::InvalidResourceRef {
+            kind: "binding",
+            handle: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn reduce_max_and_min_emit_exact_ieee_infinities_and_pass_spirv_val() {
+    let spec = KernelSpecialization {
+        workgroup_size: WorkgroupSize::new_1d(64),
+        elements_per_thread: 1,
+        fusion_policy: FusionPolicy::Balanced,
+        shared_mem_budget_bytes: 16 * 1024,
+    };
+    let max_mod = synthesize_fused_map_reduce(
+        "ieee_max",
+        Input::<0, f32>::new(),
+        ReduceOp::Max,
+        1,
+        0,
+        spec,
+    )
+    .expect("max");
+    let min_mod = synthesize_fused_map_reduce(
+        "ieee_min",
+        Input::<0, f32>::new(),
+        ReduceOp::Min,
+        1,
+        0,
+        spec,
+    )
+    .expect("min");
+
+    let mut ws = EmitWorkspace::new();
+    let max_wgsl = WgslIrTarget::emit(&max_mod, &mut ws).expect("max WGSL");
+    assert!(
+        max_wgsl.contains("0xff800000"),
+        "expected -inf bitcast in max WGSL:\n{max_wgsl}"
+    );
+    let min_wgsl = WgslIrTarget::emit(&min_mod, &mut ws).expect("min WGSL");
+    assert!(
+        min_wgsl.contains("0x7f800000"),
+        "expected +inf bitcast in min WGSL:\n{min_wgsl}"
+    );
+
+    let max_msl = MslTarget::emit(&max_mod, &mut ws).expect("max MSL");
+    assert!(max_msl.contains("0xff800000"), "MSL:\n{max_msl}");
+    let min_hlsl = HlslTarget::emit(&min_mod, &mut ws).expect("min HLSL");
+    assert!(min_hlsl.contains("0x7f800000"), "HLSL:\n{min_hlsl}");
+    let max_ptx = PtxTarget::emit(&max_mod, &mut ws).expect("max PTX");
+    assert!(max_ptx.contains("0fFF800000"), "PTX:\n{max_ptx}");
+
+    let require = std::env::var("HEPHAESTUS_REQUIRE_SPIRV_VAL").is_ok_and(|v| v == "1");
+    let has_spirv_val = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_spirv_val {
+        assert!(
+            !require,
+            "HEPHAESTUS_REQUIRE_SPIRV_VAL=1 but spirv-val missing"
+        );
+        return;
+    }
+
+    let spv_path =
+        std::env::temp_dir().join(format!("heph_ir_ieee_inf_{}.spv", std::process::id()));
+    for m in [&max_mod, &min_mod] {
+        let words = SpirvTarget::emit(m, &mut ws).expect("SPIR-V");
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&spv_path, &bytes).expect("write spv");
+        let out = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(&spv_path)
+            .output()
+            .expect("run spirv-val");
+        let _ = std::fs::remove_file(&spv_path);
+        assert!(
+            out.status.success(),
+            "spirv-val rejected '{}':\n{}",
+            m.entry_point(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

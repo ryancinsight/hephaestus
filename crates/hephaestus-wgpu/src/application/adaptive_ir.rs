@@ -210,29 +210,74 @@ impl WgpuAdaptiveIrExecutor {
         Ok(pipeline)
     }
 
-    fn upload_params(device: &WgpuDevice, len: usize, params_extra: &[u8]) -> Result<PooledBuffer> {
+    fn param_count<T: IrScalar>(params_extra: &[u8]) -> Result<u16> {
+        let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
+        if scalar_bytes == 0 || !params_extra.len().is_multiple_of(scalar_bytes) {
+            return Err(HephaestusError::InvalidConfiguration {
+                message: format!(
+                    "adaptive IR params byte length {} is not a multiple of {} scalar size {scalar_bytes}",
+                    params_extra.len(),
+                    T::SCALAR_TYPE.wgsl_token()
+                ),
+            });
+        }
+        u16::try_from(params_extra.len() / scalar_bytes).map_err(|_| {
+            HephaestusError::InvalidConfiguration {
+                message: "adaptive IR param count exceeds u16::MAX".to_owned(),
+            }
+        })
+    }
+
+    fn upload_params<T: IrScalar>(
+        device: &WgpuDevice,
+        len: usize,
+        params_extra: &[u8],
+    ) -> Result<PooledBuffer> {
         let len_u32 = u32::try_from(len).map_err(|_| HephaestusError::InvalidConfiguration {
             message: format!("adaptive IR length {len} exceeds u32::MAX"),
         })?;
-        // 4 bytes for `len: u32`, optional padding for 8-byte scalars happens in caller layout;
-        // default fused ABI places scalar params immediately after `len` (padded to 16 bytes).
-        let raw_len = 4_usize.checked_add(params_extra.len()).ok_or_else(|| {
-            HephaestusError::InvalidConfiguration {
-                message: "adaptive IR uniform parameter size overflows usize".to_owned(),
+        let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
+        let num_params = usize::from(Self::param_count::<T>(params_extra)?);
+        // Mirror `ComputeBuilder::uniform_buffer` std140/WGSL field layout:
+        // field 0 is `len: u32` at byte offset 0; each scalar param aligns to
+        // `max(T::SCALAR_TYPE.alignment(), 4)` (e.g. f64 starts at 8, f16 steps by 4).
+        let field_align = (T::SCALAR_TYPE.alignment().max(4)) as usize;
+        let mut total_len = 4_usize;
+        for _ in 0..num_params {
+            let aligned = total_len
+                .checked_add(field_align - 1)
+                .map(|v| v & !(field_align - 1))
+                .ok_or_else(|| HephaestusError::InvalidConfiguration {
+                    message: "adaptive IR uniform parameter size overflows usize".to_owned(),
+                })?;
+            total_len = aligned.checked_add(scalar_bytes).ok_or_else(|| {
+                HephaestusError::InvalidConfiguration {
+                    message: "adaptive IR uniform parameter size overflows usize".to_owned(),
+                }
+            })?;
+        }
+        let padded_len = (total_len.max(16) + 15) & !15;
+
+        let write_layout = |dst: &mut [u8]| {
+            dst[..4].copy_from_slice(&len_u32.to_le_bytes());
+            let mut offset = 4_usize;
+            for idx in 0..num_params {
+                offset = (offset + field_align - 1) & !(field_align - 1);
+                let src_start = idx * scalar_bytes;
+                dst[offset..offset + scalar_bytes]
+                    .copy_from_slice(&params_extra[src_start..src_start + scalar_bytes]);
+                offset += scalar_bytes;
             }
-        })?;
-        let padded_len = (raw_len.max(16) + 15) & !15;
+        };
 
         let buf = device.get_uniform_buffer(padded_len as u64)?;
         if padded_len <= 64 {
             let mut stack = [0_u8; 64];
-            stack[..4].copy_from_slice(&len_u32.to_le_bytes());
-            stack[4..4 + params_extra.len()].copy_from_slice(params_extra);
+            write_layout(&mut stack[..padded_len]);
             device.queue().write_buffer(&buf, 0, &stack[..padded_len]);
         } else {
             let mut heap = vec![0_u8; padded_len];
-            heap[..4].copy_from_slice(&len_u32.to_le_bytes());
-            heap[4..4 + params_extra.len()].copy_from_slice(params_extra);
+            write_layout(&mut heap);
             device.queue().write_buffer(&buf, 0, &heap);
         }
         Ok(buf)
@@ -345,12 +390,7 @@ impl WgpuAdaptiveIrExecutor {
             u16::try_from(inputs.len()).map_err(|_| HephaestusError::InvalidConfiguration {
                 message: "adaptive IR input count exceeds u16::MAX".to_owned(),
             })?;
-        let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
-        let num_params = u16::try_from(params_extra.len() / scalar_bytes.max(1)).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
-                message: "adaptive IR param count exceeds u16::MAX".to_owned(),
-            }
-        })?;
+        let num_params = Self::param_count::<T>(params_extra)?;
         let sig = kernel_signature::<T>(1, expr.fingerprint(), num_inputs, num_params, 0);
         let profile = device_profile_with_limits(device);
         let hint = KernelShapeHint::elementwise(len)
@@ -372,7 +412,7 @@ impl WgpuAdaptiveIrExecutor {
                         "fused elementwise dispatch size {len} overflows u32 workgroups"
                     ),
                 })?;
-        let params_buf = Self::upload_params(device, len, params_extra)?;
+        let params_buf = Self::upload_params::<T>(device, len, params_extra)?;
         self.dispatch_with_feedback(
             device,
             &pipeline,
@@ -416,12 +456,7 @@ impl WgpuAdaptiveIrExecutor {
             u16::try_from(inputs.len()).map_err(|_| HephaestusError::InvalidConfiguration {
                 message: "adaptive IR input count exceeds u16::MAX".to_owned(),
             })?;
-        let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
-        let num_params = u16::try_from(params_extra.len() / scalar_bytes.max(1)).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
-                message: "adaptive IR param count exceeds u16::MAX".to_owned(),
-            }
-        })?;
+        let num_params = Self::param_count::<T>(params_extra)?;
         let sig = kernel_signature::<T>(2, graph.fingerprint(root), num_inputs, num_params, 0);
         let profile = device_profile_with_limits(device);
         let hint = KernelShapeHint::elementwise(len)
@@ -448,7 +483,7 @@ impl WgpuAdaptiveIrExecutor {
                 .ok_or_else(|| HephaestusError::DispatchFailed {
                     message: format!("fused graph dispatch size {len} overflows u32 workgroups"),
                 })?;
-        let params_buf = Self::upload_params(device, len, params_extra)?;
+        let params_buf = Self::upload_params::<T>(device, len, params_extra)?;
         self.dispatch_with_feedback(
             device,
             &pipeline,
@@ -524,12 +559,7 @@ impl WgpuAdaptiveIrExecutor {
             u16::try_from(inputs.len()).map_err(|_| HephaestusError::InvalidConfiguration {
                 message: "adaptive IR input count exceeds u16::MAX".to_owned(),
             })?;
-        let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
-        let num_params = u16::try_from(params_extra.len() / scalar_bytes.max(1)).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
-                message: "adaptive IR param count exceeds u16::MAX".to_owned(),
-            }
-        })?;
+        let num_params = Self::param_count::<T>(params_extra)?;
         let sig = kernel_signature::<T>(3, expr.fingerprint(), num_inputs, num_params, op as u64);
         let profile = device_profile_with_limits(device);
         let hint = KernelShapeHint::map_reduce(len, T::SCALAR_TYPE.byte_size() as u8)
@@ -556,7 +586,7 @@ impl WgpuAdaptiveIrExecutor {
                     message: format!("fused map-reduce synthesis failed: {e}"),
                 })
         })?;
-        let params_buf = Self::upload_params(device, len, params_extra)?;
+        let params_buf = Self::upload_params::<T>(device, len, params_extra)?;
         self.dispatch_with_feedback(
             device,
             &pipeline,

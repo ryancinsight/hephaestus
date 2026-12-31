@@ -119,12 +119,12 @@ fn emit_reduce_identity<T: IrScalar>(b: &mut ComputeBuilder, op: ReduceOp) -> Ty
     let raw = match (T::SCALAR_TYPE, op) {
         (ScalarType::F32, ReduceOp::Sum) => b.const_f32(0.0).raw(),
         (ScalarType::F32, ReduceOp::Product) => b.const_f32(1.0).raw(),
-        (ScalarType::F32, ReduceOp::Max) => b.const_f32(f32::MIN).raw(),
-        (ScalarType::F32, ReduceOp::Min) => b.const_f32(f32::MAX).raw(),
+        (ScalarType::F32, ReduceOp::Max) => b.const_f32(f32::NEG_INFINITY).raw(),
+        (ScalarType::F32, ReduceOp::Min) => b.const_f32(f32::INFINITY).raw(),
         (ScalarType::F64, ReduceOp::Sum) => b.const_f64(0.0).raw(),
         (ScalarType::F64, ReduceOp::Product) => b.const_f64(1.0).raw(),
-        (ScalarType::F64, ReduceOp::Max) => b.const_f64(f64::MIN).raw(),
-        (ScalarType::F64, ReduceOp::Min) => b.const_f64(f64::MAX).raw(),
+        (ScalarType::F64, ReduceOp::Max) => b.const_f64(f64::NEG_INFINITY).raw(),
+        (ScalarType::F64, ReduceOp::Min) => b.const_f64(f64::INFINITY).raw(),
         (ScalarType::F16, ReduceOp::Sum) => {
             let f = b.const_f32(0.0);
             b.cast_raw(f.raw(), ScalarType::F16)
@@ -134,11 +134,11 @@ fn emit_reduce_identity<T: IrScalar>(b: &mut ComputeBuilder, op: ReduceOp) -> Ty
             b.cast_raw(f.raw(), ScalarType::F16)
         }
         (ScalarType::F16, ReduceOp::Max) => {
-            let f = b.const_f32(-65504.0);
+            let f = b.const_f32(f32::NEG_INFINITY);
             b.cast_raw(f.raw(), ScalarType::F16)
         }
         (ScalarType::F16, ReduceOp::Min) => {
-            let f = b.const_f32(65504.0);
+            let f = b.const_f32(f32::INFINITY);
             b.cast_raw(f.raw(), ScalarType::F16)
         }
         (ScalarType::I32, ReduceOp::Sum) => b.const_i32(0).raw(),
@@ -175,16 +175,21 @@ fn emit_silu<T: IrScalar>(b: &mut ComputeBuilder, x: TypedValue<T>) -> TypedValu
 }
 
 fn emit_gelu_tanh<T: IrScalar>(b: &mut ComputeBuilder, x: TypedValue<T>) -> TypedValue<T> {
-    // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    // 0.5 * x * (1 + tanh(clamp(sqrt(2/pi) * (x + 0.044715 * x^3), -15, 15)))
+    // Clamping to [-15, 15] preserves exact f32 tanh saturation (±1.0) while
+    // preventing x^3 overflow -> tanh(±inf) -> NaN on fast-math GPU drivers.
     let half = emit_float_const::<T>(b, 0.5);
     let one = emit_float_const::<T>(b, 1.0);
     let k_sqrt = emit_float_const::<T>(b, 0.797_884_6);
     let k_cubic = emit_float_const::<T>(b, 0.044_715);
+    let neg_15 = emit_float_const::<T>(b, -15.0);
+    let pos_15 = emit_float_const::<T>(b, 15.0);
     let x2 = b.mul(x, x);
     let x3 = b.mul(x2, x);
     let inner = b.fma(k_cubic, x3, x);
     let scaled = b.mul(k_sqrt, inner);
-    let th = b.unary(UnaryOp::Tanh, scaled);
+    let safe_scaled = b.clamp(scaled, neg_15, pos_15);
+    let th = b.unary(UnaryOp::Tanh, safe_scaled);
     let gate = b.add(one, th);
     let hx = b.mul(half, x);
     b.mul(hx, gate)
@@ -199,6 +204,18 @@ pub trait IrExpr<T: IrScalar>: Copy + 'static {
 
     /// Deterministic structural fingerprint used to key caches and autotuners without allocation.
     fn fingerprint(&self) -> u64;
+
+    /// Minimum number of input storage bindings required by this expression (`max(slot + 1)`).
+    #[inline]
+    fn required_inputs(&self) -> u16 {
+        0
+    }
+
+    /// Minimum number of uniform scalar parameters required by this expression (`max(field + 1)`).
+    #[inline]
+    fn required_params(&self) -> u16 {
+        0
+    }
 }
 
 /// Fluent combinator extension trait over [`IrExpr<T>`].
@@ -350,6 +367,11 @@ impl<const SLOT: u16, T: IrScalar> IrExpr<T> for Input<SLOT, T> {
     fn fingerprint(&self) -> u64 {
         fnv_mix(fnv_mix(FNV_OFFSET, 1), SLOT as u64)
     }
+
+    #[inline]
+    fn required_inputs(&self) -> u16 {
+        SLOT.saturating_add(1)
+    }
 }
 
 /// Zero-sized leaf loading uniform scalar parameter `FIELD` (`params` field index `FIELD + 1`).
@@ -377,6 +399,11 @@ impl<const FIELD: u16, T: IrScalar> IrExpr<T> for UniformScalar<FIELD, T> {
     #[inline]
     fn fingerprint(&self) -> u64 {
         fnv_mix(fnv_mix(FNV_OFFSET, 2), FIELD as u64)
+    }
+
+    #[inline]
+    fn required_params(&self) -> u16 {
+        FIELD.saturating_add(1)
     }
 }
 
@@ -489,6 +516,16 @@ macro_rules! impl_binary_expr {
                 let h = fnv_mix(h, self.0.fingerprint());
                 fnv_mix(h, self.1.fingerprint())
             }
+
+            #[inline]
+            fn required_inputs(&self) -> u16 {
+                self.0.required_inputs().max(self.1.required_inputs())
+            }
+
+            #[inline]
+            fn required_params(&self) -> u16 {
+                self.0.required_params().max(self.1.required_params())
+            }
         }
     };
 }
@@ -550,6 +587,16 @@ impl<T: IrScalar, X: IrExpr<T>, const OP: u8> IrExpr<T> for ExprUnary<X, OP> {
         let h = fnv_mix(h, OP as u64);
         fnv_mix(h, self.0.fingerprint())
     }
+
+    #[inline]
+    fn required_inputs(&self) -> u16 {
+        self.0.required_inputs()
+    }
+
+    #[inline]
+    fn required_params(&self) -> u16 {
+        self.0.required_params()
+    }
 }
 
 /// Zero-sized fused multiply-add `fma(a, b, c)` combinator.
@@ -571,6 +618,22 @@ impl<T: IrScalar, A: IrExpr<T>, B: IrExpr<T>, C: IrExpr<T>> IrExpr<T> for ExprFm
         let h = fnv_mix(h, self.0.fingerprint());
         let h = fnv_mix(h, self.1.fingerprint());
         fnv_mix(h, self.2.fingerprint())
+    }
+
+    #[inline]
+    fn required_inputs(&self) -> u16 {
+        self.0
+            .required_inputs()
+            .max(self.1.required_inputs())
+            .max(self.2.required_inputs())
+    }
+
+    #[inline]
+    fn required_params(&self) -> u16 {
+        self.0
+            .required_params()
+            .max(self.1.required_params())
+            .max(self.2.required_params())
     }
 }
 
@@ -594,6 +657,22 @@ impl<T: IrScalar, X: IrExpr<T>, L: IrExpr<T>, H: IrExpr<T>> IrExpr<T> for ExprCl
         let h = fnv_mix(h, self.1.fingerprint());
         fnv_mix(h, self.2.fingerprint())
     }
+
+    #[inline]
+    fn required_inputs(&self) -> u16 {
+        self.0
+            .required_inputs()
+            .max(self.1.required_inputs())
+            .max(self.2.required_inputs())
+    }
+
+    #[inline]
+    fn required_params(&self) -> u16 {
+        self.0
+            .required_params()
+            .max(self.1.required_params())
+            .max(self.2.required_params())
+    }
 }
 
 macro_rules! impl_activation_expr {
@@ -612,6 +691,16 @@ macro_rules! impl_activation_expr {
             #[inline]
             fn fingerprint(&self) -> u64 {
                 fnv_mix(fnv_mix(FNV_OFFSET, $tag), self.0.fingerprint())
+            }
+
+            #[inline]
+            fn required_inputs(&self) -> u16 {
+                self.0.required_inputs()
+            }
+
+            #[inline]
+            fn required_params(&self) -> u16 {
+                self.0.required_params()
             }
         }
     };
@@ -656,6 +745,16 @@ impl<T: IrScalar, X: IrExpr<T>> IrExpr<T> for ExprSquare<X> {
     #[inline]
     fn fingerprint(&self) -> u64 {
         fnv_mix(fnv_mix(FNV_OFFSET, 44), self.0.fingerprint())
+    }
+
+    #[inline]
+    fn required_inputs(&self) -> u16 {
+        self.0.required_inputs()
+    }
+
+    #[inline]
+    fn required_params(&self) -> u16 {
+        self.0.required_params()
     }
 }
 
@@ -766,6 +865,7 @@ pub struct FusedExprGraph<T: IrScalar> {
     fma_contractions: u32,
     cse_hits: u32,
     fold_hits: u32,
+    strict_ieee: bool,
     _marker: PhantomData<T>,
 }
 
@@ -783,12 +883,16 @@ impl<T: IrScalar> core::fmt::Debug for FusedExprGraph<T> {
             .field("fma_contractions", &self.fma_contractions)
             .field("cse_hits", &self.cse_hits)
             .field("fold_hits", &self.fold_hits)
+            .field("strict_ieee", &self.strict_ieee)
             .finish()
     }
 }
 
 impl<T: IrScalar> FusedExprGraph<T> {
     /// Create an empty arena-backed expression DAG without allocating.
+    ///
+    /// Enables hash-consing CSE, algebraic identity folding, and automatic
+    /// `add(mul(a, b), c) -> fma(a, b, c)` contraction for floating-point types.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -796,8 +900,34 @@ impl<T: IrScalar> FusedExprGraph<T> {
             fma_contractions: 0,
             cse_hits: 0,
             fold_hits: 0,
+            strict_ieee: false,
             _marker: PhantomData,
         }
+    }
+
+    /// Create an empty DAG in strict IEEE-754 mode.
+    ///
+    /// Preserves exact hash-consing CSE and integer-exact rewrites while
+    /// disabling float `x + 0.0 -> x` / `x - 0.0 -> x` folding (which can
+    /// alter `-0.0` sign bits) and disabling `add(mul(a, b), c) -> fma`
+    /// contraction when unfused IEEE rounding is required.
+    #[must_use]
+    pub const fn strict_ieee() -> Self {
+        Self {
+            nodes: AlignedVec::dangling(),
+            fma_contractions: 0,
+            cse_hits: 0,
+            fold_hits: 0,
+            strict_ieee: true,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Whether this DAG preserves strict unfused IEEE-754 float semantics.
+    #[inline]
+    #[must_use]
+    pub const fn is_strict_ieee(&self) -> bool {
+        self.strict_ieee
     }
 
     /// Number of unique nodes stored in the DAG after CSE and folding.
@@ -901,19 +1031,21 @@ impl<T: IrScalar> FusedExprGraph<T> {
         self.intern(ExprNode::Unary(op, src))
     }
 
-    /// Add a binary operation node with automatic identity folding and FMA contraction.
+    /// Add a binary operation node with automatic identity folding and FMA contraction
+    /// (unless [`Self::strict_ieee`] mode disables non-IEEE-exact float rewrites).
     pub fn binary(&mut self, op: BinaryOp, lhs: ExprNodeId, rhs: ExprNodeId) -> ExprNodeId {
+        let allow_float_rewrite = !self.strict_ieee || !T::SCALAR_TYPE.is_float();
         match op {
             BinaryOp::Add => {
-                if self.is_zero_const(rhs) {
+                if allow_float_rewrite && self.is_zero_const(rhs) {
                     self.fold_hits = self.fold_hits.saturating_add(1);
                     return lhs;
                 }
-                if self.is_zero_const(lhs) {
+                if allow_float_rewrite && self.is_zero_const(lhs) {
                     self.fold_hits = self.fold_hits.saturating_add(1);
                     return rhs;
                 }
-                if T::SCALAR_TYPE.is_float() {
+                if !self.strict_ieee && T::SCALAR_TYPE.is_float() {
                     if let Some(ExprNode::Binary(BinaryOp::Mul, a, b)) = self.node_at(lhs) {
                         self.fma_contractions = self.fma_contractions.saturating_add(1);
                         return self.intern(ExprNode::Fma(a, b, rhs));
@@ -925,7 +1057,7 @@ impl<T: IrScalar> FusedExprGraph<T> {
                 }
             }
             BinaryOp::Sub => {
-                if self.is_zero_const(rhs) {
+                if allow_float_rewrite && self.is_zero_const(rhs) {
                     self.fold_hits = self.fold_hits.saturating_add(1);
                     return lhs;
                 }
@@ -975,14 +1107,112 @@ impl<T: IrScalar> FusedExprGraph<T> {
         self.intern(ExprNode::GeluTanh(x))
     }
 
-    /// Deterministic structural fingerprint of the subgraph rooted at `root`.
+    fn live_nodes(&self, root: ExprNodeId) -> Vec<bool> {
+        let nodes = self.nodes.as_slice();
+        let count = (root.0 as usize) + 1;
+        let bound = count.min(nodes.len());
+        let mut live = vec![false; bound];
+        if bound == 0 {
+            return live;
+        }
+        live[bound - 1] = true;
+        for i in (0..bound).rev() {
+            if !live[i] {
+                continue;
+            }
+            match ExprNode::unpack(nodes[i]) {
+                ExprNode::Input(_) | ExprNode::Param(_) | ExprNode::ConstBits(_) => {}
+                ExprNode::Unary(_, x)
+                | ExprNode::Relu(x)
+                | ExprNode::Sigmoid(x)
+                | ExprNode::Silu(x)
+                | ExprNode::GeluTanh(x) => {
+                    if (x.0 as usize) < bound {
+                        live[x.0 as usize] = true;
+                    }
+                }
+                ExprNode::Binary(_, a, b) => {
+                    if (a.0 as usize) < bound {
+                        live[a.0 as usize] = true;
+                    }
+                    if (b.0 as usize) < bound {
+                        live[b.0 as usize] = true;
+                    }
+                }
+                ExprNode::Fma(a, b, c) | ExprNode::Clamp(a, b, c) => {
+                    if (a.0 as usize) < bound {
+                        live[a.0 as usize] = true;
+                    }
+                    if (b.0 as usize) < bound {
+                        live[b.0 as usize] = true;
+                    }
+                    if (c.0 as usize) < bound {
+                        live[c.0 as usize] = true;
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    /// Return `(required_inputs, required_params)` for nodes reachable from `root`.
+    #[must_use]
+    pub fn required_inputs_and_params(&self, root: ExprNodeId) -> (u16, u16) {
+        let nodes = self.nodes.as_slice();
+        let live = self.live_nodes(root);
+        let mut req_in = 0_u16;
+        let mut req_params = 0_u16;
+        for (i, &is_live) in live.iter().enumerate() {
+            if !is_live {
+                continue;
+            }
+            match ExprNode::unpack(nodes[i]) {
+                ExprNode::Input(slot) => req_in = req_in.max(slot.saturating_add(1)),
+                ExprNode::Param(field) => req_params = req_params.max(field.saturating_add(1)),
+                _ => {}
+            }
+        }
+        (req_in, req_params)
+    }
+
+    /// Deterministic structural fingerprint of the **live** subgraph reachable from `root`.
     #[must_use]
     pub fn fingerprint(&self, root: ExprNodeId) -> u64 {
         let mut h = fnv_mix(FNV_OFFSET, T::SCALAR_TYPE as u64);
-        h = fnv_mix(h, root.0 as u64);
+        let live = self.live_nodes(root);
         let nodes = self.nodes.as_slice();
-        for &word in &nodes[..=(root.0 as usize).min(nodes.len().saturating_sub(1))] {
-            h = fnv_mix(h, word);
+        let mut remap = vec![u16::MAX; live.len()];
+        let mut dense_id = 0_u16;
+        for (i, &is_live) in live.iter().enumerate() {
+            if !is_live {
+                continue;
+            }
+            remap[i] = dense_id;
+            dense_id = dense_id.wrapping_add(1);
+            let canonical = match ExprNode::unpack(nodes[i]) {
+                ExprNode::Unary(op, x) => ExprNode::Unary(op, ExprNodeId(remap[x.0 as usize])),
+                ExprNode::Binary(op, a, b) => ExprNode::Binary(
+                    op,
+                    ExprNodeId(remap[a.0 as usize]),
+                    ExprNodeId(remap[b.0 as usize]),
+                ),
+                ExprNode::Fma(a, b, c) => ExprNode::Fma(
+                    ExprNodeId(remap[a.0 as usize]),
+                    ExprNodeId(remap[b.0 as usize]),
+                    ExprNodeId(remap[c.0 as usize]),
+                ),
+                ExprNode::Clamp(x, l, hi) => ExprNode::Clamp(
+                    ExprNodeId(remap[x.0 as usize]),
+                    ExprNodeId(remap[l.0 as usize]),
+                    ExprNodeId(remap[hi.0 as usize]),
+                ),
+                ExprNode::Relu(x) => ExprNode::Relu(ExprNodeId(remap[x.0 as usize])),
+                ExprNode::Sigmoid(x) => ExprNode::Sigmoid(ExprNodeId(remap[x.0 as usize])),
+                ExprNode::Silu(x) => ExprNode::Silu(ExprNodeId(remap[x.0 as usize])),
+                ExprNode::GeluTanh(x) => ExprNode::GeluTanh(ExprNodeId(remap[x.0 as usize])),
+                leaf => leaf,
+            };
+            h = fnv_mix(h, canonical.pack());
         }
         h
     }
@@ -994,7 +1224,8 @@ impl<T: IrScalar> FusedExprGraph<T> {
         root: ExprNodeId,
     ) -> TypedValue<T> {
         let nodes = self.nodes.as_slice();
-        let count = (root.0 as usize) + 1;
+        let live = self.live_nodes(root);
+        let count = live.len();
         let mut emitted: [Option<ValueId>; 64] = [None; 64];
         let mut heap_emitted: Vec<Option<ValueId>> = if count > 64 {
             vec![None; count]
@@ -1008,6 +1239,9 @@ impl<T: IrScalar> FusedExprGraph<T> {
         };
 
         for (i, &word) in nodes[..count].iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
             let node = ExprNode::unpack(word);
             let val: TypedValue<T> = match node {
                 ExprNode::Input(slot) => b.load_storage::<T>(ctx.inputs[slot as usize], ctx.index),
@@ -1270,11 +1504,35 @@ fn build_map_reduce_module<T: IrScalar>(
     b.build()
 }
 
+fn validate_resource_counts(
+    req_inputs: u16,
+    req_params: u16,
+    num_inputs: u16,
+    num_params: u16,
+) -> Result<()> {
+    if req_inputs > num_inputs {
+        return Err(IrError::InvalidResourceRef {
+            inst_index: 0,
+            kind: "binding",
+            handle: u32::from(req_inputs.saturating_sub(1)),
+        });
+    }
+    if req_params > num_params {
+        return Err(IrError::InvalidResourceRef {
+            inst_index: 0,
+            kind: "uniform field",
+            handle: u32::from(req_params.saturating_sub(1)),
+        });
+    }
+    Ok(())
+}
+
 /// Synthesize a single-pass fused elementwise [`ComputeModule`] from a zero-sized
 /// monomorphized [`IrExpr<T>`] tree.
 ///
 /// # Errors
-/// Returns [`IrError`] if `entry_point`, `spec`, or the emitted IR fails validation.
+/// Returns [`IrError`] if `entry_point`, `spec`, required input/parameter counts,
+/// or the emitted IR fails validation.
 pub fn synthesize_fused_elementwise<T: IrScalar, E: IrExpr<T>>(
     entry_point: &str,
     expr: E,
@@ -1282,6 +1540,12 @@ pub fn synthesize_fused_elementwise<T: IrScalar, E: IrExpr<T>>(
     num_params: u16,
     spec: KernelSpecialization,
 ) -> Result<ComputeModule> {
+    validate_resource_counts(
+        expr.required_inputs(),
+        expr.required_params(),
+        num_inputs,
+        num_params,
+    )?;
     build_elementwise_module::<T>(entry_point, num_inputs, num_params, spec, |b, ctx| {
         expr.emit(b, ctx)
     })
@@ -1291,7 +1555,8 @@ pub fn synthesize_fused_elementwise<T: IrScalar, E: IrExpr<T>>(
 /// monomorphized [`IrExpr<T>`] tree and shared-memory parallel tree reduction.
 ///
 /// # Errors
-/// Returns [`IrError`] if `entry_point`, `spec` (power-of-two workgroup), or IR fails validation.
+/// Returns [`IrError`] if `entry_point`, `spec` (power-of-two workgroup), required
+/// input/parameter counts, or IR fails validation.
 pub fn synthesize_fused_map_reduce<T: IrScalar, E: IrExpr<T>>(
     entry_point: &str,
     expr: E,
@@ -1300,6 +1565,12 @@ pub fn synthesize_fused_map_reduce<T: IrScalar, E: IrExpr<T>>(
     num_params: u16,
     spec: KernelSpecialization,
 ) -> Result<ComputeModule> {
+    validate_resource_counts(
+        expr.required_inputs(),
+        expr.required_params(),
+        num_inputs,
+        num_params,
+    )?;
     build_map_reduce_module::<T>(entry_point, op, num_inputs, num_params, spec, |b, ctx| {
         expr.emit(b, ctx)
     })
@@ -1309,7 +1580,8 @@ pub fn synthesize_fused_map_reduce<T: IrScalar, E: IrExpr<T>>(
 /// arena-backed [`FusedExprGraph<T>`] (applying CSE, folding, and FMA contraction).
 ///
 /// # Errors
-/// Returns [`IrError`] if `root` is out of range, `spec` is invalid, or IR fails validation.
+/// Returns [`IrError`] if `root` is out of range, `spec` is invalid, required
+/// input/parameter counts exceed declared bindings, or IR fails validation.
 pub fn synthesize_fused_graph_elementwise<T: IrScalar>(
     entry_point: &str,
     graph: &FusedExprGraph<T>,
@@ -1324,6 +1596,8 @@ pub fn synthesize_fused_graph_elementwise<T: IrScalar>(
             value_id: u32::from(root.0),
         });
     }
+    let (req_in, req_params) = graph.required_inputs_and_params(root);
+    validate_resource_counts(req_in, req_params, num_inputs, num_params)?;
     build_elementwise_module::<T>(entry_point, num_inputs, num_params, spec, |b, ctx| {
         graph.emit_dag(b, ctx, root)
     })
@@ -1333,7 +1607,8 @@ pub fn synthesize_fused_graph_elementwise<T: IrScalar>(
 /// arena-backed [`FusedExprGraph<T>`] and shared-memory parallel tree reduction.
 ///
 /// # Errors
-/// Returns [`IrError`] if `root` is out of range, `spec` is invalid, or IR fails validation.
+/// Returns [`IrError`] if `root` is out of range, `spec` is invalid, required
+/// input/parameter counts exceed declared bindings, or IR fails validation.
 pub fn synthesize_fused_graph_map_reduce<T: IrScalar>(
     entry_point: &str,
     graph: &FusedExprGraph<T>,
@@ -1349,6 +1624,8 @@ pub fn synthesize_fused_graph_map_reduce<T: IrScalar>(
             value_id: u32::from(root.0),
         });
     }
+    let (req_in, req_params) = graph.required_inputs_and_params(root);
+    validate_resource_counts(req_in, req_params, num_inputs, num_params)?;
     build_map_reduce_module::<T>(entry_point, op, num_inputs, num_params, spec, |b, ctx| {
         graph.emit_dag(b, ctx, root)
     })

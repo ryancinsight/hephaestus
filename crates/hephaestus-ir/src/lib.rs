@@ -854,6 +854,35 @@ int main(void) {
         )
         .unwrap();
 
+        let fused_mr_max = synthesize_fused_map_reduce(
+            "fused_absdiff_max",
+            Input::<0, f32>::new().sub(Input::<1, f32>::new()).abs(),
+            ReduceOp::Max,
+            2,
+            0,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 1,
+                fusion_policy: FusionPolicy::Balanced,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+        let fused_mr_min = synthesize_fused_map_reduce(
+            "fused_absdiff_min",
+            Input::<0, f32>::new().sub(Input::<1, f32>::new()).abs(),
+            ReduceOp::Min,
+            2,
+            0,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 1,
+                fusion_policy: FusionPolicy::Balanced,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+
         let kernels = [
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
@@ -864,6 +893,8 @@ int main(void) {
             f16_u_mod,
             fused_elem,
             fused_mr,
+            fused_mr_max,
+            fused_mr_min,
         ];
         let mut ws = EmitWorkspace::new();
         for kernel in &kernels {
@@ -1439,6 +1470,35 @@ int main(void) {
         )
         .unwrap();
 
+        let fused_mr_max = synthesize_fused_map_reduce(
+            "fused_absdiff_max",
+            Input::<0, f32>::new().sub(Input::<1, f32>::new()).abs(),
+            ReduceOp::Max,
+            2,
+            0,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 1,
+                fusion_policy: FusionPolicy::Balanced,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+        let fused_mr_min = synthesize_fused_map_reduce(
+            "fused_absdiff_min",
+            Input::<0, f32>::new().sub(Input::<1, f32>::new()).abs(),
+            ReduceOp::Min,
+            2,
+            0,
+            KernelSpecialization {
+                workgroup_size: WorkgroupSize::new_1d(64),
+                elements_per_thread: 1,
+                fusion_policy: FusionPolicy::Balanced,
+                shared_mem_budget_bytes: 16 * 1024,
+            },
+        )
+        .unwrap();
+
         vec![
             build_saxpy_f32_kernel(64).unwrap(),
             build_unary_map_f32_kernel("tanh_f32", UnaryOp::Tanh, 64).unwrap(),
@@ -1453,6 +1513,8 @@ int main(void) {
             kw_mod,
             fused_elem,
             fused_mr,
+            fused_mr_max,
+            fused_mr_min,
         ]
     }
 
