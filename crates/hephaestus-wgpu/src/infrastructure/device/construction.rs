@@ -33,7 +33,7 @@ impl WgpuDevice {
             topology: None,
             device_info: None,
             pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
-            fusion_pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
+            fusion_pipeline_cache: Arc::new(super::BoundedFusionPipelineCache::new()),
             ir_pipeline_cache: Arc::new(crate::application::ir_dispatch::WgpuIrPipelineCache::new()),
             bind_group_cache: Arc::new(BindGroupCache::new()),
             staging_pool: Arc::new(ShardedResourcePool::new(

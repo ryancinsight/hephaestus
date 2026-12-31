@@ -58,7 +58,82 @@ pub(super) struct AxpyKernel<T>(pub(super) PhantomData<T>);
 /// `target = source + factor * target`, in place.
 pub(super) struct XpayKernel<T>(pub(super) PhantomData<T>);
 
+fn ir_scale_f32_source() -> Option<String> {
+    use hephaestus_ir::{
+        BufferAccess, BuiltinId, CompareOp, ComputeBuilder, EmitWorkspace, IrTarget, IrType,
+        ScalarType, WgslIrTarget, WorkgroupSize,
+    };
+    let mut b = ComputeBuilder::new("scale", WorkgroupSize::new_1d(WORKGROUP_WIDTH));
+    let dst = b.storage_buffer::<f32>("destination", 0, 0, BufferAccess::ReadWrite);
+    let params = b.uniform_buffer(
+        "params",
+        0,
+        1,
+        &[
+            ("len", IrType::Scalar(ScalarType::U32)),
+            ("factor", IrType::Scalar(ScalarType::F32)),
+            ("pad0", IrType::Scalar(ScalarType::U32)),
+            ("pad1", IrType::Scalar(ScalarType::U32)),
+        ],
+    );
+    let gid = b.builtin(BuiltinId::GlobalIdX);
+    let len = b.load_uniform::<u32>(params, 0);
+    let in_bounds = b.compare(CompareOp::Lt, gid, len);
+    b.if_then(in_bounds, |b| {
+        let f = b.load_uniform::<f32>(params, 1);
+        let cur = b.load_storage::<f32>(dst, gid);
+        let next = b.mul(cur, f);
+        b.store_storage(dst, gid, next);
+    });
+    let module = b.build().ok()?;
+    let mut ws = EmitWorkspace::with_capacity(64, 1024);
+    WgslIrTarget::emit(&module, &mut ws).ok().map(str::to_owned)
+}
+
+fn ir_axpy_or_xpay_f32_source(entry: &str, scale_source: bool) -> Option<String> {
+    use hephaestus_ir::{
+        BufferAccess, BuiltinId, CompareOp, ComputeBuilder, EmitWorkspace, IrTarget, IrType,
+        ScalarType, WgslIrTarget, WorkgroupSize,
+    };
+    let mut b = ComputeBuilder::new(entry, WorkgroupSize::new_1d(WORKGROUP_WIDTH));
+    let dst = b.storage_buffer::<f32>("destination", 0, 0, BufferAccess::ReadWrite);
+    let src = b.storage_buffer::<f32>("source", 0, 1, BufferAccess::ReadOnly);
+    let params = b.uniform_buffer(
+        "params",
+        0,
+        2,
+        &[
+            ("len", IrType::Scalar(ScalarType::U32)),
+            ("factor", IrType::Scalar(ScalarType::F32)),
+            ("pad0", IrType::Scalar(ScalarType::U32)),
+            ("pad1", IrType::Scalar(ScalarType::U32)),
+        ],
+    );
+    let gid = b.builtin(BuiltinId::GlobalIdX);
+    let len = b.load_uniform::<u32>(params, 0);
+    let in_bounds = b.compare(CompareOp::Lt, gid, len);
+    b.if_then(in_bounds, |b| {
+        let f = b.load_uniform::<f32>(params, 1);
+        let d = b.load_storage::<f32>(dst, gid);
+        let s = b.load_storage::<f32>(src, gid);
+        let next = if scale_source {
+            b.fma(f, s, d)
+        } else {
+            b.fma(f, d, s)
+        };
+        b.store_storage(dst, gid, next);
+    });
+    let module = b.build().ok()?;
+    let mut ws = EmitWorkspace::with_capacity(64, 1024);
+    WgslIrTarget::emit(&module, &mut ws).ok().map(str::to_owned)
+}
+
 fn scale_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
+    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
+        && let Some(src) = ir_scale_f32_source()
+    {
+        return src;
+    }
     let load = T::factor_expr("params");
     format!(
         r#"{prelude}{params}
@@ -83,6 +158,11 @@ fn scale(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 fn axpy_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
+    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
+        && let Some(src) = ir_axpy_or_xpay_f32_source("axpy", true)
+    {
+        return src;
+    }
     let madd = T::madd_expr("f", "source[index]", "destination[index]");
     let load = T::factor_expr("params");
     format!(
@@ -109,6 +189,11 @@ fn axpy(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 fn xpay_source<T: VectorScalar<Wgsl> + VectorFactor<Wgsl>>() -> String {
+    if core::any::TypeId::of::<T>() == core::any::TypeId::of::<f32>()
+        && let Some(src) = ir_axpy_or_xpay_f32_source("xpay", false)
+    {
+        return src;
+    }
     let madd = T::madd_expr("f", "destination[index]", "source[index]");
     let load = T::factor_expr("params");
     format!(

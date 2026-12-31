@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.51.13] - 2026-12-31
+
+`hephaestus-ir` 0.1.8, `hephaestus-wgpu` 0.51.13, `hephaestus-metal` 0.51.13.
+
+### Fixed
+
+- [patch] wgpu (`infrastructure/device/cache.rs`, `application/pipeline.rs`, `application/fusion/dispatch.rs`, #704): bound `WgpuDevice::fusion_pipeline_cache` with FIFO eviction (`DEFAULT_FUSION_PIPELINE_CACHE_CAPACITY = 256`, additive `FusionPipelineCacheStats`, `fusion_pipeline_cache_stats`, `clear_fusion_pipeline_cache`), invoke the WGSL `source` closure only on cache miss in `try_cached_fusion_pipeline`, replace per-dispatch `Vec` allocations with `SmallVec`, and remove redundant expression string cloning.
+
+### Added
+
+- [patch] ir (`adaptive.rs`, `fusion.rs`, #705): add **Themis**/**Mnemosyne**/**Moirai**-driven adaptive kernel specialization (`FusionPolicy`, `KernelShapeHint`, `KernelSpecialization`, `AdaptiveKernelPlanner`, lock-sharded bounded `AdaptiveKernelTuner` with EWMA throughput, failure cooldown, and `DispatchTelemetry` forwarding) plus zero-sized monomorphized `IrExpr<T>` combinators and packed 8-byte `mnemosyne-arena::AlignedVec<u64>` `FusedExprGraph<T>` (hash-consing CSE, algebraic identity folding, automatic `Add(Mul(a, b), c) -> Fma` contraction) synthesizing single-pass coalesced-unrolled elementwise and shared-memory map-reduce kernels across SPIR-V 1.3, WGSL, MSL 2.3, HLSL SM 6.0, and PTX 7.8.
+- [patch] wgpu (`application/adaptive_ir.rs`, `application/ir_dispatch.rs`, `application/vector/kernels.rs`, #705): add `WgpuIrPipeline::dispatch_batched` and `WgpuAdaptiveIrExecutor` (pooled uniform uploads, `(kernel_sig, tuning_hash)` cache, real `DeviceLimits` clamping, and closed-loop telemetry feedback; release Apple Metal measurement: `231 µs` single-pass fused vs `477 µs` unfused 3-pass — `2.06×` speedup with `0` vs `2` intermediate GPU buffers), and migrate internal `WgpuVectorOps` (`Scale`, `Axpy`, `Xpay`) for `f32` onto `hephaestus-ir`.
+
 ## [0.51.10] - 2026-12-30
 
 `hephaestus-core` 0.53.4, `hephaestus-ir` 0.1.5, `hephaestus-wgpu` 0.51.10, `hephaestus-metal` 0.51.10, `hephaestus-host` 0.50.5, `hephaestus-cuda` 0.51.5, `hephaestus-rocm` 0.51.5.
