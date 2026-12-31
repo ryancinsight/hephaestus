@@ -117,14 +117,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let hi = p3 + (mid >> 16u) + carry_mid + carry_lo;
         var q: u32 = 0u;
         var r: u32 = 0u;
-        for (var bit: i32 = 63; bit >= 0; bit = bit - 1) {{
-            let shift = u32(bit);
-            let next_bit = select((lo >> shift) & 1u, (hi >> (shift - 32u)) & 1u, shift >= 32u);
-            let r_high = (r >> 31u) != 0u;
-            r = (r << 1u) | next_bit;
-            if (r_high || r >= den) {{
-                r = r - den;
-                if (shift < 32u) {{
+        if (hi == 0u) {{
+            q = lo / den;
+            r = lo % den;
+        }} else {{
+            for (var bit: i32 = 31; bit >= 0; bit = bit - 1) {{
+                let next_bit = (hi >> u32(bit)) & 1u;
+                let r_high = (r >> 31u) != 0u;
+                r = (r << 1u) | next_bit;
+                if (r_high || r >= den) {{
+                    r = r - den;
+                }}
+            }}
+            for (var bit: i32 = 31; bit >= 0; bit = bit - 1) {{
+                let shift = u32(bit);
+                let next_bit = (lo >> shift) & 1u;
+                let r_high = (r >> 31u) != 0u;
+                r = (r << 1u) | next_bit;
+                if (r_high || r >= den) {{
+                    r = r - den;
                     q = q | (1u << shift);
                 }}
             }}

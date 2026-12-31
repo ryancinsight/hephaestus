@@ -30,6 +30,7 @@ use crate::infrastructure::buffer::DevicePtr;
 pub struct CudaStorageBinding<'a> {
     binding: u32,
     ptr: DevicePtr,
+    #[cfg(feature = "cuda")]
     owner: Option<&'a std::sync::Arc<crate::infrastructure::device::CudaContext>>,
     marker: PhantomData<&'a ()>,
 }
@@ -42,6 +43,7 @@ impl<'a> CudaStorageBinding<'a> {
         Self {
             binding,
             ptr: buffer.raw(),
+            #[cfg(feature = "cuda")]
             owner: buffer.owner_context(),
             marker: PhantomData,
         }
@@ -162,6 +164,7 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<CudaDevice, P, [CudaStorageB
                     ),
                 });
             }
+            #[cfg(feature = "cuda")]
             if !actual
                 .owner
                 .is_some_and(|ctx| std::sync::Arc::ptr_eq(ctx, device.cuda_context()))

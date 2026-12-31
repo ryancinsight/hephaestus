@@ -1511,6 +1511,16 @@ int main(void) {
         let dxil_path = tmp.join(format!("hephaestus_ir_{}.dxil", std::process::id()));
         let mut ws = EmitWorkspace::new();
         for kernel in vendor_test_kernels() {
+            if kernel.entry_point() == "f64_ops" {
+                assert!(matches!(
+                    HlslTarget::emit(&kernel, &mut ws),
+                    Err(IrError::UnsupportedByTarget {
+                        target: "hlsl-sm6.0",
+                        ..
+                    })
+                ));
+                continue;
+            }
             let hlsl = HlslTarget::emit(&kernel, &mut ws).unwrap();
             std::fs::write(&hlsl_path, hlsl.as_bytes()).unwrap();
             let mut cmd = Command::new(&dxc);
