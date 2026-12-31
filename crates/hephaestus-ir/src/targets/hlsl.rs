@@ -47,11 +47,14 @@ fn needs_f16_vec_uint_pack(ty: IrType, comp: u32) -> bool {
     ty.scalar() == ScalarType::F16 && ty.lanes() >= 2 && comp + u32::from(ty.lanes()) > 4
 }
 
-fn packoffset_str(reg: u32, comp: u32) -> String {
+fn write_packoffset(w: &mut AlignedTextWriter<'_>, byte_offset: u32) -> Result<()> {
+    let reg = byte_offset / 16;
+    let comp = (byte_offset % 16) / 4;
     if comp == 0 {
-        format!("c{reg}")
+        write!(w, "c{reg}").map_err(fmt_err)
     } else {
-        format!("c{reg}.{}", ["x", "y", "z", "w"][comp as usize])
+        let ch = ["x", "y", "z", "w"][comp as usize];
+        write!(w, "c{reg}.{ch}").map_err(fmt_err)
     }
 }
 
@@ -163,7 +166,6 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                             ),
                         });
                     }
-                    let reg = field.offset / 16;
                     let comp = (field.offset % 16) / 4;
                     let fname = module.str(field.name);
                     if needs_f16_vec_uint_pack(field.ty, comp) {
@@ -171,29 +173,32 @@ pub fn emit_hlsl<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resul
                         // width even for 16-bit vectors (rejecting e.g. `float16_t3` at `c0.z`).
                         // Pack into 32-bit `uint` slots at the exact same byte offsets and unpack
                         // bit-exactly via `asfloat16((uint16_t)...)` in `LoadUniform`.
-                        writeln!(
-                            w,
-                            "    uint _UniformBlock{i}_{fname}_0 : packoffset({});",
-                            packoffset_str(reg, comp)
-                        )
-                        .map_err(fmt_err)?;
-                        if field.ty.lanes() >= 3 {
-                            writeln!(
-                                w,
-                                "    uint _UniformBlock{i}_{fname}_1 : packoffset({});",
-                                packoffset_str(reg, comp + 1)
-                            )
+                        write!(w, "    uint _UniformBlock{i}_{fname}_0 : packoffset(")
                             .map_err(fmt_err)?;
+                        write_packoffset(&mut w, field.offset)?;
+                        w.push_str(");\n");
+                        if field.ty.lanes() >= 3 {
+                            let next_off =
+                                field
+                                    .offset
+                                    .checked_add(4)
+                                    .ok_or_else(|| IrError::EmitFailed {
+                                        target: "hlsl-sm6.0",
+                                        detail: format!(
+                                            "uniform field '{name}.{fname}' offset overflows u32"
+                                        ),
+                                    })?;
+                            write!(w, "    uint _UniformBlock{i}_{fname}_1 : packoffset(")
+                                .map_err(fmt_err)?;
+                            write_packoffset(&mut w, next_off)?;
+                            w.push_str(");\n");
                         }
                     } else {
                         w.push_str("    ");
                         write_hlsl_type(&mut w, field.ty)?;
-                        writeln!(
-                            w,
-                            " _UniformBlock{i}_{fname} : packoffset({});",
-                            packoffset_str(reg, comp)
-                        )
-                        .map_err(fmt_err)?;
+                        write!(w, " _UniformBlock{i}_{fname} : packoffset(").map_err(fmt_err)?;
+                        write_packoffset(&mut w, field.offset)?;
+                        w.push_str(");\n");
                     }
                 }
                 w.push_str("};\n");

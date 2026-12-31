@@ -882,6 +882,25 @@ impl RouteCacheKey {
         pressures: &[MemoryPressure],
         stages: &[StageSpec],
     ) -> Self {
+        Self::compute_with_pressures(
+            registry_fingerprint,
+            telemetry_epoch,
+            policy_id,
+            pressures.iter().copied(),
+            stages,
+        )
+    }
+
+    /// Compute a cache key by streaming `pressures` without allocating an
+    /// intermediate `Vec<MemoryPressure>`.
+    #[must_use]
+    pub fn compute_with_pressures(
+        registry_fingerprint: u64,
+        telemetry_epoch: u64,
+        policy_id: u8,
+        pressures: impl ExactSizeIterator<Item = MemoryPressure>,
+        stages: &[StageSpec],
+    ) -> Self {
         let mut h0 = 0xcbf2_9ce4_8422_2325_u64;
         let mut h1 = 0x9e37_79b9_7f4a_7c15_u64;
 
@@ -895,7 +914,7 @@ impl RouteCacheKey {
         mix(&mut h0, &mut h1, telemetry_epoch);
         mix(&mut h0, &mut h1, u64::from(policy_id));
         mix(&mut h0, &mut h1, pressures.len() as u64);
-        for &p in pressures {
+        for p in pressures {
             let code = match p {
                 MemoryPressure::Normal => 0,
                 MemoryPressure::Elevated => 1,
@@ -965,8 +984,8 @@ pub struct RouteDecisionCache {
     capacity: usize,
     order: VecDeque<RouteCacheKey>,
     entries: BTreeMap<RouteCacheKey, PipelineRoutePlan>,
-    hits: u64,
-    misses: u64,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Default for RouteDecisionCache {
@@ -983,22 +1002,29 @@ impl RouteDecisionCache {
             capacity,
             order: VecDeque::new(),
             entries: BTreeMap::new(),
-            hits: 0,
-            misses: 0,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Look up `key` under a shared reference, returning a cloned plan marked
+    /// with `cache_hit = true` while updating atomic hit/miss counters.
+    #[must_use]
+    pub fn get_shared(&self, key: &RouteCacheKey) -> Option<PipelineRoutePlan> {
+        if let Some(plan) = self.entries.get(key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            let mut cloned = plan.clone();
+            cloned.cache_hit = true;
+            Some(cloned)
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 
     /// Look up `key`, returning a cloned plan marked with `cache_hit = true`.
     pub fn get(&mut self, key: &RouteCacheKey) -> Option<PipelineRoutePlan> {
-        if let Some(plan) = self.entries.get(key) {
-            self.hits = self.hits.saturating_add(1);
-            let mut cloned = plan.clone();
-            cloned.cache_hit = true;
-            Some(cloned)
-        } else {
-            self.misses = self.misses.saturating_add(1);
-            None
-        }
+        self.get_shared(key)
     }
 
     /// Insert `plan` under `key`, evicting the oldest entry if at capacity.
@@ -1033,8 +1059,8 @@ impl RouteDecisionCache {
     pub fn stats(&self) -> RouteCacheStats {
         RouteCacheStats {
             entries: self.entries.len(),
-            hits: self.hits,
-            misses: self.misses,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
         }
     }
 }
@@ -1144,18 +1170,20 @@ impl HeterogeneousRouter {
         self.telemetry_epoch.fetch_add(1, Ordering::Release);
     }
 
-    /// Select candidates and whether fallback was required for `stage`.
-    fn eligible_candidates(&self, stage: &StageSpec) -> (Vec<usize>, bool) {
+    /// Append eligible candidate indices for `stage` into `out`, returning whether fallback was required.
+    fn push_eligible_candidates(&self, stage: &StageSpec, out: &mut Vec<usize>) -> bool {
         let profiles = self.registry.profiles();
-        let strict: Vec<usize> = (0..profiles.len())
-            .filter(|&i| {
-                stage
-                    .constraints
-                    .accepts(&profiles[i], stage.workload, self.memory.as_ref())
-            })
-            .collect();
-        if !strict.is_empty() {
-            return (strict, false);
+        let start_len = out.len();
+        for (i, profile) in profiles.iter().enumerate() {
+            if stage
+                .constraints
+                .accepts(profile, stage.workload, self.memory.as_ref())
+            {
+                out.push(i);
+            }
+        }
+        if out.len() > start_len {
+            return false;
         }
 
         // Fallback: relax pressure/min-memory/software-gpu gates while still
@@ -1172,7 +1200,12 @@ impl HeterogeneousRouter {
         let fallback_idx = (0..profiles.len())
             .filter(|&i| relaxed.accepts(&profiles[i], stage.workload, self.memory.as_ref()))
             .min_by_key(|&i| profiles[i].dispatch.launch_overhead);
-        fallback_idx.map_or_else(|| (Vec::new(), false), |idx| (vec![idx], true))
+        if let Some(idx) = fallback_idx {
+            out.push(idx);
+            true
+        } else {
+            false
+        }
     }
 
     fn device_score<P: RoutingPolicy>(&self, device_index: usize, stage: &StageSpec) -> f64 {
@@ -1190,16 +1223,37 @@ impl HeterogeneousRouter {
     /// Route a single standalone stage using monomorphized policy `P`.
     #[must_use]
     pub fn route_stage<P: RoutingPolicy>(&self, stage: &StageSpec) -> Option<StageAssignment> {
-        let (candidates, fell_back) = self.eligible_candidates(stage);
+        let profiles = self.registry.profiles();
         let mut best: Option<(usize, f64)> = None;
-        for idx in candidates {
+        for (idx, profile) in profiles.iter().enumerate() {
+            if !stage
+                .constraints
+                .accepts(profile, stage.workload, self.memory.as_ref())
+            {
+                continue;
+            }
             let score = self.device_score::<P>(idx, stage);
-            let replace = match best {
-                None => true,
-                Some((_, best_score)) => score > best_score,
-            };
-            if replace {
+            if best.is_none_or(|(_, best_score)| score > best_score) {
                 best = Some((idx, score));
+            }
+        }
+        let mut fell_back = false;
+        if best.is_none() {
+            let relaxed = RouteConstraints {
+                required_precision: stage.constraints.required_precision,
+                allowed_kinds: stage.constraints.allowed_kinds,
+                allowed_execution_models: stage.constraints.allowed_execution_models,
+                required_min_memory_bytes: None,
+                requires_dynamic_shapes: stage.constraints.requires_dynamic_shapes,
+                allow_critical_pressure: true,
+                allow_software_gpu: true,
+            };
+            if let Some(idx) = (0..profiles.len())
+                .filter(|&i| relaxed.accepts(&profiles[i], stage.workload, self.memory.as_ref()))
+                .min_by_key(|&i| profiles[i].dispatch.launch_overhead)
+            {
+                best = Some((idx, self.device_score::<P>(idx, stage)));
+                fell_back = true;
             }
         }
         best.map(|(device_index, device_score)| StageAssignment {
@@ -1248,38 +1302,45 @@ impl HeterogeneousRouter {
         let n_stages = stages.len();
         let n_devices = self.registry.len();
 
-        let mut candidates_per_stage = Vec::with_capacity(n_stages);
+        let mut cand_offsets = Vec::with_capacity(n_stages + 1);
+        let mut cand_flat = Vec::with_capacity(n_stages.saturating_mul(n_devices));
         let mut fallback_flags = Vec::with_capacity(n_stages);
+        cand_offsets.push(0);
         for stage in stages {
-            let (cands, fb) = self.eligible_candidates(stage);
-            candidates_per_stage.push(cands);
-            fallback_flags.push(fb);
+            fallback_flags.push(self.push_eligible_candidates(stage, &mut cand_flat));
+            cand_offsets.push(cand_flat.len());
         }
 
-        // dp[s][d] = best cumulative score ending at device d for stage s.
-        let mut dp = vec![vec![f64::NEG_INFINITY; n_devices]; n_stages];
-        let mut parent = vec![vec![None; n_devices]; n_stages];
-        let mut local_scores = vec![vec![0.0_f64; n_devices]; n_stages];
-        let mut step_penalty = vec![vec![0.0_f64; n_devices]; n_stages];
+        // Flat 1-D DP tables indexed as `s * n_devices + d` avoid `4 * n_stages` heap allocations.
+        let total_cells = n_stages.saturating_mul(n_devices);
+        let mut dp = vec![f64::NEG_INFINITY; total_cells];
+        let mut parent: Vec<Option<usize>> = vec![None; total_cells];
+        let mut local_scores = vec![0.0_f64; total_cells];
+        let mut step_penalty = vec![0.0_f64; total_cells];
 
         for (s, stage) in stages.iter().enumerate() {
-            for &d in &candidates_per_stage[s] {
+            let row = s * n_devices;
+            let cands = &cand_flat[cand_offsets[s]..cand_offsets[s + 1]];
+            for &d in cands {
                 let lscore = self.device_score::<P>(d, stage);
-                local_scores[s][d] = lscore;
+                local_scores[row + d] = lscore;
                 if s == 0 {
-                    dp[0][d] = lscore;
+                    dp[d] = lscore;
                     continue;
                 }
+                let prev_row = (s - 1) * n_devices;
+                let prev_cands = &cand_flat[cand_offsets[s - 1]..cand_offsets[s]];
                 let mut best_val = f64::NEG_INFINITY;
                 let mut best_prev = None;
                 let mut best_pen = 0.0_f64;
-                for &prev in &candidates_per_stage[s - 1] {
-                    if !dp[s - 1][prev].is_finite() {
+                for &prev in prev_cands {
+                    let prev_dp = dp[prev_row + prev];
+                    if !prev_dp.is_finite() {
                         continue;
                     }
                     let plan = self.registry.transfer_plan(prev, d);
                     let pen = P::transfer_penalty(&plan, stage.estimated_transfer_bytes);
-                    let total = dp[s - 1][prev] + lscore - pen;
+                    let total = prev_dp + lscore - pen;
                     if total > best_val {
                         best_val = total;
                         best_prev = Some(prev);
@@ -1287,32 +1348,38 @@ impl HeterogeneousRouter {
                     }
                 }
                 if let Some(prev) = best_prev {
-                    dp[s][d] = best_val;
-                    parent[s][d] = Some(prev);
-                    step_penalty[s][d] = best_pen;
+                    dp[row + d] = best_val;
+                    parent[row + d] = Some(prev);
+                    step_penalty[row + d] = best_pen;
                 } else {
                     // Previous stage had zero eligible devices; restart chain cleanly.
-                    dp[s][d] = lscore;
-                    parent[s][d] = None;
-                    step_penalty[s][d] = 0.0;
+                    dp[row + d] = lscore;
+                    parent[row + d] = None;
+                    step_penalty[row + d] = 0.0;
                 }
             }
         }
 
-        // Backtrack from best ending device.
+        // Backtrack across every connected segment, restarting whenever a stage is unroutable
+        // so valid prefix/interior segments are never silently dropped.
         let mut chosen = vec![None; n_stages];
-        let mut last_best: Option<(usize, f64)> = None;
-        for &d in &candidates_per_stage[n_stages - 1] {
-            let val = dp[n_stages - 1][d];
-            if val.is_finite() && last_best.is_none_or(|(_, b)| val > b) {
-                last_best = Some((d, val));
-            }
-        }
-        let mut cur = last_best.map(|(d, _)| d);
+        let mut cur: Option<usize> = None;
         for s in (0..n_stages).rev() {
+            let row = s * n_devices;
+            if cur.is_none() {
+                let cands = &cand_flat[cand_offsets[s]..cand_offsets[s + 1]];
+                let mut seg_best: Option<(usize, f64)> = None;
+                for &d in cands {
+                    let val = dp[row + d];
+                    if val.is_finite() && seg_best.is_none_or(|(_, b)| val > b) {
+                        seg_best = Some((d, val));
+                    }
+                }
+                cur = seg_best.map(|(d, _)| d);
+            }
             if let Some(d) = cur {
                 chosen[s] = Some(d);
-                cur = parent[s][d];
+                cur = parent[row + d];
             }
         }
 
@@ -1323,13 +1390,14 @@ impl HeterogeneousRouter {
             let Some(d) = chosen[s] else {
                 continue;
             };
+            let row = s * n_devices;
             let incoming_transfer = if s > 0 {
                 chosen[s - 1].map(|prev| self.registry.transfer_plan(prev, d))
             } else {
                 None
             };
-            let pen = step_penalty[s][d];
-            let lscore = local_scores[s][d];
+            let pen = step_penalty[row + d];
+            let lscore = local_scores[row + d];
             total_score += lscore - pen;
             total_transfer_penalty += pen;
             assignments.push(StageAssignment {
@@ -1354,15 +1422,17 @@ impl HeterogeneousRouter {
     fn route_dag<P: RoutingPolicy>(&self, stages: &[StageSpec]) -> PipelineRoutePlan {
         let n_stages = stages.len();
         let mut chosen: Vec<Option<usize>> = vec![None; n_stages];
+        let mut candidates = Vec::with_capacity(self.registry.len());
         let mut assignments = Vec::with_capacity(n_stages);
         let mut total_score = 0.0_f64;
         let mut total_transfer_penalty = 0.0_f64;
 
         for (s, stage) in stages.iter().enumerate() {
-            let (candidates, fell_back) = self.eligible_candidates(stage);
+            candidates.clear();
+            let fell_back = self.push_eligible_candidates(stage, &mut candidates);
             let mut best: Option<(usize, f64, f64, Option<TransferPlan>)> = None;
 
-            for d in candidates {
+            for &d in &candidates {
                 let lscore = self.device_score::<P>(d, stage);
                 let mut pen_sum = 0.0_f64;
                 let mut worst_plan: Option<TransferPlan> = None;
@@ -1423,24 +1493,23 @@ impl HeterogeneousRouter {
         &self,
         stages: &[StageSpec],
     ) -> PipelineRoutePlan {
-        let pressures: Vec<MemoryPressure> = self
+        let pressures = self
             .registry
             .profiles()
             .iter()
-            .map(|p| self.memory.domain_pressure(p.memory.locality.memory_domain))
-            .collect();
-        let key = RouteCacheKey::compute(
+            .map(|p| self.memory.domain_pressure(p.memory.locality.memory_domain));
+        let key = RouteCacheKey::compute_with_pressures(
             self.registry.fingerprint(),
             self.telemetry_epoch(),
             P::POLICY_ID,
-            &pressures,
+            pressures,
             stages,
         );
         if let Some(hit) = self
             .cache
-            .write()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
+            .get_shared(&key)
         {
             return hit;
         }
@@ -1990,5 +2059,68 @@ mod tests {
         assert_eq!(plan.assignments.len(), 3);
         assert_eq!(plan.assignments[2].device_index, 0);
         assert!(plan.assignments[2].incoming_transfer.is_some());
+    }
+
+    #[test]
+    fn viterbi_preserves_valid_prefix_when_tail_or_middle_stage_is_unroutable() {
+        let router = HeterogeneousRouter::new(full_heterogeneous_registry());
+        let unroutable = RouteConstraints::new().with_allowed_kinds(DeviceKindSet::NONE);
+        let stages = vec![
+            StageSpec::new(10, WorkloadKind::TensorContraction, 16_384),
+            StageSpec::new(11, WorkloadKind::GeneralCompute, 8_192)
+                .with_predecessors(vec![0])
+                .with_constraints(unroutable),
+            StageSpec::new(12, WorkloadKind::DenseLinearAlgebra, 16_384).with_predecessors(vec![1]),
+            StageSpec::new(13, WorkloadKind::GeneralCompute, 4_096)
+                .with_predecessors(vec![2])
+                .with_constraints(unroutable),
+        ];
+        let plan = router.route_pipeline::<ThroughputPolicy>(&stages);
+        let ids: Vec<u32> = plan.assignments.iter().map(|a| a.stage_id).collect();
+        assert_eq!(ids, vec![10, 12]);
+    }
+
+    #[test]
+    fn route_decision_cache_concurrent_read_hits_and_zero_alloc_key_parity() {
+        let router = HeterogeneousRouter::new(full_heterogeneous_registry());
+        let stages = vec![StageSpec::new(0, WorkloadKind::TensorContraction, 8_192)];
+        let pressures: Vec<MemoryPressure> = router
+            .registry()
+            .profiles()
+            .iter()
+            .map(|p| {
+                router
+                    .memory()
+                    .domain_pressure(p.memory.locality.memory_domain)
+            })
+            .collect();
+        let k_slice = RouteCacheKey::compute(
+            router.registry().fingerprint(),
+            router.telemetry_epoch(),
+            ThroughputPolicy::POLICY_ID,
+            &pressures,
+            &stages,
+        );
+        let k_iter = RouteCacheKey::compute_with_pressures(
+            router.registry().fingerprint(),
+            router.telemetry_epoch(),
+            ThroughputPolicy::POLICY_ID,
+            pressures.iter().copied(),
+            &stages,
+        );
+        assert_eq!(k_slice, k_iter);
+
+        let mut cache = RouteDecisionCache::new(4);
+        assert!(cache.get_shared(&k_iter).is_none());
+        let plan = router.route_pipeline::<ThroughputPolicy>(&stages);
+        cache.insert(k_iter, plan.clone());
+        let shared_ref: &RouteDecisionCache = &cache;
+        let hit = shared_ref.get_shared(&k_iter).unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(hit.assignments, plan.assignments);
+        assert_eq!(shared_ref.stats().hits, 1);
+        assert_eq!(shared_ref.stats().misses, 1);
+        assert!(cache.get(&k_iter).unwrap().cache_hit);
+        assert_eq!(cache.stats().hits, 2);
     }
 }

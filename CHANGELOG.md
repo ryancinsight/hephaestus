@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.51.10] - 2026-12-30
+
+`hephaestus-core` 0.53.4, `hephaestus-ir` 0.1.5, `hephaestus-wgpu` 0.51.10, `hephaestus-metal` 0.51.10, `hephaestus-host` 0.50.5, `hephaestus-cuda` 0.51.5, `hephaestus-rocm` 0.51.5.
+
+### Fixed
+
+- [patch] core (`domain/routing.rs`, #693): preserve valid prefix/interior pipeline segments during `HeterogeneousRouter::route_linear_viterbi` backtracking when an intermediate or final stage has zero eligible devices, matching `route_dag`.
+- [patch] ir (`targets/hlsl.rs`, `validate.rs`, #694): wrap HLSL `packoffset` byte offsets cleanly across 16-byte register boundaries for overflowing `f16` vector uniform fields (fixing potential `comp + 1` index panic) and reject uniform fields extending past `byte_size`.
+- [patch] wgpu (`application/shader_validation.rs`, #695): fix `Dx12HlslTarget<MAJOR, MINOR>::TARGET_ID` collisions across adjacent shader-model majors by packing `((MAJOR & 0x0F) << 4) | (MINOR & 0x0F)`.
+
+### Changed
+
+- [patch] core (`domain/routing.rs`, #693): add `RouteCacheKey::compute_with_pressures` (zero-allocation streaming key hashing) and `RouteDecisionCache::get_shared` with `AtomicU64` hit/miss counters so `route_pipeline_cached` takes a read lock on cache hits; flatten Viterbi DP tables and CSR candidate arrays and remove the per-call candidate `Vec` in `route_stage`.
+- [patch] ir (`cache.rs`, `arena.rs`, `targets/{spirv,hlsl,ptx}.rs`, `validate.rs`, #694): remove the outer `RwLock` from `CompiledKernelCache` and replace full-table wipes with bounded FIFO eviction via `ConcurrentHashMap::remove`; reuse `EmitWorkspace` scratch buffers across SPIR-V emission and structural verification; eliminate per-symbol `Vec` allocations in `encode_op_str` and per-field `String` allocations in `hlsl::write_packoffset`; add inline stack frames for PTX/SPIR-V/validator control flow and packed `u8` value flags for kernels with `<= 256` SSA values.
+- [patch] wgpu (`application/ir_dispatch.rs`, `application/shader_validation.rs`, #695): add bounded device-scoped `WgpuIrPipelineCache` on `WgpuDevice` with cheaply cloneable `Arc`-backed `WgpuIrPipeline`, reusable `layout_entries` scratch in `WgpuIrCompiler`, and safe zero-alloc stack bind-group entries in `dispatch_sync` for `<= 16` bindings; bound `ShaderValidationCache` with FIFO eviction (`DEFAULT_SHADER_VALIDATION_CACHE_CAPACITY`, additive `with_capacity` and `clear`).
+
 ## [0.1.4] - 2026-12-30
 
 `hephaestus-ir` 0.1.4, `hephaestus-wgpu` 0.51.9, `hephaestus-metal` 0.51.9.

@@ -7,6 +7,9 @@
 //! derived directly from the IR resource declarations.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hephaestus_core::{HephaestusError, Result};
 use hephaestus_ir::{
@@ -16,13 +19,111 @@ use hephaestus_ir::{
 
 use crate::WgpuDevice;
 
+/// Default maximum cached [`WgpuIrPipeline`] objects retained per [`WgpuDevice`].
+pub const DEFAULT_IR_PIPELINE_CACHE_CAPACITY: usize = 256;
+
+/// Bounded, device-scoped cache mapping [`IrModuleHash`] to compiled [`WgpuIrPipeline`].
+#[derive(Debug)]
+pub struct WgpuIrPipelineCache {
+    entries: moirai_sync::sync::ConcurrentHashMap<IrModuleHash, WgpuIrPipeline>,
+    order: Mutex<VecDeque<IrModuleHash>>,
+    max_entries: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Default for WgpuIrPipelineCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WgpuIrPipelineCache {
+    /// Create a pipeline cache bounded to [`DEFAULT_IR_PIPELINE_CACHE_CAPACITY`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_IR_PIPELINE_CACHE_CAPACITY)
+    }
+
+    /// Create a pipeline cache bounded to at least 1 entry.
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: moirai_sync::sync::ConcurrentHashMap::new(),
+            order: Mutex::new(VecDeque::with_capacity(cap.min(512))),
+            max_entries: cap,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Look up a compiled pipeline by IR content hash.
+    #[must_use]
+    pub fn get(&self, hash: IrModuleHash) -> Option<WgpuIrPipeline> {
+        let hit = self.entries.get(&hash).ok().flatten();
+        if hit.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    /// Insert a compiled pipeline with bounded FIFO eviction.
+    pub fn insert(&self, hash: IrModuleHash, pipeline: WgpuIrPipeline) {
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(self.entries.get(&hash), Ok(Some(_))) {
+            let _ = self.entries.insert(hash, pipeline);
+            return;
+        }
+        while order.len() >= self.max_entries {
+            if let Some(oldest) = order.pop_front() {
+                let _ = self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if let Ok(None) = self.entries.insert(hash, pipeline) {
+            order.push_back(hash);
+        }
+    }
+
+    /// Cumulative cache hits recorded on this device.
+    #[must_use]
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative cache misses recorded on this device.
+    #[must_use]
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Clear all cached pipelines on this device.
+    pub fn clear(&self) {
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in order.drain(..) {
+            let _ = self.entries.remove(&key);
+        }
+    }
+}
+
 /// A compiled `wgpu` compute pipeline lowered directly from a [`ComputeModule`].
+#[derive(Clone)]
 pub struct WgpuIrPipeline {
-    pipeline: wgpu::ComputePipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: Arc<wgpu::ComputePipeline>,
+    bind_group_layout: Arc<wgpu::BindGroupLayout>,
     workgroup_size: WorkgroupSize,
     content_hash: IrModuleHash,
-    binding_slots: Vec<u32>,
+    binding_slots: Arc<[u32]>,
 }
 
 impl core::fmt::Debug for WgpuIrPipeline {
@@ -85,22 +186,47 @@ impl WgpuIrPipeline {
                 ),
             });
         }
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = self
-            .binding_slots
-            .iter()
-            .zip(buffers.iter())
-            .map(|(&slot, buf)| wgpu::BindGroupEntry {
-                binding: slot,
-                resource: buf.as_entire_binding(),
-            })
-            .collect();
-        let bind_group = device
-            .inner()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hephaestus-ir-bg"),
-                layout: &self.bind_group_layout,
-                entries: &entries,
+        let bind_group = if buffers.is_empty() {
+            device
+                .inner()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hephaestus-ir-bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &[],
+                })
+        } else if buffers.len() <= 16 {
+            let entries: [wgpu::BindGroupEntry<'_>; 16] = core::array::from_fn(|i| {
+                let idx = i.min(buffers.len() - 1);
+                wgpu::BindGroupEntry {
+                    binding: self.binding_slots[idx],
+                    resource: buffers[idx].as_entire_binding(),
+                }
             });
+            device
+                .inner()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hephaestus-ir-bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &entries[..buffers.len()],
+                })
+        } else {
+            let entries: Vec<wgpu::BindGroupEntry<'_>> = self
+                .binding_slots
+                .iter()
+                .zip(buffers.iter())
+                .map(|(&slot, buf)| wgpu::BindGroupEntry {
+                    binding: slot,
+                    resource: buf.as_entire_binding(),
+                })
+                .collect();
+            device
+                .inner()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hephaestus-ir-bg"),
+                    layout: &self.bind_group_layout,
+                    entries: &entries,
+                })
+        };
         let mut encoder = device
             .inner()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -130,6 +256,7 @@ impl WgpuIrPipeline {
 pub struct WgpuIrCompiler {
     workspace: EmitWorkspace,
     cache: CompiledKernelCache,
+    layout_entries: Vec<wgpu::BindGroupLayoutEntry>,
 }
 
 impl Default for WgpuIrCompiler {
@@ -146,6 +273,7 @@ impl WgpuIrCompiler {
         Self {
             workspace: EmitWorkspace::with_capacity(512, 4096),
             cache: CompiledKernelCache::new(),
+            layout_entries: Vec::with_capacity(8),
         }
     }
 
@@ -156,8 +284,15 @@ impl WgpuIrCompiler {
         &self.cache
     }
 
+    /// Cumulative GPU pipeline cache hits recorded on `device`.
+    #[inline]
+    #[must_use]
+    pub fn pipeline_cache_hits(&self, device: &WgpuDevice) -> u64 {
+        device.ir_pipeline_cache.hits()
+    }
+
     /// Lower `module` (hitting the lock-sharded cache when already lowered) and build
-    /// a [`WgpuIrPipeline`] on `device`.
+    /// or reuse a cached [`WgpuIrPipeline`] on `device`.
     ///
     /// # Errors
     /// Returns [`HephaestusError::InvalidConfiguration`] if `module` uses bind groups
@@ -167,6 +302,11 @@ impl WgpuIrCompiler {
         device: &WgpuDevice,
         module: &ComputeModule,
     ) -> Result<WgpuIrPipeline> {
+        let content_hash = module.content_hash();
+        if let Some(cached) = device.ir_pipeline_cache.get(content_hash) {
+            return Ok(cached);
+        }
+
         let artifact = self
             .cache
             .compile_cached::<WgslIrTarget>(module, &mut self.workspace)
@@ -179,7 +319,8 @@ impl WgpuIrCompiler {
                 message: "WgslIrTarget returned non-text artifact".to_owned(),
             })?;
 
-        let mut layout_entries = Vec::with_capacity(module.bindings().len());
+        self.layout_entries.clear();
+        self.layout_entries.reserve(module.bindings().len());
         let mut binding_slots = Vec::with_capacity(module.bindings().len());
         for b in module.bindings() {
             if b.group != 0 {
@@ -204,7 +345,7 @@ impl WgpuIrCompiler {
                     min_binding_size: None,
                 },
             };
-            layout_entries.push(wgpu::BindGroupLayoutEntry {
+            self.layout_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: b.binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty,
@@ -213,13 +354,12 @@ impl WgpuIrCompiler {
             binding_slots.push(b.binding);
         }
 
-        let bind_group_layout =
-            device
-                .inner()
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some(module.entry_point()),
-                    entries: &layout_entries,
-                });
+        let bind_group_layout = Arc::new(device.inner().create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
+                label: Some(module.entry_point()),
+                entries: &self.layout_entries,
+            },
+        ));
         let pipeline_layout =
             device
                 .inner()
@@ -234,24 +374,26 @@ impl WgpuIrCompiler {
                 label: Some(module.entry_point()),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl_src)),
             });
-        let pipeline = device
-            .inner()
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = Arc::new(device.inner().create_compute_pipeline(
+            &wgpu::ComputePipelineDescriptor {
                 label: Some(module.entry_point()),
                 layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(module.entry_point()),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
-            });
+            },
+        ));
 
-        Ok(WgpuIrPipeline {
+        let built = WgpuIrPipeline {
             pipeline,
             bind_group_layout,
             workgroup_size: module.workgroup_size(),
-            content_hash: module.content_hash(),
-            binding_slots,
-        })
+            content_hash,
+            binding_slots: Arc::from(binding_slots),
+        };
+        device.ir_pipeline_cache.insert(content_hash, built.clone());
+        Ok(built)
     }
 }
 
@@ -534,10 +676,10 @@ mod tests {
             }
         }
 
-        // 4. Verify cache hit on second compile of SAXPY
+        // 4. Verify device pipeline cache hit on second compile of SAXPY (skipping WGSL re-compile)
         let module = build_saxpy_f32_kernel(64).unwrap();
         let _ = compiler.compile(&device, &module).unwrap();
-        assert_eq!(compiler.cache().stats().hits, 1);
+        assert_eq!(compiler.pipeline_cache_hits(&device), 1);
         assert_eq!(compiler.cache().stats().entries, 3);
     }
 
@@ -973,5 +1115,21 @@ mod tests {
             wgsl_offsets, expected_offsets,
             "WGSL f16 uniform offsets mismatch\n--- WGSL ---\n{wgsl}"
         );
+    }
+
+    #[test]
+    fn ir_pipeline_cache_reuses_compiled_gpu_pipeline() {
+        let Ok(device) = WgpuDevice::try_default("hephaestus-ir-pipe-cache-test") else {
+            eprintln!("skipping live GPU ir pipeline cache test: no WGPU adapter available");
+            return;
+        };
+        let mut compiler = WgpuIrCompiler::new();
+        let module = build_saxpy_f32_kernel(64).unwrap();
+        let p1 = compiler.compile(&device, &module).unwrap();
+        assert_eq!(compiler.pipeline_cache_hits(&device), 0);
+        let p2 = compiler.compile(&device, &module).unwrap();
+        assert_eq!(compiler.pipeline_cache_hits(&device), 1);
+        assert!(Arc::ptr_eq(&p1.pipeline, &p2.pipeline));
+        assert!(Arc::ptr_eq(&p1.bind_group_layout, &p2.bind_group_layout));
     }
 }

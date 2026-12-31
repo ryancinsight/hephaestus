@@ -25,6 +25,7 @@ pub struct WgpuDevice {
     pub(super) device_info: Option<Arc<hephaestus_core::DeviceInfo>>,
     pub(crate) pipeline_cache: PipelineCache,
     pub(crate) fusion_pipeline_cache: FusionPipelineCache,
+    pub(crate) ir_pipeline_cache: Arc<crate::application::ir_dispatch::WgpuIrPipelineCache>,
     pub(crate) bind_group_cache: Arc<BindGroupCache>,
     pub(super) staging_pool: Arc<ShardedResourcePool<PoolBuffer>>,
     pub(super) uniform_pool: Arc<ShardedResourcePool<PoolBuffer>>,

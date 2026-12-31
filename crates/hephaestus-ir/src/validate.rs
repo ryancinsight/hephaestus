@@ -171,6 +171,119 @@ enum ControlFrame {
     Loop,
 }
 
+const FLAG_EVER_DEFINED: u8 = 1 << 0;
+const FLAG_IN_SCOPE: u8 = 1 << 1;
+
+struct ValFlags {
+    inline: [u8; 256],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl ValFlags {
+    fn new(len: usize) -> Self {
+        let heap = if len > 256 { vec![0; len] } else { Vec::new() };
+        Self {
+            inline: [0; 256],
+            len,
+            heap,
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<u8> {
+        if self.len <= 256 {
+            (idx < self.len).then(|| self.inline[idx])
+        } else {
+            self.heap.get(idx).copied()
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut u8> {
+        if self.len <= 256 {
+            (idx < self.len).then(|| &mut self.inline[idx])
+        } else {
+            self.heap.get_mut(idx)
+        }
+    }
+}
+
+struct InlineStack<T: Copy, const N: usize> {
+    inline: [Option<T>; N],
+    inline_len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> InlineStack<T, N> {
+    const fn new() -> Self {
+        Self {
+            inline: [None; N],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, val: T) {
+        if self.inline_len < N {
+            self.inline[self.inline_len] = Some(val);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(val);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if let Some(val) = self.overflow.pop() {
+            return Some(val);
+        }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            return self.inline[self.inline_len].take();
+        }
+        None
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut T> {
+        if !self.overflow.is_empty() {
+            return self.overflow.last_mut();
+        }
+        if self.inline_len > 0 {
+            return self.inline[self.inline_len - 1].as_mut();
+        }
+        None
+    }
+
+    fn rfind(&self, pred: impl Fn(&T) -> bool) -> Option<T> {
+        for val in self.overflow.iter().rev() {
+            if pred(val) {
+                return Some(*val);
+            }
+        }
+        for slot in self.inline[..self.inline_len].iter().rev() {
+            if let Some(val) = slot
+                && pred(val)
+            {
+                return Some(*val);
+            }
+        }
+        None
+    }
+}
+
 fn is_reserved_ir_identifier(name: &str) -> bool {
     matches!(name, "_gid" | "_lid" | "_wid" | "_nwg" | "_lidx")
         || name.starts_with("_UniformBlock")
@@ -342,6 +455,17 @@ pub fn validate_module(
                             ),
                         });
                     }
+                    let field_end = f.offset.checked_add(f.ty.byte_size());
+                    if field_end.is_none_or(|end| end > byte_size) {
+                        return Err(IrError::TypeMismatch {
+                            inst_index: 0,
+                            detail: format!(
+                                "uniform field '{bname}.{fname}' (offset {}, size {}) exceeds block byte_size {byte_size}",
+                                f.offset,
+                                f.ty.byte_size()
+                            ),
+                        });
+                    }
                     caps.record_type(f.ty);
                     hasher.mix_bytes(fname.as_bytes());
                     hasher.mix_u64(
@@ -401,10 +525,9 @@ pub fn validate_module(
 
     struct ValidateState<'a> {
         module: &'a ComputeModule,
-        ever_defined: Vec<bool>,
-        in_scope: Vec<bool>,
+        val_flags: ValFlags,
         scope_defs: Vec<usize>,
-        scope_marks: Vec<usize>,
+        scope_marks: InlineStack<usize, 16>,
         caps: IrCapabilities,
     }
 
@@ -412,7 +535,11 @@ pub fn validate_module(
         #[inline]
         fn check_val(&self, inst_index: usize, id: ValueId) -> Result<IrType> {
             let idx = id.0 as usize;
-            if idx >= self.in_scope.len() || !self.in_scope[idx] {
+            if self
+                .val_flags
+                .get(idx)
+                .is_none_or(|f| f & FLAG_IN_SCOPE == 0)
+            {
                 return Err(IrError::InvalidValueRef {
                     inst_index,
                     value_id: id.0,
@@ -424,7 +551,13 @@ pub fn validate_module(
         #[inline]
         fn define_val(&mut self, inst_index: usize, id: ValueId, expected: IrType) -> Result<()> {
             let idx = id.0 as usize;
-            if idx >= self.ever_defined.len() || self.ever_defined[idx] {
+            let Some(flag) = self.val_flags.get_mut(idx) else {
+                return Err(IrError::InvalidValueRef {
+                    inst_index,
+                    value_id: id.0,
+                });
+            };
+            if *flag & FLAG_EVER_DEFINED != 0 {
                 return Err(IrError::InvalidValueRef {
                     inst_index,
                     value_id: id.0,
@@ -439,8 +572,7 @@ pub fn validate_module(
                     ),
                 });
             }
-            self.ever_defined[idx] = true;
-            self.in_scope[idx] = true;
+            *flag = FLAG_EVER_DEFINED | FLAG_IN_SCOPE;
             if !self.scope_marks.is_empty() {
                 self.scope_defs.push(idx);
             }
@@ -457,7 +589,9 @@ pub fn validate_module(
         fn exit_scope(&mut self) {
             if let Some(mark) = self.scope_marks.pop() {
                 for v in self.scope_defs.drain(mark..) {
-                    self.in_scope[v] = false;
+                    if let Some(flag) = self.val_flags.get_mut(v) {
+                        *flag &= !FLAG_IN_SCOPE;
+                    }
                 }
             }
         }
@@ -465,13 +599,12 @@ pub fn validate_module(
 
     let mut st = ValidateState {
         module,
-        ever_defined: vec![false; module.value_types.len()],
-        in_scope: vec![false; module.value_types.len()],
-        scope_defs: Vec::with_capacity(32),
-        scope_marks: Vec::with_capacity(8),
+        val_flags: ValFlags::new(module.value_types.len()),
+        scope_defs: Vec::new(),
+        scope_marks: InlineStack::new(),
         caps,
     };
-    let mut cf_stack: Vec<ControlFrame> = Vec::with_capacity(8);
+    let mut cf_stack: InlineStack<ControlFrame, 16> = InlineStack::new();
     let mut max_depth: u16 = 0;
 
     for (idx, &inst) in module.insts.iter().enumerate() {
@@ -957,10 +1090,8 @@ pub fn validate_module(
                         detail: format!("BreakIf condition must be bool, got {cty:?}"),
                     });
                 }
-                let innermost_loop = cf_stack
-                    .iter()
-                    .rev()
-                    .find(|f| matches!(f, ControlFrame::Loop | ControlFrame::For));
+                let innermost_loop =
+                    cf_stack.rfind(|f| matches!(f, ControlFrame::Loop | ControlFrame::For));
                 if !matches!(innermost_loop, Some(ControlFrame::Loop)) {
                     return Err(IrError::UnbalancedControlFlow {
                         inst_index: idx,

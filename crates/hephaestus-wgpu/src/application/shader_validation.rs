@@ -13,9 +13,10 @@
 //!   `PortableComputeTargets`, plus reusable `spv::Writer`, SPIR-V, HLSL, and
 //!   MSL scratch buffers inside `ShaderValidationWorkspace`.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hephaestus_core::DeviceFeature;
 use wgpu::naga;
@@ -259,20 +260,45 @@ pub struct ShaderCacheStats {
     pub misses: u64,
 }
 
-/// Lock-sharded content-addressed validation cache backed by `moirai_sync::sync::ConcurrentHashMap`.
-#[derive(Clone, Debug, Default)]
+/// Default maximum entries retained by [`ShaderValidationCache`].
+pub const DEFAULT_SHADER_VALIDATION_CACHE_CAPACITY: usize = 1024;
+
+/// Lock-sharded, bounded content-addressed validation cache backed by `moirai_sync::sync::ConcurrentHashMap`.
+#[derive(Clone, Debug)]
 pub struct ShaderValidationCache {
     entries: Arc<moirai_sync::sync::ConcurrentHashMap<ShaderCacheKey, ShaderValidationReport>>,
+    order: Arc<Mutex<VecDeque<ShaderCacheKey>>>,
+    max_entries: usize,
     entry_count: Arc<AtomicUsize>,
     hits: Arc<AtomicU64>,
     misses: Arc<AtomicU64>,
 }
 
+impl Default for ShaderValidationCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ShaderValidationCache {
-    /// Create an empty validation cache.
+    /// Create an empty validation cache bounded to [`DEFAULT_SHADER_VALIDATION_CACHE_CAPACITY`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_SHADER_VALIDATION_CACHE_CAPACITY)
+    }
+
+    /// Create an empty validation cache bounded to at least 1 entry.
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
+            order: Arc::new(Mutex::new(VecDeque::with_capacity(cap.min(1024)))),
+            max_entries: cap,
+            entry_count: Arc::new(AtomicUsize::new(0)),
+            hits: Arc::new(AtomicU64::new(0)),
+            misses: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Look up a previously validated report without cloning source text.
@@ -287,11 +313,41 @@ impl ShaderValidationCache {
         hit
     }
 
-    /// Insert a validated report into the cache.
+    /// Insert a validated report into the cache with bounded FIFO eviction.
     pub fn insert(&self, key: ShaderCacheKey, report: ShaderValidationReport) {
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(self.entries.get(&key), Ok(Some(_))) {
+            let _ = self.entries.insert(key, report);
+            return;
+        }
+        while order.len() >= self.max_entries {
+            if let Some(oldest) = order.pop_front() {
+                if let Ok(Some(_)) = self.entries.remove(&oldest) {
+                    self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                }
+            } else {
+                break;
+            }
+        }
         if let Ok(None) = self.entries.insert(key, report) {
+            order.push_back(key);
             self.entry_count.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Clear all cached validation reports.
+    pub fn clear(&self) {
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in order.drain(..) {
+            let _ = self.entries.remove(&key);
+        }
+        self.entry_count.store(0, Ordering::Relaxed);
     }
 
     /// Return current entry count and hit/miss counters.
@@ -370,7 +426,7 @@ pub struct Dx12HlslTarget<const MAJOR: u8, const MINOR: u8>;
 
 #[cfg(feature = "shader-validation")]
 impl<const MAJOR: u8, const MINOR: u8> ShaderTarget for Dx12HlslTarget<MAJOR, MINOR> {
-    const TARGET_ID: u8 = 32 + MAJOR * 4 + MINOR;
+    const TARGET_ID: u8 = ((MAJOR & 0x0F) << 4) | (MINOR & 0x0F);
 
     fn lower(
         workspace: &mut ShaderValidationWorkspace,
@@ -953,5 +1009,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             err,
             ShaderValidationError::UnsupportedShaderModel { major: 4, minor: 0 }
         );
+    }
+
+    #[cfg(feature = "shader-validation")]
+    #[test]
+    fn dx12_target_ids_are_distinct_and_cache_evicts_fifo() {
+        let ids = [
+            WgslTarget::TARGET_ID,
+            VulkanSpirvTarget::TARGET_ID,
+            MetalMslTarget::TARGET_ID,
+            PortableComputeTargets::TARGET_ID,
+            Dx12HlslTarget::<5, 0>::TARGET_ID,
+            Dx12HlslTarget::<5, 1>::TARGET_ID,
+            Dx12HlslTarget::<5, 4>::TARGET_ID,
+            Dx12HlslTarget::<6, 0>::TARGET_ID,
+            Dx12HlslTarget::<6, 4>::TARGET_ID,
+            Dx12HlslTarget::<6, 9>::TARGET_ID,
+        ];
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j], "TARGET_ID collision at ({i}, {j})");
+            }
+        }
+
+        let cache = ShaderValidationCache::with_capacity(2);
+        let mut ws = ShaderValidationWorkspace::new();
+        let caps = ShaderCapabilities::baseline();
+        let _ = ws
+            .validate_cached::<WgslTarget>(&cache, "k1", SAMPLE_COMPUTE, caps)
+            .unwrap();
+        let _ = ws
+            .validate_cached::<WgslTarget>(&cache, "k2", SAMPLE_COMPUTE_ALT, caps)
+            .unwrap();
+        assert_eq!(cache.stats().entries, 2);
+        let _ = ws
+            .validate_cached::<WgslTarget>(&cache, "k3", SAMPLE_COMPUTE, caps.with_f16(true))
+            .unwrap();
+        assert_eq!(cache.stats().entries, 2);
+        let k1 = ShaderCacheKey::compute(SAMPLE_COMPUTE, caps, WgslTarget::TARGET_ID);
+        let k2 = ShaderCacheKey::compute(SAMPLE_COMPUTE_ALT, caps, WgslTarget::TARGET_ID);
+        assert!(cache.get(k1).is_none());
+        assert!(cache.get(k2).is_some());
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
     }
 }
