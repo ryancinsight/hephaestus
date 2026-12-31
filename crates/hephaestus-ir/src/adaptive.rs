@@ -380,9 +380,9 @@ fn topology_constraints(profile: Option<&DeviceProfile>) -> (u32, u32, u32, Opti
             .min(l.max_compute_workgroup_size_x)
             .clamp(1, MAX_WORKGROUP_INVOCATIONS)
     });
-    let limit_shared = prof
-        .limits
-        .map_or(default_shared, |l| l.max_compute_workgroup_storage_size.max(512));
+    let limit_shared = prof.limits.map_or(default_shared, |l| {
+        l.max_compute_workgroup_storage_size.max(512)
+    });
     match prof.topology.as_ref() {
         Some(AcceleratorTopology::Gpu(gpu)) => {
             let warp = gpu.warp_width().map_or(32, core::num::NonZeroU32::get);
@@ -416,7 +416,12 @@ fn topology_constraints(profile: Option<&DeviceProfile>) -> (u32, u32, u32, Opti
         }
         Some(AcceleratorTopology::Tpu(tpu)) => {
             let cores = (tpu.core_count() > 0).then_some(tpu.core_count());
-            (64, limit_threads.min(512), limit_shared.min(64 * 1024), cores)
+            (
+                64,
+                limit_threads.min(512),
+                limit_shared.min(64 * 1024),
+                cores,
+            )
         }
         Some(_) | None => (32, limit_threads, limit_shared, None),
     }
@@ -594,7 +599,8 @@ impl AdaptiveKernelTuner {
         if let Ok(Some(existing)) = self.entries.get(&key) {
             return existing;
         }
-        let (candidates, candidate_count) = AdaptiveKernelPlanner::candidate_ladder(profile, memory, hint);
+        let (candidates, candidate_count) =
+            AdaptiveKernelPlanner::candidate_ladder(profile, memory, hint);
         let new_entry = Arc::new(Mutex::new(TunerEntry {
             candidates,
             candidate_count,

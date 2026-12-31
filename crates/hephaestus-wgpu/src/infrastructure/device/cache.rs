@@ -19,9 +19,8 @@ pub(crate) struct FusionPipelineKey {
     pub(crate) input_count: u32,
     pub(crate) expression: Arc<str>,
 }
-pub(crate) type PipelineCache = Arc<
-    moirai_sync::sync::ConcurrentHashMap<PipelineKey, Arc<OnceLock<wgpu::ComputePipeline>>>,
->;
+pub(crate) type PipelineCache =
+    Arc<moirai_sync::sync::ConcurrentHashMap<PipelineKey, Arc<OnceLock<wgpu::ComputePipeline>>>>;
 
 type FusionCell = Arc<OnceLock<std::result::Result<wgpu::ComputePipeline, Arc<str>>>>;
 

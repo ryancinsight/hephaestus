@@ -140,7 +140,10 @@ fn dynamic_graph_applies_cse_folding_and_fma_contraction() {
 
     let mut ws = EmitWorkspace::new();
     let wgsl = WgslIrTarget::emit(&module, &mut ws).expect("WGSL");
-    assert!(wgsl.contains("fma("), "expected auto-contracted fma:\n{wgsl}");
+    assert!(
+        wgsl.contains("fma("),
+        "expected auto-contracted fma:\n{wgsl}"
+    );
     let ptx = PtxTarget::emit(&module, &mut ws).expect("PTX");
     assert!(ptx.contains("fma.rn.f32"), "expected PTX fma:\n{ptx}");
 }
@@ -238,7 +241,10 @@ fn synthesized_fused_kernels_lower_to_all_five_targets_and_pass_spirv_val() {
         .output()
         .is_ok_and(|o| o.status.success());
     if !has_spirv_val {
-        assert!(!require, "HEPHAESTUS_REQUIRE_SPIRV_VAL=1 but spirv-val missing");
+        assert!(
+            !require,
+            "HEPHAESTUS_REQUIRE_SPIRV_VAL=1 but spirv-val missing"
+        );
         return;
     }
 
@@ -355,8 +361,26 @@ fn adaptive_tuner_converges_and_forwards_moirai_telemetry() {
     assert_ne!(demoted_idx, 1);
 
     // Bounded FIFO eviction works at capacity 2.
-    tuner.record_outcome(sig + 1, Some(&gpu), Some(&mem), hint, 0, 20_000, false, None);
-    tuner.record_outcome(sig + 2, Some(&gpu), Some(&mem), hint, 0, 20_000, false, None);
+    tuner.record_outcome(
+        sig + 1,
+        Some(&gpu),
+        Some(&mem),
+        hint,
+        0,
+        20_000,
+        false,
+        None,
+    );
+    tuner.record_outcome(
+        sig + 2,
+        Some(&gpu),
+        Some(&mem),
+        hint,
+        0,
+        20_000,
+        false,
+        None,
+    );
     let stats = tuner.stats();
     assert_eq!(stats.entries, 2);
     assert!(stats.evictions >= 1);

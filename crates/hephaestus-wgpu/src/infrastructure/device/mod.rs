@@ -25,8 +25,8 @@ mod tests;
 
 pub use batch::BatchGuard;
 pub(crate) use batch::UniformBinding;
-pub use cache::{DEFAULT_FUSION_PIPELINE_CACHE_CAPACITY, FusionPipelineCacheStats};
 pub(crate) use cache::{BoundedFusionPipelineCache, FusionPipelineKey, PipelineCache, PipelineKey};
+pub use cache::{DEFAULT_FUSION_PIPELINE_CACHE_CAPACITY, FusionPipelineCacheStats};
 pub(super) use retention::StagingPoolAccounting;
 pub use state::WgpuDevice;
 

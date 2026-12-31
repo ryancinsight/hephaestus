@@ -25,8 +25,7 @@ use mnemosyne_arena::AlignedVec;
 use crate::adaptive::KernelSpecialization;
 use crate::error::{IrError, Result};
 use crate::ir::{
-    BinaryOp, BindingId, BufferAccess, BuiltinId, CompareOp, ComputeBuilder, ComputeModule,
-    UnaryOp,
+    BinaryOp, BindingId, BufferAccess, BuiltinId, CompareOp, ComputeBuilder, ComputeModule, UnaryOp,
 };
 use crate::scalar::{IrScalar, IrType, ScalarType, TypedValue, ValueId};
 use crate::validate::MAX_WORKGROUP_INVOCATIONS;
@@ -498,8 +497,18 @@ impl_binary_expr!(ExprAdd, BinaryOp::Add, 10, "Zero-sized `a + b` combinator.");
 impl_binary_expr!(ExprSub, BinaryOp::Sub, 11, "Zero-sized `a - b` combinator.");
 impl_binary_expr!(ExprMul, BinaryOp::Mul, 12, "Zero-sized `a * b` combinator.");
 impl_binary_expr!(ExprDiv, BinaryOp::Div, 13, "Zero-sized `a / b` combinator.");
-impl_binary_expr!(ExprMin, BinaryOp::Min, 14, "Zero-sized `min(a, b)` combinator.");
-impl_binary_expr!(ExprMax, BinaryOp::Max, 15, "Zero-sized `max(a, b)` combinator.");
+impl_binary_expr!(
+    ExprMin,
+    BinaryOp::Min,
+    14,
+    "Zero-sized `min(a, b)` combinator."
+);
+impl_binary_expr!(
+    ExprMax,
+    BinaryOp::Max,
+    15,
+    "Zero-sized `max(a, b)` combinator."
+);
 
 /// Zero-sized unary math combinator parameterized by [`UnaryOp`] discriminant.
 #[derive(Clone, Copy, Debug, Default)]
@@ -608,7 +617,12 @@ macro_rules! impl_activation_expr {
     };
 }
 
-impl_activation_expr!(ExprRelu, emit_relu, 40, "Zero-sized `max(x, 0)` ReLU combinator.");
+impl_activation_expr!(
+    ExprRelu,
+    emit_relu,
+    40,
+    "Zero-sized `max(x, 0)` ReLU combinator."
+);
 impl_activation_expr!(
     ExprSigmoid,
     emit_sigmoid,
@@ -973,7 +987,12 @@ impl<T: IrScalar> FusedExprGraph<T> {
         h
     }
 
-    fn emit_dag(&self, b: &mut ComputeBuilder, ctx: &FusedEvalContext<'_>, root: ExprNodeId) -> TypedValue<T> {
+    fn emit_dag(
+        &self,
+        b: &mut ComputeBuilder,
+        ctx: &FusedEvalContext<'_>,
+        root: ExprNodeId,
+    ) -> TypedValue<T> {
         let nodes = self.nodes.as_slice();
         let count = (root.0 as usize) + 1;
         let mut emitted: [Option<ValueId>; 64] = [None; 64];
@@ -993,7 +1012,9 @@ impl<T: IrScalar> FusedExprGraph<T> {
             let val: TypedValue<T> = match node {
                 ExprNode::Input(slot) => b.load_storage::<T>(ctx.inputs[slot as usize], ctx.index),
                 ExprNode::Param(field) => {
-                    let params = ctx.params.expect("invariant: Param node requires params binding");
+                    let params = ctx
+                        .params
+                        .expect("invariant: Param node requires params binding");
                     b.load_uniform::<T>(params, field + 1)
                 }
                 ExprNode::ConstBits(bits) => {
@@ -1026,10 +1047,22 @@ impl<T: IrScalar> FusedExprGraph<T> {
                     let vh = TypedValue::from_raw(slot_slice[hi.0 as usize].expect("DAG order"));
                     b.clamp(vx, vl, vh)
                 }
-                ExprNode::Relu(x) => emit_relu(b, TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"))),
-                ExprNode::Sigmoid(x) => emit_sigmoid(b, TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"))),
-                ExprNode::Silu(x) => emit_silu(b, TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"))),
-                ExprNode::GeluTanh(x) => emit_gelu_tanh(b, TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order"))),
+                ExprNode::Relu(x) => emit_relu(
+                    b,
+                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                ),
+                ExprNode::Sigmoid(x) => emit_sigmoid(
+                    b,
+                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                ),
+                ExprNode::Silu(x) => emit_silu(
+                    b,
+                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                ),
+                ExprNode::GeluTanh(x) => emit_gelu_tanh(
+                    b,
+                    TypedValue::from_raw(slot_slice[x.0 as usize].expect("DAG order")),
+                ),
             };
             slot_slice[i] = Some(val.raw());
         }
@@ -1050,7 +1083,7 @@ fn declare_fused_bindings<T: IrScalar>(
         inputs.push(b.storage_buffer::<T>(&name, 0, u32::from(slot), BufferAccess::ReadOnly));
     }
     let out_slot = u32::from(num_inputs);
-    let output = b.storage_buffer::<T>("out", 0, out_slot, BufferAccess::ReadWrite);
+    let output = b.storage_buffer::<T>("dst", 0, out_slot, BufferAccess::ReadWrite);
 
     let mut fields: Vec<(String, IrType)> = Vec::with_capacity((num_params as usize) + 4);
     fields.push(("len".to_owned(), IrType::Scalar(ScalarType::U32)));

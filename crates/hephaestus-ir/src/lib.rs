@@ -55,9 +55,9 @@ pub use cache::{
 pub use error::{IrError, Result};
 pub use fusion::{
     ConstF32, ConstI32, ConstScalarF32, ConstU32, ExprAdd, ExprClamp, ExprDiv, ExprFma,
-    ExprGeluTanh, ExprMax, ExprMin, ExprMul, ExprNode, ExprNodeId, ExprRelu, ExprSigmoid,
-    ExprSilu, ExprSquare, ExprSub, ExprUnary, FusedEvalContext, FusedExprGraph, Input, IrExpr,
-    IrExprExt, Literal, ReduceOp, UniformScalar, synthesize_fused_elementwise,
+    ExprGeluTanh, ExprMax, ExprMin, ExprMul, ExprNode, ExprNodeId, ExprRelu, ExprSigmoid, ExprSilu,
+    ExprSquare, ExprSub, ExprUnary, FusedEvalContext, FusedExprGraph, Input, IrExpr, IrExprExt,
+    Literal, ReduceOp, UniformScalar, synthesize_fused_elementwise,
     synthesize_fused_graph_elementwise, synthesize_fused_graph_map_reduce,
     synthesize_fused_map_reduce,
 };

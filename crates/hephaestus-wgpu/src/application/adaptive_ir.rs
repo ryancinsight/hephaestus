@@ -216,11 +216,11 @@ impl WgpuAdaptiveIrExecutor {
         })?;
         // 4 bytes for `len: u32`, optional padding for 8-byte scalars happens in caller layout;
         // default fused ABI places scalar params immediately after `len` (padded to 16 bytes).
-        let raw_len = 4_usize
-            .checked_add(params_extra.len())
-            .ok_or_else(|| HephaestusError::InvalidConfiguration {
+        let raw_len = 4_usize.checked_add(params_extra.len()).ok_or_else(|| {
+            HephaestusError::InvalidConfiguration {
                 message: "adaptive IR uniform parameter size overflows usize".to_owned(),
-            })?;
+            }
+        })?;
         let padded_len = (raw_len.max(16) + 15) & !15;
 
         let buf = device.get_uniform_buffer(padded_len as u64)?;
@@ -308,10 +308,7 @@ impl WgpuAdaptiveIrExecutor {
         };
         let elapsed_nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mem_ref = self.memory.as_deref();
-        let disp_ref = self
-            .dispatch
-            .as_deref()
-            .map(|d| (d, self.device_index));
+        let disp_ref = self.dispatch.as_deref().map(|d| (d, self.device_index));
         self.tuner.record_outcome(
             sig,
             Some(profile),
@@ -344,11 +341,10 @@ impl WgpuAdaptiveIrExecutor {
         if len == 0 {
             return Ok(KernelSpecialization::default());
         }
-        let num_inputs = u16::try_from(inputs.len()).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
+        let num_inputs =
+            u16::try_from(inputs.len()).map_err(|_| HephaestusError::InvalidConfiguration {
                 message: "adaptive IR input count exceeds u16::MAX".to_owned(),
-            }
-        })?;
+            })?;
         let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
         let num_params = u16::try_from(params_extra.len() / scalar_bytes.max(1)).map_err(|_| {
             HephaestusError::InvalidConfiguration {
@@ -369,11 +365,13 @@ impl WgpuAdaptiveIrExecutor {
                     message: format!("fused elementwise synthesis failed: {e}"),
                 })
         })?;
-        let groups = spec
-            .covering_workgroups_1d(len)
-            .ok_or_else(|| HephaestusError::DispatchFailed {
-                message: format!("fused elementwise dispatch size {len} overflows u32 workgroups"),
-            })?;
+        let groups =
+            spec.covering_workgroups_1d(len)
+                .ok_or_else(|| HephaestusError::DispatchFailed {
+                    message: format!(
+                        "fused elementwise dispatch size {len} overflows u32 workgroups"
+                    ),
+                })?;
         let params_buf = Self::upload_params(device, len, params_extra)?;
         self.dispatch_with_feedback(
             device,
@@ -414,11 +412,10 @@ impl WgpuAdaptiveIrExecutor {
         if len == 0 {
             return Ok(KernelSpecialization::default());
         }
-        let num_inputs = u16::try_from(inputs.len()).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
+        let num_inputs =
+            u16::try_from(inputs.len()).map_err(|_| HephaestusError::InvalidConfiguration {
                 message: "adaptive IR input count exceeds u16::MAX".to_owned(),
-            }
-        })?;
+            })?;
         let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
         let num_params = u16::try_from(params_extra.len() / scalar_bytes.max(1)).map_err(|_| {
             HephaestusError::InvalidConfiguration {
@@ -446,11 +443,11 @@ impl WgpuAdaptiveIrExecutor {
                 message: format!("fused graph synthesis failed: {e}"),
             })
         })?;
-        let groups = spec
-            .covering_workgroups_1d(len)
-            .ok_or_else(|| HephaestusError::DispatchFailed {
-                message: format!("fused graph dispatch size {len} overflows u32 workgroups"),
-            })?;
+        let groups =
+            spec.covering_workgroups_1d(len)
+                .ok_or_else(|| HephaestusError::DispatchFailed {
+                    message: format!("fused graph dispatch size {len} overflows u32 workgroups"),
+                })?;
         let params_buf = Self::upload_params(device, len, params_extra)?;
         self.dispatch_with_feedback(
             device,
@@ -523,11 +520,10 @@ impl WgpuAdaptiveIrExecutor {
         if len == 0 {
             return Ok((KernelSpecialization::default(), 0));
         }
-        let num_inputs = u16::try_from(inputs.len()).map_err(|_| {
-            HephaestusError::InvalidConfiguration {
+        let num_inputs =
+            u16::try_from(inputs.len()).map_err(|_| HephaestusError::InvalidConfiguration {
                 message: "adaptive IR input count exceeds u16::MAX".to_owned(),
-            }
-        })?;
+            })?;
         let scalar_bytes = T::SCALAR_TYPE.byte_size() as usize;
         let num_params = u16::try_from(params_extra.len() / scalar_bytes.max(1)).map_err(|_| {
             HephaestusError::InvalidConfiguration {
@@ -541,11 +537,13 @@ impl WgpuAdaptiveIrExecutor {
         let (cand_idx, spec) = self
             .tuner
             .select(sig, Some(&profile), self.memory.as_deref(), hint);
-        let groups = spec
-            .covering_workgroups_1d(len)
-            .ok_or_else(|| HephaestusError::DispatchFailed {
-                message: format!("fused map-reduce dispatch size {len} overflows u32 workgroups"),
-            })?;
+        let groups =
+            spec.covering_workgroups_1d(len)
+                .ok_or_else(|| HephaestusError::DispatchFailed {
+                    message: format!(
+                        "fused map-reduce dispatch size {len} overflows u32 workgroups"
+                    ),
+                })?;
         if partials_out.len() < groups as usize {
             return Err(HephaestusError::LengthMismatch {
                 host_len: partials_out.len(),

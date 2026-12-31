@@ -9,9 +9,7 @@ use hephaestus_core::{
     AdaptiveDispatchRegulator, ComputeDevice, FusedElementwiseOps, FusedExpression,
     SystemMemoryRegulator, Wgsl,
 };
-use hephaestus_ir::{
-    BinaryOp, FusedExprGraph, Input, IrExprExt, ReduceOp, UniformScalar,
-};
+use hephaestus_ir::{BinaryOp, FusedExprGraph, Input, IrExprExt, ReduceOp, UniformScalar};
 use hephaestus_wgpu::{
     DEFAULT_FUSION_PIPELINE_CACHE_CAPACITY, WgpuAdaptiveIrExecutor, WgpuDevice, WgpuFusionOps,
 };
@@ -36,7 +34,9 @@ fn live_gpu_executes_monomorphized_fused_and_dag_and_map_reduce_kernels() {
         return;
     };
 
-    let mem = Arc::new(SystemMemoryRegulator::from_profiles(&[device.device_profile()]));
+    let mem = Arc::new(SystemMemoryRegulator::from_profiles(&[
+        device.device_profile()
+    ]));
     let disp = Arc::new(AdaptiveDispatchRegulator::new());
     let mut exec = WgpuAdaptiveIrExecutor::with_regulators(Some(mem), Some(disp.clone()), 0);
 
@@ -138,7 +138,10 @@ fn live_gpu_executes_monomorphized_fused_and_dag_and_map_reduce_kernels() {
         })
         .sum();
     let rel_err = (gpu_sum - cpu_sum).abs() / cpu_sum.max(1.0);
-    assert!(rel_err < 1e-5, "fused map-reduce sum gpu={gpu_sum} cpu={cpu_sum} rel={rel_err}");
+    assert!(
+        rel_err < 1e-5,
+        "fused map-reduce sum gpu={gpu_sum} cpu={cpu_sum} rel={rel_err}"
+    );
 
     // 4. Single-pass fused map-reduce Max: max(|a - b|)
     let (_, max_partials) = exec
@@ -164,11 +167,17 @@ fn live_gpu_executes_monomorphized_fused_and_dag_and_map_reduce_kernels() {
         .zip(&b_host)
         .map(|(&x, &y)| (x - y).abs())
         .fold(f32::MIN, f32::max);
-    assert!((gpu_max - cpu_max).abs() < 1e-5, "gpu_max={gpu_max} cpu_max={cpu_max}");
+    assert!(
+        (gpu_max - cpu_max).abs() < 1e-5,
+        "gpu_max={gpu_max} cpu_max={cpu_max}"
+    );
 
     // Confirm Moirai received telemetry from real GPU executions.
     let stats = exec.tuner().stats();
-    assert!(stats.observations >= 4, "expected >=4 tuner observations, got {stats:?}");
+    assert!(
+        stats.observations >= 4,
+        "expected >=4 tuner observations, got {stats:?}"
+    );
     assert!(
         disp.effective_weight_multiplier(0, hephaestus_core::WorkloadKind::GeneralCompute) > 0.0
     );
@@ -231,13 +240,27 @@ fn fused_single_pass_vs_unfused_three_pass_comparison() {
     // Warm up fused kernel across candidate ladder
     for _ in 0..6 {
         let _ = exec
-            .execute_fused_elementwise(&device, "bench_fused_silu", fused_expr, &[&a, &b], &out, &[])
+            .execute_fused_elementwise(
+                &device,
+                "bench_fused_silu",
+                fused_expr,
+                &[&a, &b],
+                &out,
+                &[],
+            )
             .expect("warmup fused");
     }
     let t_fused = Instant::now();
     for _ in 0..10 {
         let _ = exec
-            .execute_fused_elementwise(&device, "bench_fused_silu", fused_expr, &[&a, &b], &out, &[])
+            .execute_fused_elementwise(
+                &device,
+                "bench_fused_silu",
+                fused_expr,
+                &[&a, &b],
+                &out,
+                &[],
+            )
             .expect("bench fused");
     }
     let fused_us = t_fused.elapsed().as_micros() / 10;
