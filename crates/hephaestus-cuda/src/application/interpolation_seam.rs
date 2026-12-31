@@ -75,9 +75,11 @@ fn interpolation_source<T: DialectScalar<CudaC>>(mode: InterpolationMode) -> Str
     unsigned int lower = 0u;
     {ty} frac = ({ty})0.0;
     if (in_len > 1u && out_len > 1u) {{
-        {ty} src = ({ty})out_idx * ({ty})(in_len - 1u) / ({ty})(out_len - 1u);
-        lower = min((unsigned int)src, in_len - 1u);
-        frac = src - ({ty})lower;
+        unsigned long long num = (unsigned long long)out_idx * (unsigned long long)(in_len - 1u);
+        unsigned long long den = (unsigned long long)(out_len - 1u);
+        lower = (unsigned int)(num / den);
+        unsigned long long rem = num % den;
+        frac = ({ty})((double)rem / (double)den);
     }}
     int lower_off = in_base + (int)lower * in_stride_axis;
 

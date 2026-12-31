@@ -1,6 +1,6 @@
 [package]
 name = "hephaestus-cuda"
-version = "0.51.5"
+version = "0.51.6"
 rust-version.workspace = true
 edition.workspace = true
 authors.workspace = true

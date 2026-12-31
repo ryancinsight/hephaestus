@@ -71,7 +71,7 @@ where
     T: DialectScalar<CudaC> + IdentityToken<Op::ReduceOp, CudaC>,
 {
     format!(
-        r#"
+        r#"{prelude}
 struct MapReductionMeta {{
     unsigned int shape[8];
     int a_strides[8];
@@ -122,6 +122,7 @@ extern "C" __global__ void map_reduction_kernel(
     }}
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN,
         identity = <T as IdentityToken<Op::ReduceOp, CudaC>>::TOKEN,
         expr = Op::EXPR,

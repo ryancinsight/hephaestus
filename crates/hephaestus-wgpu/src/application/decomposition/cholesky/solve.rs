@@ -377,7 +377,12 @@ pub(crate) fn device_solve(
         for (dispatch, bind_group) in dispatches.iter().zip(&bind_groups) {
             pass.set_pipeline(pipeline_for(dispatch.kernel));
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(dispatch.workgroups, 1, 1);
+            let groups = crate::application::pipeline::validate_workgroups_1d(
+                device,
+                dispatch.workgroups,
+                "hephaestus-cholesky-solve",
+            )?;
+            pass.dispatch_workgroups(groups, 1, 1);
         }
     }
     device.flush_batch()?;

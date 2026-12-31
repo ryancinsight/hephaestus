@@ -154,6 +154,11 @@ impl GpuQrDecomposition {
                 ],
             });
 
+        let groups = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            meta.m,
+            "hephaestus-qr-panel",
+        )?;
         let mut encoder = device
             .inner()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -166,7 +171,7 @@ impl GpuQrDecomposition {
             });
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(meta.m, 1, 1);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
         device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));

@@ -31,15 +31,21 @@ fn source_coordinate<T: Scalar>(
     out_len: usize,
     in_len: usize,
 ) -> Result<(usize, T)> {
-    if in_len == 1 || out_len == 1 {
+    if in_len == 1 || out_len == 1 || out_idx == 0 {
         return Ok((0, T::ZERO));
     }
-    let numerator = element_count::<T>(out_idx)? * element_count::<T>(in_len - 1)?;
-    let denominator = element_count::<T>(out_len - 1)?;
-    let src = numerator / denominator;
-    let lower = out_idx * (in_len - 1) / (out_len - 1);
-    let lower = lower.min(in_len - 1);
-    let frac = src - element_count::<T>(lower)?;
+    if out_idx >= out_len - 1 {
+        return Ok((in_len - 1, T::ZERO));
+    }
+    // Exact integer quotient & remainder avoids both f16 overflow and f32
+    // rounding of `out_idx * (in_len - 1)` above 2^24.
+    let num = (out_idx as u128) * ((in_len - 1) as u128);
+    let den = (out_len - 1) as u128;
+    let lower = usize::try_from(num / den)
+        .unwrap_or(in_len - 1)
+        .min(in_len - 1);
+    let rem = usize::try_from(num % den).unwrap_or(0);
+    let frac = element_count::<T>(rem)? / element_count::<T>(out_len - 1)?;
     Ok((lower, frac))
 }
 
@@ -125,5 +131,31 @@ where
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_coordinate;
+
+    #[test]
+    fn source_coordinate_preserves_precision_on_large_axes() {
+        let (lower, frac) = source_coordinate::<f32>(20_000, 30_000, 20_000).expect("coords");
+        let expected_num = 20_000u128 * 19_999u128;
+        let expected_den = 29_999u128;
+        assert_eq!(
+            lower,
+            usize::try_from(expected_num / expected_den).expect("fits usize")
+        );
+        let expected_frac = ((expected_num % expected_den) as f32) / (expected_den as f32);
+        assert!(
+            (frac - expected_frac).abs() < 1e-6,
+            "frac {frac} drifted from {expected_frac}"
+        );
+
+        let (last_lower, last_frac) =
+            source_coordinate::<f32>(29_999, 30_000, 20_000).expect("last coords");
+        assert_eq!(last_lower, 19_999);
+        assert_eq!(last_frac, 0.0);
     }
 }

@@ -190,6 +190,11 @@ pub fn split_packed_lu(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
+        let workgroups = crate::application::pipeline::validate_workgroups_1d(
+            device,
+            workgroups,
+            "hephaestus-split-packed-lu",
+        )?;
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
     device.flush_batch()?;

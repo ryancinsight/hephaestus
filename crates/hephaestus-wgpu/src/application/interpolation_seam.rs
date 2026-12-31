@@ -76,7 +76,7 @@ fn interpolation_shader<T: DialectScalar<Wgsl>>(
             .to_string(),
     };
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> ameta: InterpolationMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
@@ -97,9 +97,51 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var lower: u32 = 0u;
     var frac: {ty} = {ty}(0.0);
     if (in_len > 1u && out_len > 1u) {{
-        let src = {ty}(out_idx) * {ty}(in_len - 1u) / {ty}(out_len - 1u);
-        lower = min(u32(src), in_len - 1u);
-        frac = src - {ty}(lower);
+        // Exact 32x32->64-bit unsigned mul + shift-subtract div/rem avoids f16
+        // overflow and f32 precision loss above 2^24.
+        let a = out_idx;
+        let b = in_len - 1u;
+        let den = out_len - 1u;
+        let a_lo = a & 0xffffu;
+        let a_hi = a >> 16u;
+        let b_lo = b & 0xffffu;
+        let b_hi = b >> 16u;
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+        let mid = p1 + p2;
+        let carry_mid = select(0u, 65536u, mid < p1);
+        let lo = p0 + (mid << 16u);
+        let carry_lo = select(0u, 1u, lo < p0);
+        let hi = p3 + (mid >> 16u) + carry_mid + carry_lo;
+        var q: u32 = 0u;
+        var r: u32 = 0u;
+        if (hi == 0u) {{
+            q = lo / den;
+            r = lo % den;
+        }} else {{
+            for (var bit: i32 = 31; bit >= 0; bit = bit - 1) {{
+                let next_bit = (hi >> u32(bit)) & 1u;
+                let r_high = (r >> 31u) != 0u;
+                r = (r << 1u) | next_bit;
+                if (r_high || r >= den) {{
+                    r = r - den;
+                }}
+            }}
+            for (var bit: i32 = 31; bit >= 0; bit = bit - 1) {{
+                let shift = u32(bit);
+                let next_bit = (lo >> shift) & 1u;
+                let r_high = (r >> 31u) != 0u;
+                r = (r << 1u) | next_bit;
+                if (r_high || r >= den) {{
+                    r = r - den;
+                    q = q | (1u << shift);
+                }}
+            }}
+        }}
+        lower = min(q, in_len - 1u);
+        frac = {ty}(f32(r) / f32(den));
     }}
     let lower_off = in_base + i32(lower) * ameta.in_strides.x;
 
@@ -110,6 +152,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(out_off)] = value;
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_INTERPOLATION_META,
         ty = ty,
         wg = width.get(),
@@ -244,5 +287,18 @@ where
         device.flush_batch()?;
         device.queue().submit(Some(encoder.finish()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_interpolation_shader_emits_prelude_and_u64_math() {
+        let src =
+            interpolation_shader::<eunomia::F16>(BlockWidth::DEFAULT, InterpolationMode::Linear);
+        assert!(src.starts_with("enable f16;"));
+        assert!(src.contains("a_lo * b_lo"));
     }
 }

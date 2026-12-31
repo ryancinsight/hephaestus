@@ -16,7 +16,7 @@ pub(crate) struct SparseSpmvKernel<T>(pub(crate) PhantomData<T>);
 
 pub(crate) fn spmv_shader_source<T: DialectScalar<CudaC>>() -> String {
     format!(
-        r#"
+        r#"{prelude}
 extern "C" __global__ void spmv_kernel(
     const {ty}* values,
     const unsigned int* col_indices,
@@ -39,6 +39,7 @@ extern "C" __global__ void spmv_kernel(
     y[row] = acc;
 }}
 "#,
+        prelude = T::PRELUDE,
         ty = T::TYPE_TOKEN
     )
 }

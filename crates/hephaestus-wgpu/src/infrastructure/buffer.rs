@@ -70,6 +70,12 @@ impl<T> WgpuBuffer<T> {
     pub(crate) fn belongs_to(&self, owner: &PipelineCache) -> bool {
         std::sync::Arc::ptr_eq(&self.owner, owner)
     }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn owner(&self) -> &PipelineCache {
+        &self.owner
+    }
 }
 
 impl<T> std::ops::Deref for WgpuBuffer<T> {

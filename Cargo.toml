@@ -28,11 +28,11 @@ categories = ["science", "hardware-support"]
 # â”€â”€ Local Workspace Crates â”€â”€
 hephaestus-conformance = { path = "crates/hephaestus-conformance" }
 hephaestus-core = { version = "0.53.4", path = "crates/hephaestus-core" }
-hephaestus-ir = { version = "0.1.5", path = "crates/hephaestus-ir" }
-hephaestus-wgpu = { version = "0.51.10", path = "crates/hephaestus-wgpu" }
-hephaestus-cuda = { version = "0.51.5", path = "crates/hephaestus-cuda", default-features = false }
-hephaestus-rocm = { version = "0.51.5", path = "crates/hephaestus-rocm", default-features = false }
-hephaestus-metal = { version = "0.51.10", path = "crates/hephaestus-metal" }
+hephaestus-ir = { version = "0.1.6", path = "crates/hephaestus-ir" }
+hephaestus-wgpu = { version = "0.51.11", path = "crates/hephaestus-wgpu" }
+hephaestus-cuda = { version = "0.51.6", path = "crates/hephaestus-cuda", default-features = false }
+hephaestus-rocm = { version = "0.51.6", path = "crates/hephaestus-rocm", default-features = false }
+hephaestus-metal = { version = "0.51.11", path = "crates/hephaestus-metal" }
 
 # â”€â”€ GPU â”€â”€
 # Hephaestus owns the Atlas WGPU ABI; consumers pin this exact major.

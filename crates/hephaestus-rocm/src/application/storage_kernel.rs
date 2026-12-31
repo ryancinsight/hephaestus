@@ -27,6 +27,8 @@ use crate::infrastructure::{DevicePtr, RocmBuffer};
 pub struct RocmStorageBinding<'a> {
     binding: u32,
     ptr: DevicePtr,
+    #[cfg(feature = "rocm")]
+    owner: &'a std::sync::Arc<crate::infrastructure::device::RocmContext>,
     marker: PhantomData<&'a ()>,
 }
 
@@ -38,6 +40,8 @@ impl<'a> RocmStorageBinding<'a> {
         Self {
             binding,
             ptr: buffer.raw(),
+            #[cfg(feature = "rocm")]
+            owner: buffer.owner_context(),
             marker: PhantomData,
         }
     }
@@ -155,6 +159,13 @@ impl<'a, P: Pod, const N: usize> MultiStorageKernel<RocmDevice, P, [RocmStorageB
                         "ROCm multi-storage kernel expected binding {expected}, got {}",
                         actual.binding
                     ),
+                });
+            }
+            #[cfg(feature = "rocm")]
+            if !std::sync::Arc::ptr_eq(actual.owner, &device.context) {
+                return Err(HephaestusError::DispatchFailed {
+                    message: "ROCm multi-storage binding belongs to a different ROCm device"
+                        .to_string(),
                 });
             }
         }

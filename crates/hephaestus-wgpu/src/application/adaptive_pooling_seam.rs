@@ -72,7 +72,7 @@ fn adaptive_pooling_shader<T: DialectScalar<Wgsl>>(
         ),
     };
     format!(
-        r#"{meta}
+        r#"{prelude}{meta}
 @group(0) @binding(0) var<uniform> ameta: AdaptivePoolingMeta;
 @group(0) @binding(1) var<storage, read> input: array<{ty}>;
 @group(0) @binding(2) var<storage, read_write> out: array<{ty}>;
@@ -100,6 +100,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     out[u32(out_off)] = value;
 }}
 "#,
+        prelude = T::PRELUDE,
         meta = WGSL_ADAPTIVE_POOLING_META,
         ty = ty,
         wg = width.get(),
