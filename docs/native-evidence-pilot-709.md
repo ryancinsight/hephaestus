@@ -1,9 +1,13 @@
 # Prospective native trace producer, #709
 
-This source-only parser is not connected to CI, the release workflow or an
-Atlas trusted adapter registry. It does not request tokens, upload artifacts,
-change permissions, accept a publication receipt, run Cargo or authorize
-production. This candidate deliberately stops before manufacturing an inventory.
+The R1–R4 parser alone was not connected to CI. The prospective R5/R6
+candidate adds typed test-only F64 markers and a draft-only, read-only
+inventory-discovery workflow. Neither is connected to a release workflow or
+Atlas trusted adapter registry. The proposed draft workflow (not run here)
+would collect native diagnostic artifacts using one pinned upload action,
+not request tokens, publish, change permissions or authorize production.
+The initial discovery stage deliberately cannot manufacture a reviewed
+inventory or a trusted receipt.
 
 ## Current exact master witness
 
@@ -36,7 +40,57 @@ skipped identities. No actual list, source/toolchain/attempt artifact or
 independently reviewed outer inventory is available. The synthetic controls
 exercise the parser but are not native evidence.
 
-## Prospective read-only producer, not yet implemented as a workflow
+## Prospective draft inventory workflow (no trusted producer yet)
+
+The dedicated workflow `.github/workflows/native-receipt-draft.yml` is
+conditionally runnable only on the same-repository draft
+`codex/native-receipt-pilot-709` against exact base master
+`f4f49c847de08d46895ac9887a332dce8be64c0c`. It has no push, release,
+dispatch, schedule or privileged event trigger; contents:read only, no
+release environment, OIDC, API token, or publication route. Checkout
+credentials are not persisted; native subprocesses receive a limited
+environment, private job Cargo home and distinct build/target roots. All
+registered graph identities are unchanged (256 locked packages, official
+crates.io registry only outside the workspace, no Apollo). Only the
+previously reviewed source paths may differ from the pinned base.
+Exact source and locked inputs are checked before and after every role.
+
+Each Linux/macOS lane observes the current modes in original order,
+retaining default and no-default features and native adapter requirements.
+A fresh private `cargo test --no-run --message-format json` identifies
+actual compiler features/profile/source and prebuilt native test binaries.
+Each full nextest list before and after its corresponding original run
+must match, with regular executable identity, private target/build
+location, package source, digest and inode unchanged. Native commands
+use the pinned Atlas process-tree supervisor and strict checkout provider;
+no local native command was executed for this source candidate.
+The raw list, compiler output, process outcomes, hashes, separate trace,
+typed observations and projected full candidate inventory are preserved.
+Observed inventories are explicitly marked independently_reviewed=false;
+self-derived observations do not authorize release qualification.
+
+R5 test-only shared F64 helper preserves the exact three original numerical
+assertions and acquisition labels/features. It reports typed actual
+per-case adapter/feature identity and exactly one feature-unavailable or
+numeric-complete terminal marker; acquisition error/missing identity is
+separate and fails the mandatory route rather than silently returning.
+The prospective trace parser requires all three typed results and same
+strict actual lane adapter, rejects legacy/silent/foreign/contradictory
+results; it does not use archived no-notice behavior to establish success.
+
+Draft artifacts are explicitly named `draft-native-inventory-...`, not
+`atlas-qualification-...`, contain no `evidence.json` and set
+release_eligible=false. The event context records candidate head, distinct
+PR merge/workflow SHA and run/attempt/job key without an API token. Its actual
+numeric Actions job ID/attempt/step proof must be authenticated independently
+from official completed-run metadata after hosting; candidate payload cannot
+supply proof authority. Verify the actual event/ref/list JSON/compiled artifact
+shapes through the read-only hosted draft before relying on any of them.
+If base advances, the draft guard intentionally fails and a new exact review
+is required. No candidate or historical trace proves qualification for a
+landed release.
+
+## Subsequent prospective producer requirements
 
 A separately reviewed exact-master manual job should first reproduce the
 existing mode setup/actions, locked registry requirements and mandatory
@@ -144,9 +198,14 @@ SHA-256 as specified by the shared verifier. This transport permits only
 diagnostic evidence files; no release asset, environment, write permission,
 crates.io token or OIDC. Keep production policy and evidence adapter maps
 empty. Independently review, then qualify this actual future transport
-on both real lanes and exact completed-run verifier. No active producer
-or trusted adapter is supplied here because complete reviewed full-list
-contracts and current exact workflow/job/step identities are not established.
+on both real lanes and exact completed-run verifier. No trusted producer or adapter is supplied here because complete reviewed
+full-list contracts and current exact workflow/job/step identities are not
+established. First retain actual draft diagnostic artifacts and have a
+separate reviewer compare the complete candidate test/ignored names against
+the registered source, exact feature graph, and prior native case coverage.
+Only then prepare an immutable review policy and separate read-only
+Atlas-format transport on an approved landed revision. Draft diagnostics can
+never be promoted into a landed release receipt.
 
 ## Local source controls
 
@@ -165,3 +224,15 @@ malformed UUID, wrong profile, false/missing/duplicate/late warning, wrong
 threshold, unpaired status, retry/abort/trailing events and misplaced capability
 notice) also reject. All five original archived mode traces still replay, diagnostic
 only. The parser is not a completed/native production qualification.
+
+## Additional source controls for the draft candidate
+
+Use `python3 -B -m unittest scripts.native_receipt.test_pilot scripts.native_receipt.test_capture`.
+The typed F64 cases reject absent positive markers, a missing capability result,
+acquisition failure, adapter disagreement, duplicate result or contradictory
+feature result. The independent R4 historic parser stays separate. Draft
+controls exercise exact command selection, one-stream nextest output, full
+compiler source/features/profile, private test artifact and hash, draft
+repository/ref/head/base/run and workflow scope. Source-only tests do not
+prove actual Rust builds, warning-denied lint, provider installation, GitHub
+workflow resolution, full nextest list schema or native device results.
