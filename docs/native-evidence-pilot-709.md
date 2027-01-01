@@ -113,4 +113,9 @@ cardinalities but not real outer test names. They reject target/backend,
 missed/duplicated/failed inner or outer names, fabricated or missing skip
 identity, bad result/timeout, altered phases, wrong source package
 identity and malformed JSON. Local historical replay used exact official
-job-log data, but never a synthetic/native label switch into production.
+job-log data, but never a synthetic/native label switch into production. A
+separate local replay mutated fifteen actual archived Vulkan mode/isolated
+traces (wrong wrapper/summary/start counts and order, malformed/extra markers,
+misplaced QR, oversized device/case/phase intervals, and wrong filtered count);
+all rejected. All five original archived mode traces still replay, diagnostic
+only. The parser is not a completed/native production qualification.

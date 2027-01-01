@@ -61,18 +61,20 @@ def fixture(mode):
     cases = [(*test, False, "") for test in outer] + [(*test, True, "ignored") for test in skipped_names]
     packages = {p:PACKAGE_IDS[p] for p in {PKG,other_owner}}
     listing, policy = fixture_listing(cases,packages)
-    lines = ["Nextest run ID synthetic", f"Starting {total} tests across 2 binaries"]
+    lines = ["Nextest run ID synthetic", f"Starting {total} tests across {len(policy.binaries)} binaries ({skipped} tests skipped)"]
     for i,(binary,test) in enumerate(outer,1):
-        lines.append(f"PASS [  1.000s] ({i}/{total}) {binary} {test}")
+        duration = "1.000" if i == 1 else "0.001"
+        lines.append(f"PASS [  {duration}s] ({i}/{total}) {binary} {test}")
         if i != 1: continue
         lines.extend(("stdout ───","running 1 test",f"test {test} ... ok",
-                      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.99s",
+                      f"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; {skipped} filtered out; finished in 0.99s",
                       "stderr ───","wgpu-contract device begin",f"wgpu-contract device end elapsed_ms=1 adapter=Some({adapter})"))
         for j,name in enumerate(names,1):
             lines.append(f"wgpu-contract {j}/{count} begin {name}")
             if default and name == "contract::qr_accumulated_q_matches_host_reference":
                 lines.extend(phases(adapter))
-            lines.append(f"wgpu-contract {j}/{count} end {name} elapsed_ms=1 failed=false")
+            elapsed = 20 if default and name == "contract::qr_accumulated_q_matches_host_reference" else 1
+            lines.append(f"wgpu-contract {j}/{count} end {name} elapsed_ms={elapsed} failed=false")
         lines.append(f"[contract summary] {count} cases in 0.75 s; top 10 slowest:")
         lines.extend(f"1.0 ms {name}" for name in names[:10])
         lines.append("")
@@ -98,19 +100,48 @@ class Pilot(unittest.TestCase):
             (b"1/241 begin contract::upload_download_round_trips_values", b"1/241 begin contract::substitute"),
             (b"failed=false",b"failed=true"),
             (b"PASS [  1.000s] (1/203)",b"PASS [  60.000s] (1/203)"),
-            (b"PASS [  1.000s] (2/203)",b"PASS [  1.000s] (1/203)"),
+            (b"PASS [  0.001s] (2/203)",b"PASS [  0.001s] (1/203)"),
             (b"203 passed, 5 skipped",b"203 passed, 4 skipped"),
             (b"qr-q 2048x129 end host-q",b"qr-q 2048x129 end factor"),
             (b"241 cases in 0.75 s",b"241 cases in 1.75 s"),
             (b"synthetic_case_final",b"substituted_case_final"),
             (b"\nSummary ",b"\nTIMEOUT [60s]\nSummary "),
             (b"\nSummary ",b"\nSummary malformed\nSummary "),
+            (b"finished in 0.99s", b"finished in 600.00s"),
+            (b"5 filtered out", b"999 filtered out"),
+            (b"Summary [  5.000s]", b"Summary [  0.001s]"),
+            (b"across 2 binaries (5 tests skipped)", b"across 999 binaries (999 tests skipped)"),
+            (b"wgpu-contract device begin", b"wgpu-contract device begin\nwgpu-contract\tdevice begin"),
+            (b"device end elapsed_ms=1", b"device end elapsed_ms=900000"),
+            (b"end contract::upload_download_round_trips_values elapsed_ms=1",
+             b"end contract::upload_download_round_trips_values elapsed_ms=900000"),
+            (b"70x35 end host-q elapsed_ms=1", b"70x35 end host-q elapsed_ms=900000"),
+            (b"70x35 end host-q elapsed_ms=1", b"70x35 end host-q elapsed_ms=20"),
         )
         for source,target in mutations:
             with self.subTest(mutation=target):
                 self.assertIn(source,raw)
                 with self.assertRaises(ValueError):
                     pilot_mode(raw.replace(source,target,1),encode(listing),"wgpu-default",REGISTRATION,policy,packages)
+
+    def test_ordering_and_qr_binding(self):
+        raw,listing,policy,packages=fixture("wgpu-default")
+        lines=raw.splitlines()
+        start=next(i for i,line in enumerate(lines) if line.startswith(b"Starting "))
+        summary=next(i for i,line in enumerate(lines) if line.startswith(b"Summary "))
+        first=next(i for i,line in enumerate(lines) if line.startswith(b"PASS "))
+        last=next(i for i,line in enumerate(lines) if line.startswith(b"accumulated Q adapter="))
+        begin=next(i for i,line in enumerate(lines) if b"1/241 begin " in line)
+        for index,insert in ((start,first+2),(summary,first)):
+            changed=lines.copy()
+            item=changed.pop(index)
+            changed.insert(insert,item)
+            with self.assertRaises(ValueError):
+                pilot_mode(b"\n".join(changed),encode(listing),"wgpu-default",REGISTRATION,policy,packages)
+        changed=lines[:last]+lines[last+21:]
+        changed[begin+1:begin+1]=lines[last:last+21]
+        with self.assertRaises(ValueError):
+            pilot_mode(b"\n".join(changed),encode(listing),"wgpu-default",REGISTRATION,policy,packages)
 
     def test_wrong_list(self):
         raw,obj,policy,packages = fixture("wgpu-default")
@@ -136,7 +167,7 @@ class Pilot(unittest.TestCase):
         packages={PKG:PACKAGE_IDS[PKG]}
         cases=[(*ISOLATED,True,"")]+[(ISOLATED[0],f"synthetic_{i}",False,"ignored") for i in range(33)]
         obj,policy=fixture_listing(cases,packages)
-        lines=["Starting 1 test across 1 binary",
+        lines=["Starting 1 test across 1 binary (33 tests skipped)",
                f"PASS [  1.000s] (1/1) {ISOLATED[0]} {ISOLATED[1]}",
                "stdout ───","running 1 test",f"test {ISOLATED[1]} ... ok",
                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.99s",
@@ -147,6 +178,15 @@ class Pilot(unittest.TestCase):
             pilot_isolated(data.replace(b"33 skipped",b"32 skipped"),encode(obj),"Vulkan",policy,packages)
         with self.assertRaises(ValueError):
             pilot_isolated(data,encode(obj),"Metal",policy,packages)
+        for extra in (b"wgpu-contract 1/241 end forged elapsed_ms=999999 failed=true",
+                      b"wgpu-contract\tdevice begin", b"[contract summary] 241 cases"):
+            with self.assertRaises(ValueError):
+                pilot_isolated(data.replace(
+                    b"accumulated Q adapter=",extra+b"\naccumulated Q adapter=",1),
+                    encode(obj),"Vulkan",policy,packages)
+        with self.assertRaises(ValueError):
+            pilot_isolated(data.replace(b"70x35 end host-q elapsed_ms=1",
+                b"70x35 end host-q elapsed_ms=900000"),encode(obj),"Vulkan",policy,packages)
 
 
 if __name__ == "__main__":
