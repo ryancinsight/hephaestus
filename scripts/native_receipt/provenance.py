@@ -42,11 +42,11 @@ def digest(path: Path):
         return hashlib.file_digest(f,"sha256").hexdigest()
 
 
-def git(root: Path,*args: str):
+def git(root: Path,*args: str,input: bytes | None = None):
     env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_NO_LAZY_FETCH="1")
     return subprocess.check_output(["git","--no-replace-objects","--no-optional-locks",
-        "-c","core.fsmonitor=false","-C",str(root),*args],timeout=20,env=env)
+        "-c","core.fsmonitor=false","-C",str(root),*args],timeout=20,env=env,input=input)
 
 
 def load_provider(root: Path):
@@ -82,6 +82,7 @@ def source(root: Path,revision: str,strict):
           "wrong draft source identity")
     # Exact base manifest/lock identity before any Cargo execution. The locked
     # graph was source-reviewed: all registry sources official, no Apollo.
+    check(git(root,"merge-base",BASE,revision).decode().strip()==BASE,"draft is not based on exact reviewed master")
     changed=git(root,"diff","--name-only","-z",BASE,revision).decode().split("\0")
     allowed_tests = {
         "crates/hephaestus-wgpu/tests/contracts.rs",
@@ -180,3 +181,43 @@ def bind_compiler_artifacts(compiled: dict,listed: dict):
     for identity in listed:
         check(all(compiled[identity][key]==listed[identity][key] for key in ("path","sha256","device","inode")),
               "compiled and nextest native binary identity differs")
+
+
+def verify_local_merge_context(root: Path,context: dict):
+    """Inspect the event's exact merge object if already local; never fetch it.
+
+    Checkout intentionally holds only the PR head. A merge object can be out
+    of that ancestry. The diagnostic still explicitly records unverified
+    observed values, and only a later independent official observer can
+    authenticate the completed run.
+    """
+    merge=context["reported_merge_sha"]
+    check(re.fullmatch(r"[0-9a-f]{40}",merge) is not None
+          and context["reported_workflow_sha"]==merge
+          and context["head"]!=merge and context["base"]==BASE,
+          "inconsistent local merge context")
+    result=dict(context,official_run_identity_verified=False,official_job_id_verified=False)
+    # GIT_NO_LAZY_FETCH and no alternate object checkout are enforced by git().
+    # Batch-check distinguishes a missing object from an unexpected Git error;
+    # only a genuine missing object permits an explicitly unverified record.
+    object_kind=git(root,"cat-file","--batch-check=%(objectname) %(objecttype)",
+                    input=(merge+"\n").encode("ascii")).decode().strip()
+    if object_kind==f"{merge} missing":
+        result["local_merge_object_status"]="not_available_no_fetch"
+        result["merge_parent_workflow_locally_verified"]=False
+        return result
+    check(object_kind==f"{merge} commit","reported merge object is not a commit")
+    parents=git(root,"rev-list","--parents","-n","1",merge).decode().split()
+    check(parents==[merge,BASE,context["head"]],"reported merge object has wrong exact parents")
+    tree=git(root,"rev-parse",f"{merge}^{{tree}}").decode().strip()
+    check(tree==git(root,"rev-parse",f"{context['head']}^{{tree}}").decode().strip(),
+          "reported merge tree is not the exact candidate tree")
+    payload=git(root,"show",f"{merge}:{WORKFLOW}")
+    check(payload==git(root,"show",f"{context['head']}:{WORKFLOW}")
+          and hashlib.sha256(payload).hexdigest()==digest(root/WORKFLOW),
+          "reported workflow blob is not the exact candidate workflow")
+    result["merge_parent_workflow_locally_verified"]=True
+    result["local_merge_object_status"]="validated_parents_tree_workflow"
+    result["local_merge_tree"]=tree
+    result["local_merge_workflow_sha256"]=hashlib.sha256(payload).hexdigest()
+    return result

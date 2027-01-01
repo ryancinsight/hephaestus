@@ -2,12 +2,14 @@
 from pathlib import Path
 import json
 import copy
+import subprocess
+from unittest.mock import patch
 import tempfile
 import unittest
 
 from .capture import HOST, ROUTES, diagnostic_observations, selected_trace, selection, draft_context
-from .inventory import observe_listing
-from .provenance import binary_receipts, compiler_receipts, bind_compiler_artifacts, BASE, WORKFLOW
+from .inventory import observe_listing, ReviewedListing
+from .provenance import binary_receipts, compiler_receipts, bind_compiler_artifacts, verify_local_merge_context, BASE, WORKFLOW
 from .test_pilot import REGISTRATION, encode, fixture
 
 
@@ -144,6 +146,21 @@ class Capture(unittest.TestCase):
         context=draft_context(event,env,revision,"vulkan")
         self.assertIs(context["official_job_id_verified"],False)
         self.assertEqual(context["head"],revision)
+        self.assertIs(context["merge_parent_workflow_locally_verified"],False)
+        self.assertIs(context["official_run_identity_verified"],False)
+        self.assertIsNone(context["event_test_merge_sha"])
+        bound_event=copy.deepcopy(event)
+        bound_event["pull_request"]["merge_commit_sha"]=env["GITHUB_SHA"]
+        self.assertIs(draft_context(bound_event,env,revision,"vulkan")["event_test_merge_sha_agrees"],True)
+        bad_event=copy.deepcopy(event)
+        bad_event["pull_request"]["merge_commit_sha"]="c"*40
+        with self.assertRaises(ValueError):
+            draft_context(bad_event,env,revision,"vulkan")
+        for bad_env in (dict(env,GITHUB_WORKFLOW_SHA="d"*40),
+                        dict(env,GITHUB_SHA=revision,GITHUB_WORKFLOW_SHA=revision),
+                        dict(env,GITHUB_SHA=BASE,GITHUB_WORKFLOW_SHA=BASE)):
+            with self.assertRaises(ValueError):
+                draft_context(event,bad_env,revision,"vulkan")
         for key,value in (("GITHUB_EVENT_NAME","push"),("GITHUB_RUN_ATTEMPT","0"),("GITHUB_WORKFLOW_REF","foreign"),
                           ("PILOT_BASE","0"*40),("GITHUB_SHA","invalid")):
             mutated=dict(env,**{key:value})
@@ -159,6 +176,92 @@ class Capture(unittest.TestCase):
             mutated["pull_request"][role][key]=value
             with self.assertRaises(ValueError):
                 draft_context(mutated,env,revision,"vulkan")
+
+    def test_local_merge_context(self):
+        # Actual isolated Git objects, no network, no checkout of merge commit.
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            def git(*args,input=None):
+                return subprocess.check_output(["git","-C",str(root),"-c","user.name=Fixture",
+                    "-c","user.email=fixture@localhost",*args],input=input).decode().strip()
+            git("init","-q")
+            path=root/WORKFLOW
+            path.parent.mkdir(parents=True)
+            path.write_text("synthetic base\n")
+            git("add",WORKFLOW)
+            git("commit","-qm","base")
+            base=git("rev-parse","HEAD")
+            path.write_text("synthetic reviewed workflow\n")
+            git("add",WORKFLOW)
+            git("commit","-qm","head")
+            head=git("rev-parse","HEAD")
+            tree=git("rev-parse","HEAD^{tree}")
+            merge=git("commit-tree",tree,"-p",base,"-p",head,input=b"merge fixture\n")
+            wrong_parent=git("commit-tree",tree,"-p",head,"-p",base,input=b"reversed fixture\n")
+            wrong_tree=git("commit-tree",git("rev-parse",base+"^{tree}"),"-p",base,"-p",head,input=b"wrong tree\n")
+            def context(sha):
+                return {"reported_merge_sha":sha,"reported_workflow_sha":sha,"base":base,"head":head,
+                        "official_job_id_verified":False,"official_run_identity_verified":False}
+            with patch("scripts.native_receipt.provenance.BASE",base):
+                proof=verify_local_merge_context(root,context(merge))
+                self.assertEqual(proof["local_merge_tree"],tree)
+                self.assertIs(proof["merge_parent_workflow_locally_verified"],True)
+                self.assertIs(proof["official_job_id_verified"],False)
+                self.assertIs(proof["official_run_identity_verified"],False)
+                missing=verify_local_merge_context(root,context("f"*40))
+                self.assertEqual(missing["local_merge_object_status"],"not_available_no_fetch")
+                self.assertIs(missing["merge_parent_workflow_locally_verified"],False)
+                for malformed in (wrong_parent,wrong_tree,tree):
+                    with self.assertRaises(ValueError):
+                        verify_local_merge_context(root,context(malformed))
+                path.write_text("not the reviewed workflow\n")
+                with self.assertRaises(ValueError):
+                    verify_local_merge_context(root,context(merge))
+            self.assertEqual(git("rev-parse","HEAD"),head)
+
+    def test_isolated_default_filter_rejected_on_both_routes(self):
+        from .trace import ISOLATED, pilot_isolated
+        from .test_pilot import CPU, HEADER, PACKAGE_IDS, fixture_listing, phases
+        owner="hephaestus-wgpu"
+        ids={owner:PACKAGE_IDS[owner]}
+        cases=[(*ISOLATED,True,"")]+[(ISOLATED[0],f"synthetic_{i}",False,"ignored") for i in range(33)]
+        obj,valid=fixture_listing(cases,ids)
+        for index in range(7):
+            binary=f"{owner}::synthetic_binary_{index}"
+            obj["rust-suites"][binary]={"binary-id":binary,"package-name":owner,"package-id":ids[owner],
+                                       "build-platform":"target","kind":"test","status":"skipped","testcases":{}}
+        valid=ReviewedListing(tuple(sorted((*valid.binaries,*((f"{owner}::synthetic_binary_{i}",owner,"test","skipped")
+                      for i in range(7))))),valid.cases)
+        lines=[HEADER,"Starting 1 test across 1 binary (33 tests and 7 binaries skipped)",
+               f"PASS [  1.000s] (1/1) {ISOLATED[0]} {ISOLATED[1]}",
+               "stdout ───","running 1 test",f"test {ISOLATED[1]} ... ok",
+               "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.99s",
+               "stderr ───",*phases(CPU),"────","Summary [  1.000s] 1 test run: 1 passed, 33 skipped"]
+        raw="\n".join(lines).encode()
+        self.assertEqual(diagnostic_observations(raw,"qr-isolated","vulkan",valid,REGISTRATION)["seconds"],1)
+        self.assertEqual(pilot_isolated(raw,encode(obj),"Vulkan",valid,ids)["seconds"],1)
+        for mutate_cases,mutate_binaries in ((True,False),(False,True),(True,True)):
+            wrong=copy.deepcopy(obj)
+            for binary,suite in wrong["rust-suites"].items():
+                if mutate_binaries and suite["status"]=="skipped":
+                    suite["status"]="skipped-default-filter"
+                if mutate_cases and binary==ISOLATED[0]:
+                    for case in suite["testcases"].values():
+                        if case["filter-match"]["status"]=="mismatch":
+                            case["filter-match"]["reason"]="default-filter"
+            projected=observe_listing(encode(wrong),ids)
+            with self.assertRaises(ValueError):
+                diagnostic_observations(raw,"qr-isolated","vulkan",projected,REGISTRATION)
+            with self.assertRaises(ValueError):
+                pilot_isolated(raw,encode(wrong),"Vulkan",projected,ids)
+        for mutation in ({"filter-match":{"status":"mismatch","reason":"expression"}},{"ignored":True}):
+            wrong=copy.deepcopy(obj)
+            wrong["rust-suites"][ISOLATED[0]]["testcases"]["synthetic_0"].update(mutation)
+            projected=observe_listing(encode(wrong),ids)
+            with self.assertRaises(ValueError):
+                diagnostic_observations(raw,"qr-isolated","vulkan",projected,REGISTRATION)
+            with self.assertRaises(ValueError):
+                pilot_isolated(raw,encode(wrong),"Vulkan",projected,ids)
 
     def test_workflow_scope(self):
         workflow=(Path(__file__).resolve().parents[2]/".github/workflows/native-receipt-draft.yml").read_text()

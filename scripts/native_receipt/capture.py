@@ -11,10 +11,10 @@ import re
 import tomllib
 
 from .adapter import check
-from .inventory import observe_listing
+from .inventory import full_selection, isolated_selection, observe_listing
 from .provenance import (BASE, REGISTER, REGISTRY, RUST, WORKFLOW, binary_receipts, bind_compiler_artifacts, compiler_receipts, canonical,
-                         digest, fresh, load_provider, source, strict_json)
-from .trace import ISOLATED, MODES, isolated_trace, mode_trace
+                         digest, fresh, load_provider, source, strict_json, verify_local_merge_context)
+from .trace import AGGREGATE, ISOLATED, MODES, isolated_trace, mode_trace
 
 HOST = {"vulkan":"x86_64-unknown-linux-gnu","metal":"aarch64-apple-darwin"}
 ROUTES = {"vulkan":("wgpu-default","qr-isolated"),
@@ -191,19 +191,11 @@ class Capturer:
 
 def diagnostic_observations(trace,mode,lane,observed,registration):
     check(lane in ROUTES and mode in ROUTES[lane],"wrong observed diagnostic lane")
-    passed=tuple((binary,name) for binary,name,_,reason in observed.cases if not reason)
-    skipped=tuple((binary,name) for binary,name,_,reason in observed.cases if reason)
-    listed=sum(status=="listed" for _,_,_,status in observed.binaries)
     if mode=="qr-isolated":
-        check(passed==(ISOLATED,) and len(skipped)==33 and listed==1
-              and all(b==ISOLATED[0] for b,_ in skipped)
-              and (*ISOLATED,True,"") in observed.cases,"unexpected isolated diagnostic scope")
-        return isolated_trace(trace,"Vulkan" if lane=="vulkan" else "Metal",listed,len(observed.binaries)-listed)
+        listed, skipped_binaries = isolated_selection(observed,ISOLATED)
+        return isolated_trace(trace,"Vulkan" if lane=="vulkan" else "Metal",listed,skipped_binaries)
     _,_,_,total,expected_skips=MODES[mode]
-    check(len(passed)==total and len(skipped)==expected_skips and listed==len(observed.binaries)
-          and all((not ignored and not reason) or (ignored and reason=="ignored")
-                  for _,_,ignored,reason in observed.cases),"unexpected full diagnostic scope")
-    filtered=sum(b=="hephaestus-wgpu::contracts" for b,_,_,_ in observed.cases)-1
+    passed, listed, filtered = full_selection(observed,total,expected_skips,AGGREGATE[0])
     return mode_trace(trace,mode,registration,passed,listed,filtered,typed_f64=True)
 
 
@@ -234,9 +226,19 @@ def draft_context(event: dict, env: dict, revision: str, lane: str):
           and all(re.fullmatch(r"[1-9][0-9]*",env.get(key,"")) for key in
                   ("GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT")),
           "wrong draft workflow/run identity")
+    # For this single local PR workflow, the reported workflow commit and
+    # merge commit must agree. An event may omit its test merge SHA while
+    # GitHub computes mergeability; never invent an independently verified ID.
+    reported=env["GITHUB_SHA"]
+    event_merge=pr.get("merge_commit_sha")
+    check(env["GITHUB_WORKFLOW_SHA"]==reported and reported not in {BASE,revision}
+          and (event_merge is None or (isinstance(event_merge,str) and event_merge==reported)),
+          "inconsistent reported draft merge/workflow commit identity")
     return {"repository_id":repo["id"],"repository":repo["full_name"],"pull_request":pr["number"],
             "head":revision,"base":BASE,"workflow":WORKFLOW,"workflow_ref":env["GITHUB_WORKFLOW_REF"],
-            "workflow_sha":env["GITHUB_WORKFLOW_SHA"],"merge_sha":env["GITHUB_SHA"],
+            "reported_workflow_sha":env["GITHUB_WORKFLOW_SHA"],"reported_merge_sha":reported,
+            "event_test_merge_sha":event_merge,"event_test_merge_sha_agrees":event_merge is not None,
+            "merge_parent_workflow_locally_verified":False,"official_run_identity_verified":False,
             "run_id":int(env["GITHUB_RUN_ID"]),"attempt":int(env["GITHUB_RUN_ATTEMPT"]),
             "job_key":env["GITHUB_JOB"],"lane":lane,"official_job_id_verified":False,
             "classification":"draft-event-context-not-a-release-receipt"}
@@ -255,6 +257,8 @@ def main():
     event_file=canonical(Path(os.environ["GITHUB_EVENT_PATH"]),"file")
     context=draft_context(strict_json(event_file.read_bytes()),dict(os.environ),args.revision,args.lane)
     provider,strict=load_provider(args.atlas)
+    source(args.source,args.revision,strict)
+    context=verify_local_merge_context(args.source,context)
     root=fresh(args.artifacts)
     record(root/"draft-event-context.json",context)
     build=fresh(args.build_root)

@@ -332,39 +332,23 @@ def isolated_trace(raw: bytes, backend: str, listed: int, skipped_binaries: int)
 
 def pilot_mode(raw, listing, mode, registration, reviewed, package_ids, *, typed_f64: bool = False):
     """Prospective parser only; never sufficient to issue a trusted receipt."""
-    from .inventory import parse_listing
+    from .inventory import full_selection, parse_listing
     check(mode in MODES, "unknown native mode")
     expected_owners = {"hephaestus-wgpu", "hephaestus-metal"} if mode == "metal-default" else {"hephaestus-wgpu"}
     check(set(package_ids) == expected_owners, "wrong mode package selection")
-    passed, skipped, sha = parse_listing(listing, reviewed, package_ids)
+    _, _, sha = parse_listing(listing, reviewed, package_ids)
     _, _, _, total, expected_skips = MODES[mode]
-    check(len(passed) == total and len(skipped) == expected_skips
-          and all((not ignored and reason == "") or (ignored and reason == "ignored")
-                  for _, _, ignored, reason in reviewed.cases)
-          and all(status == "listed" for _, _, _, status in reviewed.binaries),
-          "wrong exact unfiltered native selection")
-    filtered_out = sum(binary == AGGREGATE[0] for binary, _, _, _ in reviewed.cases) - 1
-    result = mode_trace(raw, mode, registration, passed, len(reviewed.binaries), filtered_out, typed_f64=typed_f64)
+    passed, listed, filtered_out = full_selection(reviewed,total,expected_skips,AGGREGATE[0])
+    result = mode_trace(raw, mode, registration, passed, listed, filtered_out, typed_f64=typed_f64)
     result["full_nextest_listing_sha256"] = sha
     return result
 
 
 def pilot_isolated(raw, listing, backend, reviewed, package_ids):
-    from .inventory import parse_listing
+    from .inventory import isolated_selection, parse_listing
     check(set(package_ids) == {"hephaestus-wgpu"}, "wrong isolated QR package selection")
-    passed, skipped, sha = parse_listing(listing, reviewed, package_ids)
-    check(passed == (ISOLATED,) and len(skipped) == 33
-          and any((binary, name, ignored, reason) == (*ISOLATED, True, "")
-                  for binary, name, ignored, reason in reviewed.cases)
-          and all(binary == ISOLATED[0] for binary, _ in skipped),
-          "wrong exact ignored QR test selection")
-    check(all(status in {"listed", "skipped"} for _,_,_,status in reviewed.binaries)
-          and all(reason in {"", "ignored", "expression"} for _,_,_,reason in reviewed.cases),
-          "unsupported ignored-only suite status")
-    listed = sum(status == "listed" for _,_,_,status in reviewed.binaries)
-    check(listed == 1 and any(binary == ISOLATED[0] and status == "listed"
-                             for binary,_,_,status in reviewed.binaries),
-          "wrong ignored-only binary selection")
-    result = isolated_trace(raw, backend, listed, len(reviewed.binaries) - listed)
+    _, _, sha = parse_listing(listing, reviewed, package_ids)
+    listed, skipped_binaries = isolated_selection(reviewed, ISOLATED)
+    result = isolated_trace(raw, backend, listed, skipped_binaries)
     result["full_nextest_listing_sha256"] = sha
     return result

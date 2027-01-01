@@ -67,7 +67,13 @@ no local native command was executed for this source candidate.
 The raw list, compiler output, process outcomes, hashes, separate trace,
 typed observations and projected full candidate inventory are preserved.
 Observed inventories are explicitly marked independently_reviewed=false;
-self-derived observations do not authorize release qualification.
+self-derived observations do not authorize release qualification. Discovery
+and reviewed-list paths use one selection validator: the pinned ignored-only
+QR expression has no profile default filter, so any default-filter mismatch
+or skipped-default-filter binary fails both paths. Pinned nextest 0.9.140
+test_filter.rs checks run-ignored before the exact expression, so nonignored
+cases must mismatch as ignored, other ignored cases as expression, and
+only the selected ignored QR case may match.
 
 R5 test-only shared F64 helper preserves the exact three original numerical
 assertions and acquisition labels/features. It reports typed actual
@@ -83,9 +89,17 @@ results; it does not use archived no-notice behavior to establish success.
 
 Draft artifacts are explicitly named `draft-native-inventory-...`, not
 `atlas-qualification-...`, contain no `evidence.json` and set
-release_eligible=false. The event context records candidate head, distinct
-PR merge/workflow SHA and run/attempt/job key without an API token. Its actual
-numeric Actions job ID/attempt/step proof must be authenticated independently
+release_eligible=false. The event context records candidate head, reported PR merge/workflow SHA and
+run/attempt/job key without an API token. GitHub documents the pull_request
+event SHA as its test merge commit and the workflow SHA as the file's commit.
+For this one direct workflow on the PR merge ref the reported merge/workflow
+SHA must agree (and agree with the event test-merge SHA if present). If that
+exact merge object already exists in the head checkout, verify its exact
+ordered parents (base, head), candidate tree, and workflow blob without
+checking it out or fetching another object. If absent, label both observed
+values unverified; no fallback provenance or lazy fetch. Even valid local
+object evidence is not official completed-run proof. Its actual numeric
+Actions job ID/attempt/step proof must be authenticated independently
 from official completed-run metadata after hosting; candidate payload cannot
 supply proof authority. Verify the actual event/ref/list JSON/compiled artifact
 shapes through the read-only hosted draft before relying on any of them.

@@ -91,6 +91,41 @@ def parse_listing(raw: bytes, policy: ReviewedListing, package_ids: dict[str, st
     observed = observe_listing(raw,package_ids)
     check(observed == policy,
           "missing, substituted, skipped or unreviewed nextest inventory")
-    passed = tuple((binary, name) for binary, name, _, reason in observed.cases if not reason)
-    skipped = tuple((binary, name) for binary, name, _, reason in observed.cases if reason)
+    passed, skipped = selected_names(observed)
     return passed, skipped, hashlib.sha256(raw).hexdigest()
+
+
+def selected_names(observed: ReviewedListing):
+    passed = tuple((b,n) for b,n,_,reason in observed.cases if not reason)
+    skipped = tuple((b,n) for b,n,_,reason in observed.cases if reason)
+    return passed, skipped
+
+
+def full_selection(observed: ReviewedListing, total: int, expected_skips: int, aggregate_binary: str):
+    """Identical exact default selection grammar for observation and review."""
+    passed, skipped = selected_names(observed)
+    check(len(passed)==total and len(skipped)==expected_skips
+          and all((not ignored and not reason) or (ignored and reason=="ignored")
+                  for _,_,ignored,reason in observed.cases)
+          and all(status=="listed" for _,_,_,status in observed.binaries),
+          "wrong exact unfiltered native selection")
+    return passed, len(observed.binaries), sum(b==aggregate_binary for b,_,_,_ in observed.cases)-1
+
+
+def isolated_selection(observed: ReviewedListing, selected: tuple[str,str]):
+    """The pinned ignored-only expression has no profile default filter."""
+    passed, skipped = selected_names(observed)
+    check(passed==(selected,) and len(skipped)==33 and (*selected,True,"") in observed.cases
+          and all(binary==selected[0] for binary,_ in skipped),
+          "wrong exact ignored QR test selection")
+    check(all(status in {"listed","skipped"} for _,_,_,status in observed.binaries)
+          # Pinned nextest 0.9.140 filter_match_base first rejects nonignored
+          # tests in only mode, before evaluating the exact test expression.
+          and all(reason==("" if (binary,name)==selected else "expression" if ignored else "ignored")
+                  for binary,name,ignored,reason in observed.cases),
+          "unsupported ignored-only suite status or reason")
+    listed=sum(status=="listed" for _,_,_,status in observed.binaries)
+    check(listed==1 and any(binary==selected[0] and status=="listed"
+                            for binary,_,_,status in observed.binaries),
+          "wrong ignored-only binary selection")
+    return listed,len(observed.binaries)-listed
