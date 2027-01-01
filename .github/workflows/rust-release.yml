@@ -43,8 +43,32 @@ jobs:
     permissions:
       contents: read
 
+  gpu-evidence:
+    name: Exact revision GPU qualification
+    if: >-
+      github.event_name == 'push' || github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.release.tag_name, 'crate-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      qualified: ${{ steps.gate.outputs.qualified }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require both original master runs for GPU releases
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/gpu_release.py
+
   publish:
-    needs: semver
+    needs: [semver, gpu-evidence]
     # Gate stays here: the shared validate job has no prefix check and fails
     # closed, so a legacy tag would go from a silent skip to a red run.
     if: >-
@@ -60,24 +84,24 @@ jobs:
       dispatch-package: ${{ inputs.package }}
       dispatch-version: ${{ inputs.version }}
 
-  # Cargo verification cannot extract an unpublished Core from its temporary
-  # packaging registry under --locked. Publish each dependency level before
-  # verifying packages that rely on it.
+  # Literal, disjoint scopes. No ungated call can select either GPU package.
+  # Core precedes all other providers. WGPU also consumes IR. Metal consumes WGPU.
   publish-core:
-    name: Publish Core
-    if: github.event_name == 'push' || github.event_name == 'schedule'
+    name: Publish CORE
+    if: (github.event_name == 'push' || github.event_name == 'schedule')
     uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@e8830407d7086bcb142a0cfa309041555a1faced
     permissions:
-      contents: write # creates the release tags
-      id-token: write # OIDC trusted publishing; no stored registry token.
+      contents: write
+      id-token: write
     with:
       rust-toolchain: "1.97.0"
       semver-baseline-source: locked-registry
+      cohort-json: '{"hephaestus-core":"0.54.0"}'
 
   publish-backends:
-    name: Publish Host, WGPU, CUDA, and ROCm
-    needs: publish-core
-    if: github.event_name == 'push' || github.event_name == 'schedule'
+    name: Publish HOST, CUDA, ROCM, IR
+    needs: [publish-core]
+    if: (github.event_name == 'push' || github.event_name == 'schedule')
     uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@e8830407d7086bcb142a0cfa309041555a1faced
     permissions:
       contents: write
@@ -85,11 +109,25 @@ jobs:
     with:
       rust-toolchain: "1.97.0"
       semver-baseline-source: locked-registry
+      cohort-json: '{"hephaestus-host":"0.51.0","hephaestus-cuda":"0.52.0","hephaestus-rocm":"0.52.0","hephaestus-ir":"0.2.0"}'
+
+  publish-wgpu:
+    name: Publish WGPU
+    needs: [publish-backends, gpu-evidence]
+    if: (github.event_name == 'push' || github.event_name == 'schedule') && needs.gpu-evidence.outputs.qualified == github.sha
+    uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@e8830407d7086bcb142a0cfa309041555a1faced
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      rust-toolchain: "1.97.0"
+      semver-baseline-source: locked-registry
+      cohort-json: '{"hephaestus-wgpu":"0.52.0"}'
 
   publish-metal:
-    name: Publish Metal
-    needs: publish-backends
-    if: github.event_name == 'push' || github.event_name == 'schedule'
+    name: Publish METAL
+    needs: [publish-wgpu, gpu-evidence]
+    if: (github.event_name == 'push' || github.event_name == 'schedule') && needs.gpu-evidence.outputs.qualified == github.sha
     uses: ryancinsight/atlas/.github/workflows/crates-publish-pending.yml@e8830407d7086bcb142a0cfa309041555a1faced
     permissions:
       contents: write
@@ -97,3 +135,4 @@ jobs:
     with:
       rust-toolchain: "1.97.0"
       semver-baseline-source: locked-registry
+      cohort-json: '{"hephaestus-metal":"0.52.0"}'

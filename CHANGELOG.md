@@ -10,9 +10,16 @@
 - [major] Move Leto layout and operation identities together to registry
   Leto 0.59.2 and Leto Ops 0.65.1. Public layouts, decompositions and Core
   role traits are distinct across the prior incompatible provider lines.
-  The shared Leto Q reconstruction reduces the CPU reference cost in
-  WGPU's tall QR contract (#709); no GPU kernel, tolerance, timeout or
-  test inventory is changed. Broader Moirai/Mnemosyne migration remains #703.
+  Retain the shared Leto Q optimization from #718. Broader
+  Moirai/Mnemosyne migration remains #703.
+
+### Qualification
+
+- Overlap independent host Q reconstruction with submitted work. Tile the
+  scalar GEMM references with unchanged reduction order and precision.
+- Require matching first-attempt Vulkan and Metal evidence for the exact
+  publishing revision (#709). Keep unrelated release cohorts independent.
+  See [GPU release qualification](scripts/GPU_RELEASE.md).
 
 ## [0.51.16] - 2026-12-31
 

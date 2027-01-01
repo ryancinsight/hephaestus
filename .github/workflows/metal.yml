@@ -3,9 +3,9 @@ name: Metal Backend
 on:
   push:
     branches: [master]
-    paths: ["crates/hephaestus-metal/**", "crates/hephaestus-wgpu/**", "crates/hephaestus-core/**", "crates/hephaestus-conformance/**", "crates/hephaestus/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".config/nextest.toml", ".github/workflows/metal.yml"]
+    # Every master SHA needs its own evidence, including scheduled publication.
   pull_request:
-    paths: ["crates/hephaestus-metal/**", "crates/hephaestus-wgpu/**", "crates/hephaestus-core/**", "crates/hephaestus-conformance/**", "crates/hephaestus/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".config/nextest.toml", ".github/workflows/metal.yml"]
+    paths: ["scripts/gpu_evidence.py", "scripts/check_qr_provider.py", ".github/workflows/rust-release.yml", "crates/hephaestus-metal/**", "crates/hephaestus-wgpu/**", "crates/hephaestus-core/**", "crates/hephaestus-conformance/**", "crates/hephaestus/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".config/nextest.toml", ".github/workflows/metal.yml"]
   workflow_dispatch:
 
 permissions:
@@ -87,7 +87,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 scripts/check_qr_provider.py
+          trace="$RUNNER_TEMP/contracts.log"
+          : > "$trace"
           cargo "+$RUST_TOOLCHAIN" clippy --package hephaestus-wgpu --package hephaestus-metal \
             --all-targets --no-deps --locked -- -D warnings
           cargo "+$RUST_TOOLCHAIN" clippy --package hephaestus-wgpu \
@@ -95,16 +98,26 @@ jobs:
           # ADR 0047: the WGPU provider owns Metal execution. Run its complete
           # operation suite on Metal, including families the legacy crate lacks.
           cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu \
-            --no-default-features --locked
+            --no-default-features --locked 2>&1 | tee -a "$trace"
           cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu \
-            --package hephaestus-metal --locked
+            --package hephaestus-metal --locked 2>&1 | tee -a "$trace"
           cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked \
             --run-ignored only --no-tests fail --success-output immediate \
-            -E 'binary(=contracts) & test(=contract::qr::isolated_qr_accumulated_q)'
+            -E 'binary(=contracts) & test(=contract::qr::isolated_qr_accumulated_q)' 2>&1 | tee -a "$trace"
+          # Second sample in a fresh process, unconditionally required after
+          # the first aggregate and the isolated run both pass. No retries.
+          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked \
+            --no-tests fail --success-output immediate \
+            -E 'binary(=contracts) & test(=integration_contract_cases_share_process_devices)' \
+            2>&1 | tee -a "$trace"
           cargo "+$RUST_TOOLCHAIN" test --package hephaestus-wgpu --package hephaestus-metal \
             --doc --locked
           cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-wgpu --package hephaestus-metal \
             --no-deps --locked
+
+      - name: Verify complete mandatory GPU evidence
+        working-directory: hephaestus
+        run: python3 scripts/gpu_evidence.py Metal "$RUNNER_TEMP/contracts.log"
 
       - name: sccache stats
         if: always()

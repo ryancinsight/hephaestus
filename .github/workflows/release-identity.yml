@@ -20,7 +20,9 @@ jobs:
           toolchain: "1.97.0"
       - name: Ensure system YAML support
         run: /usr/bin/python3 -I -c 'import yaml' || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+      - name: Verify exact GPU release scope and failure controls
+        run: /usr/bin/python3 scripts/test_gpu_release.py -v
       - uses: ryancinsight/atlas/.github/actions/crates-identity@8988f551488baa58640364731a9f7d11fcd334b4
         with:
           automatic: "true"
-          require-explicit: "false"
+          require-explicit: "true"
