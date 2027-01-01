@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- [patch] Document the borrowed layout compatibility check in [proposed ADR 0091](docs/adr/0091-borrowed-leto-layouts.md). Published contracts remain unchanged.
+
 ## [0.51.16] - 2026-12-31
 
 `hephaestus-ir` 0.1.10, `hephaestus-wgpu` 0.51.16, `hephaestus-metal` 0.51.16.

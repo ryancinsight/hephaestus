@@ -99,3 +99,4 @@
 | [0088](0088-release-scope-1-0.md) | Hephaestus release scope for 1.0 | Accepted |
 | [0089](0089-published-provider-boundary.md) | Version the Leto 0.51 accelerator boundary | Accepted |
 | [0090](0090-fft-resource-preflight.md) | Allocation-free FFT capacity preflight | Accepted |
+| [0091](0091-borrowed-leto-layouts.md) | Share borrowed Leto layouts across accelerator and CPU callers | Proposed |

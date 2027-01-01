@@ -1,5 +1,9 @@
 # Gap Audit - hephaestus
 
+## Borrowed layouts
+
+[ADR 0091](docs/adr/0091-borrowed-leto-layouts.md) reproduces a constructor type error with published Core 0.53.5 and Leto 0.59.2. The isolated trial retains both references. Approval, release qualification and a registry-only downstream rerun remain open.
+
 ## Incremental release baseline
 
 The reconciled tree includes [the published source](https://github.com/ryancinsight/hephaestus/commit/fc9fba13e0edcaea4f322d709dfd4d292fb770cc) and the default-branch planning history. Each archive’s embedded source revision equals `fc9fba13e0edcaea4f322d709dfd4d292fb770cc`. Each checksum below matches its non-yanked registry entry. Compared file counts cover package-authored files, including the original manifest. Cargo-generated metadata, normalized manifests and generated package lockfiles are excluded from the byte count.
