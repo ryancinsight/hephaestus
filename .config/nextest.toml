@@ -16,3 +16,11 @@ gpu-serial = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'package(hephaestus-wgpu) | package(hephaestus-cuda) | package(hephaestus-metal) | package(hephaestus-python)'
 test-group = 'gpu-serial'
+
+# Retain only the consolidated WGPU diagnostic on success as well as failure.
+# Other tests retain profile defaults; the one-process GPU group and deadline
+# remain unchanged.
+[[profile.default.overrides]]
+filter = 'package(hephaestus-wgpu) & binary(contracts) & test(=integration_contract_cases_share_process_devices)'
+success-output = "immediate"
+failure-output = "immediate"
