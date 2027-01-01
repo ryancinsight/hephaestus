@@ -66,6 +66,9 @@ mod attention_contracts;
 #[path = "axis_reduction_contracts.rs"]
 mod axis_reduction_contracts;
 
+#[path = "contract_matmul.rs"]
+mod contract_matmul;
+
 #[path = "contract.rs"]
 mod contract;
 
