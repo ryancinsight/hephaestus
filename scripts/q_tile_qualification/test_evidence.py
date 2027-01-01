@@ -67,6 +67,43 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("contents: write", workflow)
         self.assertNotIn("crates-publish", workflow)
 
+    def test_backend_requirement_scope(self):
+        from qualify_q_tile import require_backend_environment
+
+        vulkan = {"HEPHAESTUS_WGPU_REQUIRE_DEVICE": "1", "WGPU_BACKEND": "vulkan"}
+        metal = {"HEPHAESTUS_WGPU_REQUIRE_DEVICE": "1", "WGPU_BACKEND": "metal",
+                 "HEPHAESTUS_METAL_REQUIRE_DEVICE": "1"}
+        require_backend_environment("vulkan", vulkan)
+        require_backend_environment("metal", metal)
+        for value in ("1", "0", ""):
+            with self.assertRaises(ValueError):
+                require_backend_environment("vulkan", {**vulkan, "HEPHAESTUS_METAL_REQUIRE_DEVICE": value})
+        for env in ({**metal, "HEPHAESTUS_METAL_REQUIRE_DEVICE": ""},
+                    {**metal, "HEPHAESTUS_METAL_REQUIRE_DEVICE": "0"},
+                    {**metal, "WGPU_BACKEND": "vulkan"},
+                    {**metal, "HEPHAESTUS_WGPU_REQUIRE_DEVICE": "0"}):
+            with self.assertRaises(ValueError):
+                require_backend_environment("metal", env)
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/qr-tile-qualification.yml").read_text()
+        job_env = workflow.split("    env:\n", 1)[1].split("    steps:", 1)[0]
+        self.assertNotIn("HEPHAESTUS_METAL_REQUIRE_DEVICE", job_env)
+        self.assertIn('if [[ "$LANE" == metal ]]; then\n'
+                      '            export HEPHAESTUS_METAL_REQUIRE_DEVICE=1\n'
+                      '          else\n'
+                      '            unset HEPHAESTUS_METAL_REQUIRE_DEVICE\n'
+                      '          fi', workflow)
+
+    def test_allocation_instrumentation_feature_scope(self):
+        root = Path(__file__).resolve().parents[2]
+        device = root / "crates/hephaestus-wgpu/src/infrastructure/device"
+        module = (device / "mod.rs").read_text()
+        allocation = (device / "allocation.rs").read_text()
+        guard = '#[cfg(all(test, feature = "decomposition"))]'
+        self.assertIn(guard + "\npub(crate) mod qualification_allocations;", module)
+        self.assertEqual(len(re.findall(re.escape(guard) + r"\s+super::qualification_allocations::record", allocation)), 2)
+        self.assertEqual(allocation.count("super::qualification_allocations::record"), 2)
+
     def test_json_duplicate_nonfinite(self):
         for bad in (b'{"k":1,"k":2}', b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}',
                     b'{"x":1e999}', b'{"x":-1e999}'):

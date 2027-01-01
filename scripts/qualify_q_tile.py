@@ -103,6 +103,19 @@ def explicit(runner: Runner, release: bool) -> dict:
     return output
 
 
+def require_backend_environment(lane: str, env) -> None:
+    if env.get("HEPHAESTUS_WGPU_REQUIRE_DEVICE") != "1":
+        raise ValueError("mandatory WGPU adapter required")
+    if lane not in {"vulkan", "metal"} or lane != env.get("WGPU_BACKEND"):
+        raise ValueError("wrong backend route")
+    if lane == "metal":
+        if env.get("HEPHAESTUS_METAL_REQUIRE_DEVICE") != "1":
+            raise ValueError("mandatory Metal adapter required")
+    elif "HEPHAESTUS_METAL_REQUIRE_DEVICE" in env:
+        # Canary acquisition treats even empty or "0" as present/required.
+        raise ValueError("Vulkan lane cannot require Metal adapter acquisition")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     for name in ("baseline", "candidate", "atlas", "artifact-root", "build-parent"):
@@ -112,12 +125,7 @@ def main() -> int:
     args = parser.parse_args()
     if sys.version_info[:2] != (3, 11):
         raise ValueError("dedicated qualification requires the pinned Python 3.11")
-    if os.environ.get("HEPHAESTUS_WGPU_REQUIRE_DEVICE") != "1":
-        raise ValueError("mandatory WGPU adapter required")
-    if args.lane != os.environ.get("WGPU_BACKEND"):
-        raise ValueError("wrong backend route")
-    if args.lane == "metal" and os.environ.get("HEPHAESTUS_METAL_REQUIRE_DEVICE") != "1":
-        raise ValueError("mandatory Metal adapter required")
+    require_backend_environment(args.lane, os.environ)
     artifact_root, build = fresh(args.artifact_root), fresh(args.build_parent)
     provider, strict = load_provider(args.atlas)
     baseline = source(args.baseline, BASELINE, strict)

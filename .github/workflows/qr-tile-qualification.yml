@@ -35,7 +35,6 @@ jobs:
       RUST_TOOLCHAIN: 1.95.0
       WGPU_BACKEND: ${{ matrix.backend }}
       HEPHAESTUS_WGPU_REQUIRE_DEVICE: "1"
-      HEPHAESTUS_METAL_REQUIRE_DEVICE: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -95,6 +94,13 @@ jobs:
           LANE: ${{ matrix.backend }}
         run: |
           set -euo pipefail
+          # Presence (even "0") requests a real Metal adapter in the canary.
+          # Vulkan must not inherit that Metal-only requirement.
+          if [[ "$LANE" == metal ]]; then
+            export HEPHAESTUS_METAL_REQUIRE_DEVICE=1
+          else
+            unset HEPHAESTUS_METAL_REQUIRE_DEVICE
+          fi
           cargo +1.95.0 nextest --version
           native_root="$(cd "$RUNNER_TEMP" && pwd -P)"
           python3 -B "$GITHUB_WORKSPACE/candidate/scripts/qualify_q_tile.py" \

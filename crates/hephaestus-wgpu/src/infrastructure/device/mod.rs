@@ -18,7 +18,7 @@ mod wait;
 
 #[cfg(test)]
 mod pool_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "decomposition"))]
 pub(crate) mod qualification_allocations;
 #[cfg(test)]
 mod readback_tests;

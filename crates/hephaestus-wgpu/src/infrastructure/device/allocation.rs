@@ -32,7 +32,7 @@ impl WgpuDevice {
         let label = descriptor.label.unwrap_or("WGPU buffer");
         self.validate_buffer_size(descriptor.size, label)?;
         match self.scoped_operation(label, || {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "decomposition"))]
             super::qualification_allocations::record(descriptor.size);
             Ok(self.device.create_buffer(descriptor))
         }) {
@@ -45,7 +45,7 @@ impl WgpuDevice {
                 self.uniform_pool.clear();
                 self.clear_uniform_arena_pool();
                 self.scoped_operation(label, || {
-                    #[cfg(test)]
+                    #[cfg(all(test, feature = "decomposition"))]
                     super::qualification_allocations::record(descriptor.size);
                     Ok(self.device.create_buffer(descriptor))
                 })
