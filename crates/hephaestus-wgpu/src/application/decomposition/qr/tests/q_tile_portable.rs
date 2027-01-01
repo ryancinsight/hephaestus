@@ -174,6 +174,17 @@ fn source_contract_controls() {
     );
 }
 
+fn kernel_cell<K: QKernel>(
+    device: &WgpuDevice,
+) -> Option<std::sync::Arc<std::sync::OnceLock<wgpu::ComputePipeline>>> {
+    let key = (
+        std::any::TypeId::of::<K>(),
+        std::any::TypeId::of::<f32>(),
+        256,
+    );
+    device.pipeline_cache.get(&key).expect("QR cache access")
+}
+
 fn numerical(a: &[f32], decomp: &GpuQrDecomposition, q: &[f32]) {
     let (m, n) = decomp.shape();
     let host = decomp.inner().q();
@@ -225,6 +236,13 @@ fn gram(q: &[f32], m: usize, n: usize) {
 fn tiled_q_preserves_historical_bits_and_numerical_contract() {
     source_contract_controls();
     let device = device();
+    // Fresh device: neither production strategy nor the distinct test-only
+    // baseline may have been compiled before its first nonempty QR call.
+    assert!(kernel_cell::<HistoricalQ>(&device).is_none());
+    assert!(kernel_cell::<SingleColumnQKernel>(&device).is_none());
+    assert!(kernel_cell::<QAccumulateKernel>(&device).is_none());
+    let mut single_cell = None;
+    let mut tiled_cell = None;
     for (m, n) in [
         (0, 0),
         (3, 0),
@@ -255,9 +273,33 @@ fn tiled_q_preserves_historical_bits_and_numerical_contract() {
         // The short production path must not hide a defect in the tiled
         // shader. Preserve every prior tiled numerical/bitwise witness.
         if use_single_column_q(m) && m.min(n) != 0 {
+            let single =
+                kernel_cell::<SingleColumnQKernel>(&device).expect("selected short-shape pipeline");
+            if let Some(ref previous) = single_cell {
+                assert!(std::sync::Arc::ptr_eq(previous, &single));
+            } else {
+                // The selected short path must compile only its own key,
+                // before the first forced four-column comparison.
+                assert!(kernel_cell::<QAccumulateKernel>(&device).is_none());
+                single_cell = Some(single);
+            }
             let tiled = run_q(&device, &decomp, QTestRoute::FourColumn);
             equal_bits(&old, &tiled);
             numerical(&a, &decomp, &tiled);
+        }
+        if m.min(n) != 0 {
+            let tiled = kernel_cell::<QAccumulateKernel>(&device)
+                .expect("selected or forced tiled pipeline");
+            if let Some(ref previous) = tiled_cell {
+                assert!(std::sync::Arc::ptr_eq(previous, &tiled));
+            } else {
+                let single = single_cell.as_ref().expect("short shape precedes tiled");
+                let historical = kernel_cell::<HistoricalQ>(&device).expect("baseline pipeline");
+                assert!(!std::sync::Arc::ptr_eq(single, &tiled));
+                assert!(!std::sync::Arc::ptr_eq(single, &historical));
+                assert!(!std::sync::Arc::ptr_eq(&tiled, &historical));
+                tiled_cell = Some(tiled);
+            }
         }
     }
 
