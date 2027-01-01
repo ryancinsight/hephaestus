@@ -78,7 +78,7 @@ def fixture(mode, *, typed=False):
             if name in F64_CAPABILITY:
                 if typed:
                     supported = backend == "Vulkan"
-                    lines.append(f"wgpu-contract f64 {name} acquired supported={str(supported).lower()} adapter={adapter}")
+                    lines.append(f"wgpu-contract f64 {name} acquired advertised={str(supported).lower()} enabled={str(supported).lower()} adapter={adapter}")
                     result = "numeric_complete" if supported else "feature_unavailable"
                     lines.append(f"wgpu-contract f64 {name} {result}")
                 elif backend == "Metal":
@@ -149,8 +149,9 @@ class Pilot(unittest.TestCase):
                 for mutation in (
                     lines[:pos]+lines[pos+2:],
                     lines[:pos]+[prefix+b"acquisition_error kind=DeviceUnavailable"]+lines[pos+2:],
-                    lines[:pos]+[lines[pos].replace(b"supported=true",b"supported=false").replace(
-                        b"supported=false",b"supported=unknown")]+lines[pos+1:],
+                    lines[:pos]+[lines[pos].replace(b"advertised=true",b"advertised=false").replace(
+                        b"advertised=false",b"advertised=unknown")]+lines[pos+1:],
+                    lines[:pos]+[lines[pos].replace(b"enabled=true",b"enabled=false") if mode=="wgpu-default" else lines[pos].replace(b"enabled=false",b"enabled=true")]+lines[pos+1:],
                     lines[:pos]+[lines[pos],prefix+b"feature_unavailable" if mode=="wgpu-default" else prefix+b"numeric_complete"]+lines[pos+2:],
                     lines[:pos]+[lines[pos],lines[pos+1],lines[pos+1]]+lines[pos+2:],
                     lines[:pos]+[lines[pos].replace(b'vendor: 65541',b'vendor: 1').replace(b'vendor: 0',b'vendor: 1')]+lines[pos+1:],

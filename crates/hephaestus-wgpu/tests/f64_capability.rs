@@ -65,18 +65,29 @@ pub(super) fn run_f64_contract(case: F64Contract, assertions: impl FnOnce(&WgpuD
             return;
         }
     };
-    let Some(adapter) = device.adapter_info() else {
+    let (Some(adapter), Some(adapter_features)) =
+        (device.adapter_info(), device.adapter_features())
+    else {
         contract_progress(format_args!(
             "wgpu-contract f64 {name} acquisition_error kind=MissingIdentity"
         ));
         assert!(!required(), "F64 contract adapter identity unavailable");
         return;
     };
-    let supported = device.supports_device_feature(DeviceFeature::ShaderF64);
+    let advertised = adapter_features.contains(hephaestus_wgpu::wgpu::Features::SHADER_F64);
+    let enabled = device.supports_device_feature(DeviceFeature::ShaderF64);
+    // The optional-feature constructor must enable an advertised feature.
+    // A mismatch is a device contract defect, not a capability skip.
+    if advertised != enabled {
+        contract_progress(format_args!(
+            "wgpu-contract f64 {name} acquisition_error kind=FeatureContractMismatch"
+        ));
+        panic!("F64 adapter advertisement and enabled device feature differ");
+    }
     contract_progress(format_args!(
-        "wgpu-contract f64 {name} acquired supported={supported} adapter={adapter:?}"
+        "wgpu-contract f64 {name} acquired advertised={advertised} enabled={enabled} adapter={adapter:?}"
     ));
-    if !supported {
+    if !enabled {
         contract_progress(format_args!("wgpu-contract f64 {name} feature_unavailable"));
         return;
     }

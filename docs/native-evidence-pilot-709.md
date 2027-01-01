@@ -71,9 +71,12 @@ self-derived observations do not authorize release qualification.
 
 R5 test-only shared F64 helper preserves the exact three original numerical
 assertions and acquisition labels/features. It reports typed actual
-per-case adapter/feature identity and exactly one feature-unavailable or
+per-case adapter identity, separately observed adapter-advertised and
+logical-device-enabled F64 feature, and exactly one feature-unavailable or
 numeric-complete terminal marker; acquisition error/missing identity is
-separate and fails the mandatory route rather than silently returning.
+separate and fails the mandatory route rather than silently returning. An
+advertised/enabled mismatch is a device contract failure, never treated as
+unsupported hardware.
 The prospective trace parser requires all three typed results and same
 strict actual lane adapter, rejects legacy/silent/foreign/contradictory
 results; it does not use archived no-notice behavior to establish success.

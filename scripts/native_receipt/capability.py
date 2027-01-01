@@ -27,14 +27,15 @@ def typed_case(markers, pos, name, backend, acquired_adapter):
     prefix = f"wgpu-contract f64 {name} "
     first = markers[pos]
     check(not first.startswith(prefix + "acquisition_error"), "F64 capability acquisition failed")
-    hit = re.fullmatch(re.escape(prefix) + r"acquired supported=(true|false) adapter=AdapterInfo \{ (.+) \}", first)
+    hit = re.fullmatch(re.escape(prefix) + r"acquired advertised=(true|false) enabled=(true|false) adapter=AdapterInfo \{ (.+) \}", first)
     check(hit is not None, "missing typed F64 adapter/feature identity")
-    adapter = verify_adapter(hit[2], backend)
+    adapter = verify_adapter(hit[3], backend)
     check(adapter == acquired_adapter, "F64 case acquired a different adapter")
-    supported = hit[1] == "true"
-    result = "numeric_complete" if supported else "feature_unavailable"
+    advertised, enabled = (hit[1] == "true", hit[2] == "true")
+    check(advertised == enabled, "F64 adapter advertisement and enabled feature disagree")
+    result = "numeric_complete" if enabled else "feature_unavailable"
     check(markers[pos+1] == prefix + result, "wrong or missing typed F64 terminal result")
-    return {"adapter": adapter, "shader_f64_supported": supported, "result": result}
+    return {"adapter": adapter, "shader_f64_advertised": advertised, "shader_f64_enabled": enabled, "result": result}
 
 
 def typed_observations(expected, cases):
