@@ -1,0 +1,90 @@
+"""Nextest 0.9.140 full-list projection for the prospective native pilot.
+
+Only comparing a candidate listing to a separately reviewed contract counts as
+list validation. The historic run logs cannot produce that contract. Exact
+binary artifact hashes, source and run identity must be verified separately
+with the shared strict-checkout/process and Atlas receipt providers.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+from .adapter import check
+
+MAX_LIST = 16 * 1024 * 1024
+PACKAGE = {"hephaestus-wgpu", "hephaestus-metal"}
+BINARY = re.compile(r"[A-Za-z0-9_-]+(?:::[A-Za-z0-9_-]+)*")
+TEST = re.compile(r"[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*")
+FILTER_REASONS = {"ignored", "expression", "default-filter"}
+
+
+def unique(pairs):
+    values = {}
+    for key, value in pairs:
+        check(key not in values, "duplicate nextest JSON key")
+        values[key] = value
+    return values
+
+
+def reject_number(value):
+    raise ValueError(f"unexpected noninteger nextest JSON number {value}")
+
+
+@dataclass(frozen=True)
+class ReviewedListing:
+    # Exact independently reviewed binary inventory (id, owning package,
+    # target kind, suite listing status), and (binary, test, ignored, reason).
+    # reason = "" only for a matching selected test. Not a caller assertion of
+    # authority; the future trusted policy must supply these immutable data.
+    binaries: tuple[tuple[str, str, str, str], ...]
+    cases: tuple[tuple[str, str, bool, str], ...]
+
+
+def parse_listing(raw: bytes, policy: ReviewedListing, package_ids: dict[str, str]):
+    check(isinstance(raw, bytes) and 0 < len(raw) <= MAX_LIST, "invalid nextest listing bytes")
+    check(type(policy) is ReviewedListing, "independent listing contract required")
+    doc = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_number, parse_float=reject_number)
+    check(type(doc) is dict and set(doc) == {"rust-build-meta", "test-count", "rust-suites"},
+          "invalid full nextest listing schema")
+    bundles = doc["rust-suites"]
+    check(type(bundles) is dict and bundles, "empty full nextest suite inventory")
+    check(type(package_ids) is dict and package_ids and set(package_ids) <= PACKAGE,
+          "unexpected selected Cargo packages")
+    binaries, cases, seen_packages = [], [], set()
+    for binary, suite in bundles.items():
+        owner = suite["package-name"]
+        kind, status = suite["kind"], suite["status"]
+        check(BINARY.fullmatch(binary) is not None and binary == suite["binary-id"]
+              and owner in package_ids and suite["package-id"] == package_ids[owner]
+              and suite["build-platform"] == "target" and kind in {"lib", "test"}
+              and status in {"listed", "skipped", "skipped-default-filter"},
+              "unexpected nextest binary identity")
+        seen_packages.add(owner)
+        binaries.append((binary, owner, kind, status))
+        testcases = suite["testcases"]
+        check(type(testcases) is dict and (status == "listed" or not testcases),
+              "inconsistent nextest suite listing status")
+        for name, case in testcases.items():
+            check(TEST.fullmatch(name) is not None and type(case) is dict
+                  and set(case) == {"kind", "ignored", "filter-match"}
+                  and case["kind"] == "test" and type(case["ignored"]) is bool,
+                  "invalid nextest named test")
+            match = case["filter-match"]
+            if match == {"status": "matches"}:
+                reason = ""
+            else:
+                check(type(match) is dict and set(match) == {"status", "reason"}
+                      and match["status"] == "mismatch" and match["reason"] in FILTER_REASONS,
+                      "unexpected nextest filter result")
+                reason = match["reason"]
+            cases.append((binary, name, case["ignored"], reason))
+    check(seen_packages == set(package_ids), "missing selected package in nextest list")
+    check(type(doc["test-count"]) is int and doc["test-count"] == len(cases),
+          "inexact nextest listed case count")
+    check(tuple(sorted(binaries)) == policy.binaries and tuple(sorted(cases)) == policy.cases,
+          "missing, substituted, skipped or unreviewed nextest inventory")
+    passed = tuple((binary, name) for binary, name, _, reason in cases if not reason)
+    skipped = tuple((binary, name) for binary, name, _, reason in cases if reason)
+    return passed, skipped, hashlib.sha256(raw).hexdigest()
