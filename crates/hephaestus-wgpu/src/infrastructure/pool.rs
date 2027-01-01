@@ -14,6 +14,7 @@ const MAP_SUCCEEDED: u8 = 1;
 const MAP_FAILED: u8 = 2;
 
 #[derive(Debug)]
+#[repr(align(64))]
 struct MapCompletionSlot {
     state: AtomicU8,
     delivery: Mutex<()>,
@@ -189,6 +190,11 @@ impl MapCompletionPool {
     /// an already-dispatched transfer fallible due to a host allocation.
     pub(crate) fn acquire(self: &Arc<Self>) -> (MapCompletion, MapCompletion) {
         for (index, slot) in self.slots.iter().enumerate() {
+            // Read-only pre-check avoids taking exclusive cache-line ownership
+            // (RFO) on slots already claimed by concurrent readbacks.
+            if slot.retained_claimed.load(Ordering::Relaxed) {
+                continue;
+            }
             // The acquire pairs with the prior last owner's release. Setting
             // `true` grants this thread exclusive initialization of the slot.
             if slot
