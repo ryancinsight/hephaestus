@@ -18,7 +18,7 @@ pub(super) fn finalize_status(status: u32) -> u32 {
 }
 
 pub(super) fn all_finite<const N: usize>(view: &ArrayView<'_, f32, N>) -> bool {
-    if let Some(slice) = view.as_slice() {
+    if let Some(slice) = view.as_slice_memory_order() {
         slice.iter().all(|value| value.is_finite())
     } else {
         view.iter().all(|value| value.is_finite())
@@ -119,4 +119,56 @@ pub(super) fn score_index(
     key_index: usize,
 ) -> usize {
     (batch * plan.query_sequence + query_index) * plan.key_sequence + key_index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::all_finite;
+    use leto::{ArrayView, Layout};
+
+    #[test]
+    fn all_finite_handles_c_dense_f_dense_and_strided_views() {
+        let mut data = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let c_layout = Layout::c_contiguous([2, 3]).expect("row-major layout");
+        let f_layout = Layout::f_contiguous([2, 3]).expect("column-major layout");
+        let strided_layout = Layout::try_new([2, 2], [3, 1], 0).expect("strided layout");
+
+        let c_view = ArrayView::try_new(c_layout, &data).expect("c view");
+        let f_view = ArrayView::try_new(f_layout, &data).expect("f view");
+        let s_view = ArrayView::try_new(strided_layout, &data).expect("strided view");
+        assert!(c_view.as_slice().is_some());
+        assert!(f_view.as_slice().is_none());
+        assert!(f_view.as_slice_memory_order().is_some());
+        assert!(s_view.as_slice_memory_order().is_none());
+
+        assert!(all_finite(&c_view));
+        assert!(all_finite(&f_view));
+        assert!(all_finite(&s_view));
+
+        // Non-finite element at index 2 is outside the 2x2 strided subview [0,1,3,4],
+        // but inside both full C-dense and F-dense views.
+        data[2] = f32::NAN;
+        assert!(!all_finite(
+            &ArrayView::try_new(c_layout, &data).expect("c")
+        ));
+        assert!(!all_finite(
+            &ArrayView::try_new(f_layout, &data).expect("f")
+        ));
+        assert!(all_finite(
+            &ArrayView::try_new(strided_layout, &data).expect("strided")
+        ));
+
+        // Non-finite element at index 4 is inside all three views.
+        data[2] = 3.0;
+        data[4] = f32::INFINITY;
+        assert!(!all_finite(
+            &ArrayView::try_new(c_layout, &data).expect("c")
+        ));
+        assert!(!all_finite(
+            &ArrayView::try_new(f_layout, &data).expect("f")
+        ));
+        assert!(!all_finite(
+            &ArrayView::try_new(strided_layout, &data).expect("strided")
+        ));
+    }
 }

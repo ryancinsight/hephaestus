@@ -153,9 +153,12 @@ impl Drop for MapCompletion {
         if slot.retained_users.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The release prevents a later acquirer from resetting the slot
             // before both the reader and callback have finished with it.
-            slot.retained_claimed.store(false, Ordering::Release);
+            // Slots 0..64 synchronize ownership exclusively through `free_mask`;
+            // slots >= 64 synchronize through `retained_claimed`.
             if *index < u64::BITS as usize {
                 pool.free_mask.fetch_or(1_u64 << *index, Ordering::Release);
+            } else {
+                slot.retained_claimed.store(false, Ordering::Release);
             }
         }
     }
@@ -213,7 +216,6 @@ impl MapCompletionPool {
             ) {
                 Ok(_) => {
                     let slot = &self.slots[index];
-                    slot.retained_claimed.store(true, Ordering::Release);
                     slot.state.store(MAP_PENDING, Ordering::Relaxed);
                     slot.retained_users.store(2, Ordering::Relaxed);
                     return (
@@ -259,10 +261,21 @@ impl MapCompletionPool {
 
     #[cfg(test)]
     fn retained_in_flight_count(&self) -> usize {
-        self.slots
+        let bitmask_slots = self.slots.len().min(u64::BITS as usize);
+        let full_mask = match bitmask_slots {
+            0 => 0,
+            n if n == u64::BITS as usize => u64::MAX,
+            n => (1_u64 << n) - 1,
+        };
+        let free = self.free_mask.load(Ordering::Acquire) & full_mask;
+        let bitmask_in_flight = (full_mask & !free).count_ones() as usize;
+        let tail_in_flight = self
+            .slots
             .iter()
+            .skip(u64::BITS as usize)
             .filter(|slot| slot.retained_claimed.load(Ordering::Acquire))
-            .count()
+            .count();
+        bitmask_in_flight + tail_in_flight
     }
 
     #[cfg(test)]
@@ -438,10 +451,106 @@ mod completion_tests {
         });
     }
 
+    struct ModelFreeMaskPool {
+        free_mask: loom::sync::atomic::AtomicU64,
+        state: loom::sync::atomic::AtomicU8,
+        users: loom::sync::atomic::AtomicU8,
+    }
+
+    impl ModelFreeMaskPool {
+        fn acquired_single() -> Self {
+            Self {
+                // Slot 0 claimed (bit 0 = 0).
+                free_mask: loom::sync::atomic::AtomicU64::new(0),
+                state: loom::sync::atomic::AtomicU8::new(MAP_PENDING),
+                users: loom::sync::atomic::AtomicU8::new(2),
+            }
+        }
+
+        fn release(&self) {
+            if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.free_mask.fetch_or(1_u64, Ordering::Release);
+            }
+        }
+
+        fn try_reacquire(&self, callback_finishes: bool) -> bool {
+            let mut mask = self.free_mask.load(Ordering::Acquire);
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                let bit = 1_u64 << index;
+                match self.free_mask.compare_exchange_weak(
+                    mask,
+                    mask & !bit,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        assert_eq!(index, 0);
+                        assert_eq!(
+                            self.users.load(Ordering::Acquire),
+                            0,
+                            "free_mask slot cannot be reacquired while either prior owner remains"
+                        );
+                        if callback_finishes {
+                            assert_eq!(
+                                self.state.load(Ordering::Acquire),
+                                MAP_SUCCEEDED,
+                                "callback completion must be published before free_mask releases slot"
+                            );
+                        }
+                        self.state.store(MAP_PENDING, Ordering::Relaxed);
+                        self.users.store(2, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(actual) => mask = actual,
+                }
+            }
+            false
+        }
+    }
+
+    fn model_free_mask_two_owner_reclamation(callback_finishes: bool) {
+        loom::model(move || {
+            let pool = loom::sync::Arc::new(ModelFreeMaskPool::acquired_single());
+
+            assert!(
+                !pool.try_reacquire(callback_finishes),
+                "claimed free_mask slot must not be reacquired while both owners remain"
+            );
+
+            let reader_pool = loom::sync::Arc::clone(&pool);
+            let reader = loom::thread::spawn(move || reader_pool.release());
+
+            let callback_pool = loom::sync::Arc::clone(&pool);
+            let callback = loom::thread::spawn(move || {
+                if callback_finishes {
+                    callback_pool.state.store(MAP_SUCCEEDED, Ordering::Release);
+                }
+                callback_pool.release();
+            });
+
+            let acquirer_pool = loom::sync::Arc::clone(&pool);
+            let acquirer =
+                loom::thread::spawn(move || acquirer_pool.try_reacquire(callback_finishes));
+
+            reader.join().expect("reader owner");
+            callback.join().expect("callback owner");
+            let raced_reacquisition = acquirer.join().expect("racing acquirer");
+            if !raced_reacquisition {
+                assert!(
+                    pool.try_reacquire(callback_finishes),
+                    "free_mask slot must be reusable after both prior owners terminate"
+                );
+            }
+        });
+    }
+
     #[test]
     fn two_owner_reclamation_is_generation_safe_under_all_interleavings() {
         model_two_owner_reclamation(true);
         model_two_owner_reclamation(false);
+        model_free_mask_two_owner_reclamation(true);
+        model_free_mask_two_owner_reclamation(false);
     }
 
     #[test]
@@ -524,10 +633,36 @@ mod completion_tests {
     fn free_mask_handles_zero_and_beyond_64_retained_slots() {
         let empty = Arc::new(MapCompletionPool::new(0));
         assert_eq!(empty.free_mask.load(Ordering::Relaxed), 0);
+        assert_eq!(empty.retained_in_flight_count(), 0);
         let (r0, c0) = empty.acquire();
         assert_eq!(empty.overflow_allocation_count(), 1);
         drop(r0);
         drop(c0);
+
+        // Exact 64-slot boundary (full u64 mask, zero tail slots).
+        let exact64 = Arc::new(MapCompletionPool::new(64));
+        assert_eq!(exact64.free_mask.load(Ordering::Relaxed), u64::MAX);
+        let held64: Vec<(MapCompletion, MapCompletion)> =
+            (0..64).map(|_| exact64.acquire()).collect();
+        assert_eq!(exact64.retained_in_flight_count(), 64);
+        assert_eq!(exact64.overflow_allocation_count(), 0);
+        let ov64 = exact64.acquire();
+        assert_eq!(exact64.overflow_allocation_count(), 1);
+        drop(ov64);
+        drop(held64);
+        assert_eq!(exact64.retained_in_flight_count(), 0);
+        assert_eq!(exact64.free_mask.load(Ordering::Relaxed), u64::MAX);
+
+        // Exact 65-slot boundary (full u64 mask + 1 tail slot).
+        let exact65 = Arc::new(MapCompletionPool::new(65));
+        assert_eq!(exact65.free_mask.load(Ordering::Relaxed), u64::MAX);
+        let held65: Vec<(MapCompletion, MapCompletion)> =
+            (0..65).map(|_| exact65.acquire()).collect();
+        assert_eq!(exact65.retained_in_flight_count(), 65);
+        assert_eq!(exact65.overflow_allocation_count(), 0);
+        drop(held65);
+        assert_eq!(exact65.retained_in_flight_count(), 0);
+        assert_eq!(exact65.free_mask.load(Ordering::Relaxed), u64::MAX);
 
         let large = Arc::new(MapCompletionPool::new(66));
         assert_eq!(large.free_mask.load(Ordering::Relaxed), u64::MAX);
