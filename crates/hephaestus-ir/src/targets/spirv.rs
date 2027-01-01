@@ -2,9 +2,14 @@
 //! writing directly into `mnemosyne-arena` [`EmitWorkspace`] word buffers
 //! with zero `naga` dependency.
 
+mod intern;
+use intern::WordKind;
+mod verify;
 use mnemosyne_arena::AlignedVec;
+pub use verify::verify_spirv_binary;
+use verify::verify_spirv_binary_with_scratch;
 
-use crate::arena::EmitWorkspace;
+use crate::arena::{EmitWorkspace, spirv::Rows};
 use crate::error::{IrError, Result};
 use crate::ir::{
     BinaryOp, BindingId, BindingKind, BufferAccess, BuiltinId, CompareOp, ComputeModule, Inst,
@@ -220,15 +225,14 @@ struct SpirvEmitter<'a> {
 
     // Deduplicated type/constant caches (reused from EmitWorkspace; zero HashMap overhead)
     void_ty: u32,
-    scalar_tys: [(ScalarType, u32); 7],
-    scalar_ty_len: usize,
-    vec_tys: &'a mut Vec<(IrType, u32)>,
-    ptr_tys: &'a mut Vec<(u32, u32, u32)>, // (storage_class, pointee_ty, ptr_ty_id)
-    const_u32s: &'a mut Vec<(u32, u32)>,   // (val, id)
-    const_i32s: &'a mut Vec<(i32, u32)>,
-    const_f32s: &'a mut Vec<(u32, u32)>,
-    const_f64s: &'a mut Vec<(u64, u32)>,
-    const_nulls: &'a mut Vec<(u32, u32)>, // (ty_id, null_id)
+    // ScalarType has contiguous repr(u8) discriminants through F64.
+    // Each nonzero SPIR-V ID occupies one word including its presence bit.
+    scalar_tys: [Option<core::num::NonZeroU32>; ScalarType::F64 as usize + 1],
+    vec_tys: &'a mut Rows<2>,
+    ptr_tys: &'a mut Rows<3>, // (storage_class, pointee_ty, ptr_ty_id)
+    word_literals: &'a mut [Rows<2>; 3],
+    wide_literals: &'a mut Rows<3>,
+    const_nulls: &'a mut Rows<2>, // (ty_id, null_id)
     const_true: Option<u32>,
     const_false: Option<u32>,
 }
@@ -244,13 +248,11 @@ impl<'a> SpirvEmitter<'a> {
         sec_annot: &'a mut AlignedVec<u32>,
         sec_types: &'a mut AlignedVec<u32>,
         sec_body: &'a mut AlignedVec<u32>,
-        vec_tys: &'a mut Vec<(IrType, u32)>,
-        ptr_tys: &'a mut Vec<(u32, u32, u32)>,
-        const_u32s: &'a mut Vec<(u32, u32)>,
-        const_i32s: &'a mut Vec<(i32, u32)>,
-        const_f32s: &'a mut Vec<(u32, u32)>,
-        const_f64s: &'a mut Vec<(u64, u32)>,
-        const_nulls: &'a mut Vec<(u32, u32)>,
+        vec_tys: &'a mut Rows<2>,
+        ptr_tys: &'a mut Rows<3>,
+        word_literals: &'a mut [Rows<2>; 3],
+        wide_literals: &'a mut Rows<3>,
+        const_nulls: &'a mut Rows<2>,
     ) -> Self {
         let mut this = Self {
             next_id: 1,
@@ -260,14 +262,11 @@ impl<'a> SpirvEmitter<'a> {
             sec_types,
             sec_body,
             void_ty: 0,
-            scalar_tys: [(ScalarType::Bool, 0); 7],
-            scalar_ty_len: 0,
+            scalar_tys: [None; ScalarType::F64 as usize + 1],
             vec_tys,
             ptr_tys,
-            const_u32s,
-            const_i32s,
-            const_f32s,
-            const_f64s,
+            word_literals,
+            wide_literals,
             const_nulls,
             const_true: None,
             const_false: None,
@@ -282,158 +281,6 @@ impl<'a> SpirvEmitter<'a> {
     fn fresh_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        id
-    }
-
-    fn scalar_ty(&mut self, s: ScalarType) -> Result<u32> {
-        for &(k, id) in &self.scalar_tys[..self.scalar_ty_len] {
-            if k == s {
-                return Ok(id);
-            }
-        }
-        let id = self.fresh_id();
-        match s {
-            ScalarType::Bool => encode_op(self.sec_types, OP_TYPE_BOOL, &[id]),
-            ScalarType::I32 => encode_op(self.sec_types, OP_TYPE_INT, &[id, 32, 1]),
-            ScalarType::U32 => encode_op(self.sec_types, OP_TYPE_INT, &[id, 32, 0]),
-            ScalarType::F16 => encode_op(self.sec_types, OP_TYPE_FLOAT, &[id, 16]),
-            ScalarType::F32 => encode_op(self.sec_types, OP_TYPE_FLOAT, &[id, 32]),
-            ScalarType::F64 => encode_op(self.sec_types, OP_TYPE_FLOAT, &[id, 64]),
-            ScalarType::Bf16 => {
-                return Err(IrError::UnsupportedByTarget {
-                    target: "spirv-1.3",
-                    detail: "bf16 requires SPV_KHR_bfloat16 extension beyond baseline SPIR-V 1.3"
-                        .to_owned(),
-                });
-            }
-        }
-        self.scalar_tys[self.scalar_ty_len] = (s, id);
-        self.scalar_ty_len += 1;
-        Ok(id)
-    }
-
-    fn ir_ty(&mut self, ty: IrType) -> Result<u32> {
-        if let IrType::Scalar(s) = ty {
-            self.scalar_ty(s)
-        } else {
-            for &(k, id) in self.vec_tys.iter() {
-                if k == ty {
-                    return Ok(id);
-                }
-            }
-            let elem_id = self.scalar_ty(ty.scalar())?;
-            let id = self.fresh_id();
-            encode_op(
-                self.sec_types,
-                OP_TYPE_VECTOR,
-                &[id, elem_id, u32::from(ty.lanes())],
-            );
-            self.vec_tys.push((ty, id));
-            Ok(id)
-        }
-    }
-
-    fn ptr_ty(&mut self, storage_class: u32, pointee_ty: u32) -> u32 {
-        for &(sc, pt, id) in self.ptr_tys.iter() {
-            if sc == storage_class && pt == pointee_ty {
-                return id;
-            }
-        }
-        let id = self.fresh_id();
-        encode_op(
-            self.sec_types,
-            OP_TYPE_POINTER,
-            &[id, storage_class, pointee_ty],
-        );
-        self.ptr_tys.push((storage_class, pointee_ty, id));
-        id
-    }
-
-    fn const_bool(&mut self, v: bool) -> Result<u32> {
-        if v {
-            if let Some(id) = self.const_true {
-                return Ok(id);
-            }
-            let bty = self.scalar_ty(ScalarType::Bool)?;
-            let id = self.fresh_id();
-            encode_op(self.sec_types, OP_CONSTANT_TRUE, &[bty, id]);
-            self.const_true = Some(id);
-            Ok(id)
-        } else {
-            if let Some(id) = self.const_false {
-                return Ok(id);
-            }
-            let bty = self.scalar_ty(ScalarType::Bool)?;
-            let id = self.fresh_id();
-            encode_op(self.sec_types, OP_CONSTANT_FALSE, &[bty, id]);
-            self.const_false = Some(id);
-            Ok(id)
-        }
-    }
-
-    fn const_u32(&mut self, v: u32) -> Result<u32> {
-        for &(k, id) in self.const_u32s.iter() {
-            if k == v {
-                return Ok(id);
-            }
-        }
-        let ty = self.scalar_ty(ScalarType::U32)?;
-        let id = self.fresh_id();
-        encode_op(self.sec_types, OP_CONSTANT, &[ty, id, v]);
-        self.const_u32s.push((v, id));
-        Ok(id)
-    }
-
-    fn const_i32(&mut self, v: i32) -> Result<u32> {
-        for &(k, id) in self.const_i32s.iter() {
-            if k == v {
-                return Ok(id);
-            }
-        }
-        let ty = self.scalar_ty(ScalarType::I32)?;
-        let id = self.fresh_id();
-        encode_op(self.sec_types, OP_CONSTANT, &[ty, id, v.cast_unsigned()]);
-        self.const_i32s.push((v, id));
-        Ok(id)
-    }
-
-    fn const_f32(&mut self, bits: u32) -> Result<u32> {
-        for &(k, id) in self.const_f32s.iter() {
-            if k == bits {
-                return Ok(id);
-            }
-        }
-        let ty = self.scalar_ty(ScalarType::F32)?;
-        let id = self.fresh_id();
-        encode_op(self.sec_types, OP_CONSTANT, &[ty, id, bits]);
-        self.const_f32s.push((bits, id));
-        Ok(id)
-    }
-
-    fn const_f64(&mut self, bits: u64) -> Result<u32> {
-        for &(k, id) in self.const_f64s.iter() {
-            if k == bits {
-                return Ok(id);
-            }
-        }
-        let ty = self.scalar_ty(ScalarType::F64)?;
-        let id = self.fresh_id();
-        let lo = bits as u32;
-        let hi = (bits >> 32) as u32;
-        encode_op(self.sec_types, OP_CONSTANT, &[ty, id, lo, hi]);
-        self.const_f64s.push((bits, id));
-        Ok(id)
-    }
-
-    fn const_null(&mut self, ty_id: u32) -> u32 {
-        for &(k, id) in self.const_nulls.iter() {
-            if k == ty_id {
-                return id;
-            }
-        }
-        let id = self.fresh_id();
-        encode_op(self.sec_types, OP_CONSTANT_NULL, &[ty_id, id]);
-        self.const_nulls.push((ty_id, id));
         id
     }
 }
@@ -545,10 +392,8 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
         sec_body,
         &mut ws.spv_vec_tys,
         &mut ws.spv_ptr_tys,
-        &mut ws.spv_const_u32s,
-        &mut ws.spv_const_i32s,
-        &mut ws.spv_const_f32s,
-        &mut ws.spv_const_f64s,
+        &mut ws.spv_word_literals,
+        &mut ws.spv_wide_literals,
         &mut ws.spv_const_nulls,
     );
 
@@ -711,7 +556,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
 
     // 6. Resource bindings (storage buffers & uniforms)
     let binding_vars = &mut ws.spv_binding_vars;
-    binding_vars.reserve(module.bindings().len()); // (var_id, elem_ptr_ty_or_0)
+    binding_vars.prepare(module.bindings().len()); // (var_id, elem_ptr_ty_or_0)
     let field_ty_ids = &mut ws.spv_field_ty_ids;
     for (i, b) in module.bindings().iter().enumerate() {
         let name = module.str(b.name);
@@ -755,12 +600,14 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                     encode_op(em.sec_annot, OP_DECORATE, &[var_id, DEC_NON_WRITABLE]);
                 }
                 encode_op_str(em.sec_debug, OP_NAME, &[var_id], name, &[]);
-                binding_vars.push((var_id, ptr_elem));
+                binding_vars.push([var_id, ptr_elem]);
             }
             BindingKind::Uniform { .. } => {
                 let fields = module.uniform_fields(BindingId(u16::try_from(i).unwrap_or(0)));
                 field_ty_ids.clear();
-                field_ty_ids.reserve(fields.len() + 1);
+                if field_ty_ids.capacity() <= fields.len() {
+                    *field_ty_ids = AlignedVec::with_capacity(fields.len() + 1);
+                }
                 let struct_ty = em.fresh_id();
                 field_ty_ids.push(struct_ty);
                 for f in fields {
@@ -793,17 +640,17 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 );
                 encode_op(em.sec_annot, OP_DECORATE, &[var_id, DEC_BINDING, b.binding]);
                 encode_op_str(em.sec_debug, OP_NAME, &[var_id], name, &[]);
-                binding_vars.push((var_id, 0));
+                binding_vars.push([var_id, 0]);
             }
         }
     }
 
     // 7. Workgroup shared arrays
     let shared_vars = &mut ws.spv_shared_vars;
-    shared_vars.reserve(module.shared_arrays().len());
+    shared_vars.prepare(module.shared_arrays().len());
     for s in module.shared_arrays() {
         let elem_ty = em.scalar_ty(s.elem_type)?;
-        let len_const = em.const_u32(s.len)?;
+        let len_const = em.word_literal(WordKind::Unsigned, s.len)?;
         let arr_ty = em.fresh_id();
         encode_op(em.sec_types, OP_TYPE_ARRAY, &[arr_ty, elem_ty, len_const]);
         let ptr_arr = em.ptr_ty(SC_WORKGROUP, arr_ty);
@@ -811,7 +658,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
         let var_id = em.fresh_id();
         encode_op(em.sec_types, OP_VARIABLE, &[ptr_arr, var_id, SC_WORKGROUP]);
         encode_op_str(em.sec_debug, OP_NAME, &[var_id], module.str(s.name), &[]);
-        shared_vars.push((var_id, ptr_elem));
+        shared_vars.push([var_id, ptr_elem]);
     }
 
     // 8. Function header + Function-scoped local variables
@@ -824,7 +671,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     encode_op(em.sec_body, OP_LABEL, &[entry_label]);
 
     let local_vars = &mut ws.spv_local_vars;
-    local_vars.reserve(module.vars().len()); // (var_id, val_ty)
+    local_vars.prepare(module.vars().len()); // (var_id, val_ty)
     for vdecl in module.vars() {
         let val_ty = em.ir_ty(vdecl.ty)?;
         let ptr_ty = em.ptr_ty(SC_FUNCTION, val_ty);
@@ -835,15 +682,15 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
             OP_VARIABLE,
             &[ptr_ty, var_id, SC_FUNCTION, null_init],
         );
-        local_vars.push((var_id, val_ty));
+        local_vars.push([var_id, val_ty]);
     }
 
     // Pre-allocated constants needed during lowering
-    let const_zero_u32 = em.const_u32(0)?;
+    let const_zero_u32 = em.word_literal(WordKind::Unsigned, 0)?;
     let barrier_scope = if module.capabilities().uses_barrier() {
         Some((
-            em.const_u32(SCOPE_WORKGROUP)?,
-            em.const_u32(MEM_SEM_WORKGROUP_ACQ_REL)?,
+            em.word_literal(WordKind::Unsigned, SCOPE_WORKGROUP)?,
+            em.word_literal(WordKind::Unsigned, MEM_SEM_WORKGROUP_ACQ_REL)?,
         ))
     } else {
         None
@@ -886,16 +733,16 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 val_ids[dst.0 as usize] = em.const_bool(val)?;
             }
             Inst::ConstI32 { dst, val } => {
-                val_ids[dst.0 as usize] = em.const_i32(val)?;
+                val_ids[dst.0 as usize] = em.word_literal(WordKind::Signed, val.cast_unsigned())?;
             }
             Inst::ConstU32 { dst, val } => {
-                val_ids[dst.0 as usize] = em.const_u32(val)?;
+                val_ids[dst.0 as usize] = em.word_literal(WordKind::Unsigned, val)?;
             }
             Inst::ConstF32 { dst, bits } => {
-                val_ids[dst.0 as usize] = em.const_f32(bits)?;
+                val_ids[dst.0 as usize] = em.word_literal(WordKind::Float, bits)?;
             }
             Inst::ConstF64 { dst, bits } => {
-                val_ids[dst.0 as usize] = em.const_f64(bits)?;
+                val_ids[dst.0 as usize] = em.wide_literal(bits)?;
             }
             Inst::Builtin { dst, builtin } => {
                 let res_id = em.fresh_id();
@@ -933,7 +780,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 binding,
                 index,
             } => {
-                let (var_id, ptr_elem) = binding_vars[binding.0 as usize];
+                let [var_id, ptr_elem] = binding_vars.rows()[binding.0 as usize];
                 let dst_ty = em.ir_ty(module.value_type(dst))?;
                 let ptr_id = em.fresh_id();
                 encode_op(
@@ -956,7 +803,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 index,
                 value,
             } => {
-                let (var_id, ptr_elem) = binding_vars[binding.0 as usize];
+                let [var_id, ptr_elem] = binding_vars.rows()[binding.0 as usize];
                 let ptr_id = em.fresh_id();
                 encode_op(
                     em.sec_body,
@@ -976,10 +823,10 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 binding,
                 field,
             } => {
-                let (var_id, _) = binding_vars[binding.0 as usize];
+                let [var_id, _] = binding_vars.rows()[binding.0 as usize];
                 let dst_ty = em.ir_ty(module.value_type(dst))?;
                 let ptr_field_ty = em.ptr_ty(SC_UNIFORM, dst_ty);
-                let field_const = em.const_u32(u32::from(field))?;
+                let field_const = em.word_literal(WordKind::Unsigned, u32::from(field))?;
                 let ptr_id = em.fresh_id();
                 encode_op(
                     em.sec_body,
@@ -991,7 +838,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 val_ids[dst.0 as usize] = res_id;
             }
             Inst::LoadShared { dst, shared, index } => {
-                let (var_id, ptr_elem) = shared_vars[shared.0 as usize];
+                let [var_id, ptr_elem] = shared_vars.rows()[shared.0 as usize];
                 let dst_ty = em.ir_ty(module.value_type(dst))?;
                 let ptr_id = em.fresh_id();
                 encode_op(
@@ -1008,7 +855,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 index,
                 value,
             } => {
-                let (var_id, ptr_elem) = shared_vars[shared.0 as usize];
+                let [var_id, ptr_elem] = shared_vars.rows()[shared.0 as usize];
                 let ptr_id = em.fresh_id();
                 encode_op(
                     em.sec_body,
@@ -1018,11 +865,11 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 encode_op(em.sec_body, OP_STORE, &[ptr_id, val_ids[value.0 as usize]]);
             }
             Inst::StoreVar { var, value } => {
-                let (var_id, _) = local_vars[var.0 as usize];
+                let [var_id, _] = local_vars.rows()[var.0 as usize];
                 encode_op(em.sec_body, OP_STORE, &[var_id, val_ids[value.0 as usize]]);
             }
             Inst::LoadVar { dst, var } => {
-                let (var_id, val_ty) = local_vars[var.0 as usize];
+                let [var_id, val_ty] = local_vars.rows()[var.0 as usize];
                 let res_id = em.fresh_id();
                 encode_op(em.sec_body, OP_LOAD, &[val_ty, res_id, var_id]);
                 val_ids[dst.0 as usize] = res_id;
@@ -1475,7 +1322,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 end,
                 step,
             } => {
-                let (var_id, var_ty) = local_vars[var.0 as usize];
+                let [var_id, var_ty] = local_vars.rows()[var.0 as usize];
                 let bool_ty = em.scalar_ty(ScalarType::Bool)?;
                 let is_signed = module.vars()[var.0 as usize].ty.scalar().is_signed_int();
 
@@ -1529,7 +1376,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                         encode_op(em.sec_body, OP_BRANCH, &[cont_label]);
                     }
                     encode_op(em.sec_body, OP_LABEL, &[cont_label]);
-                    let (var_id, var_ty) = local_vars[var.0 as usize];
+                    let [var_id, var_ty] = local_vars.rows()[var.0 as usize];
                     let cur_id = em.fresh_id();
                     encode_op(em.sec_body, OP_LOAD, &[var_ty, cur_id, var_id]);
                     let next_id = em.fresh_id();
@@ -1621,284 +1468,4 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
 
     verify_spirv_binary_with_scratch(ws.spv_out.as_slice(), &mut ws.spv_defined_ids)?;
     Ok(ws.spv_out.as_slice())
-}
-
-/// Self-contained structural verifier for binary SPIR-V 1.3 streams emitted by
-/// [`emit_spirv`].
-///
-/// Verifies header magic/version/bound/schema, instruction word-count framing,
-/// SPIR-V §2.4 logical section monotonicity, unique SSA result IDs within
-/// `1..bound`, `OpEntryPoint GLCompute`, and balanced `OpFunction`/`OpFunctionEnd`
-/// with properly terminated basic blocks.
-///
-/// # Errors
-/// Returns [`IrError::EmitFailed`] if any structural invariant is violated.
-pub fn verify_spirv_binary(words: &[u32]) -> Result<()> {
-    let mut defined_ids = Vec::new();
-    verify_spirv_binary_with_scratch(words, &mut defined_ids)
-}
-
-fn verify_spirv_binary_with_scratch(words: &[u32], defined_ids: &mut Vec<bool>) -> Result<()> {
-    if words.len() < 5 {
-        return Err(IrError::EmitFailed {
-            target: "spirv-1.3",
-            detail: "truncated SPIR-V header (< 5 words)".to_owned(),
-        });
-    }
-    if words[0] != SPIRV_MAGIC {
-        return Err(IrError::EmitFailed {
-            target: "spirv-1.3",
-            detail: format!("invalid SPIR-V magic 0x{:08x}", words[0]),
-        });
-    }
-    if words[1] != SPIRV_VERSION_1_3 {
-        return Err(IrError::EmitFailed {
-            target: "spirv-1.3",
-            detail: format!("unexpected SPIR-V version 0x{:08x}", words[1]),
-        });
-    }
-    let bound = words[3];
-    if bound < 2 || words[4] != 0 {
-        return Err(IrError::EmitFailed {
-            target: "spirv-1.3",
-            detail: format!(
-                "invalid SPIR-V bound ({bound}) or non-zero schema ({})",
-                words[4]
-            ),
-        });
-    }
-
-    let mut pos = 5usize;
-    let mut section = 0u8;
-    let mut seen_entry_point = false;
-    let mut seen_memory_model = false;
-    let mut in_function = false;
-    let mut in_block = false;
-    let mut pending_merge: Option<u16> = None;
-    defined_ids.clear();
-    defined_ids.resize(bound as usize, false);
-
-    while pos < words.len() {
-        let header = words[pos];
-        let word_count = (header >> 16) as usize;
-        let opcode = (header & 0xFFFF) as u16;
-        if word_count == 0 || pos + word_count > words.len() {
-            return Err(IrError::EmitFailed {
-                target: "spirv-1.3",
-                detail: format!("truncated instruction at word {pos} (count={word_count})"),
-            });
-        }
-        let operands = &words[pos + 1..pos + word_count];
-
-        let inst_section = match opcode {
-            OP_CAPABILITY => 1,
-            OP_EXT_INST_IMPORT => 2,
-            OP_MEMORY_MODEL => {
-                seen_memory_model = true;
-                3
-            }
-            OP_ENTRY_POINT => {
-                if operands.first().copied() == Some(EXEC_MODEL_GL_COMPUTE) {
-                    seen_entry_point = true;
-                }
-                4
-            }
-            OP_EXECUTION_MODE => 5,
-            OP_NAME | OP_MEMBER_NAME => 6,
-            OP_DECORATE | OP_MEMBER_DECORATE => 7,
-            OP_TYPE_VOID
-            | OP_TYPE_BOOL
-            | OP_TYPE_INT
-            | OP_TYPE_FLOAT
-            | OP_TYPE_VECTOR
-            | OP_TYPE_ARRAY
-            | OP_TYPE_RUNTIME_ARRAY
-            | OP_TYPE_STRUCT
-            | OP_TYPE_POINTER
-            | OP_TYPE_FUNCTION
-            | OP_CONSTANT_TRUE
-            | OP_CONSTANT_FALSE
-            | OP_CONSTANT
-            | OP_CONSTANT_NULL => 8,
-            OP_VARIABLE if !in_function => 8,
-            OP_FUNCTION => {
-                if in_function {
-                    return Err(IrError::EmitFailed {
-                        target: "spirv-1.3",
-                        detail: "nested OpFunction".to_owned(),
-                    });
-                }
-                in_function = true;
-                9
-            }
-            OP_FUNCTION_END => {
-                if !in_function || in_block {
-                    return Err(IrError::EmitFailed {
-                        target: "spirv-1.3",
-                        detail: "OpFunctionEnd outside function or inside unterminated block"
-                            .to_owned(),
-                    });
-                }
-                in_function = false;
-                9
-            }
-            _ => {
-                if !in_function {
-                    return Err(IrError::EmitFailed {
-                        target: "spirv-1.3",
-                        detail: format!("body opcode {opcode} outside OpFunction"),
-                    });
-                }
-                9
-            }
-        };
-
-        if inst_section < section {
-            return Err(IrError::EmitFailed {
-                target: "spirv-1.3",
-                detail: format!(
-                    "SPIR-V section order violation at word {pos}: opcode {opcode} (sec {inst_section} < {section})"
-                ),
-            });
-        }
-        section = inst_section;
-
-        // Track result IDs for instructions that define a new SSA <id>
-        let result_id = match opcode {
-            OP_EXT_INST_IMPORT
-            | OP_TYPE_VOID
-            | OP_TYPE_BOOL
-            | OP_TYPE_INT
-            | OP_TYPE_FLOAT
-            | OP_TYPE_VECTOR
-            | OP_TYPE_ARRAY
-            | OP_TYPE_RUNTIME_ARRAY
-            | OP_TYPE_STRUCT
-            | OP_TYPE_POINTER
-            | OP_TYPE_FUNCTION
-            | OP_LABEL => operands.first().copied(),
-            OP_CONSTANT_TRUE
-            | OP_CONSTANT_FALSE
-            | OP_CONSTANT
-            | OP_CONSTANT_NULL
-            | OP_FUNCTION
-            | OP_VARIABLE
-            | OP_LOAD
-            | OP_ACCESS_CHAIN
-            | OP_COMPOSITE_CONSTRUCT
-            | OP_COMPOSITE_EXTRACT
-            | OP_EXT_INST
-            | OP_SELECT
-            | OP_BITCAST
-            | OP_F_CONVERT
-            | OP_CONVERT_F_TO_U
-            | OP_CONVERT_F_TO_S
-            | OP_CONVERT_S_TO_F
-            | OP_CONVERT_U_TO_F
-            | OP_S_NEGATE
-            | OP_F_NEGATE
-            | OP_I_ADD
-            | OP_F_ADD
-            | OP_I_SUB
-            | OP_F_SUB
-            | OP_I_MUL
-            | OP_F_MUL
-            | OP_U_DIV
-            | OP_S_DIV
-            | OP_F_DIV
-            | OP_U_MOD
-            | OP_S_REM
-            | OP_F_REM
-            | OP_LOGICAL_EQUAL
-            | OP_LOGICAL_NOT_EQUAL
-            | OP_LOGICAL_OR
-            | OP_LOGICAL_AND
-            | OP_LOGICAL_NOT
-            | OP_I_EQUAL
-            | OP_I_NOT_EQUAL
-            | OP_U_GREATER_THAN
-            | OP_S_GREATER_THAN
-            | OP_U_GREATER_THAN_EQUAL
-            | OP_S_GREATER_THAN_EQUAL
-            | OP_U_LESS_THAN
-            | OP_S_LESS_THAN
-            | OP_U_LESS_THAN_EQUAL
-            | OP_S_LESS_THAN_EQUAL
-            | OP_F_ORD_EQUAL
-            | OP_F_UNORD_NOT_EQUAL
-            | OP_F_ORD_LESS_THAN
-            | OP_F_ORD_GREATER_THAN
-            | OP_F_ORD_LESS_THAN_EQUAL
-            | OP_F_ORD_GREATER_THAN_EQUAL
-            | OP_SHIFT_RIGHT_LOGICAL
-            | OP_SHIFT_RIGHT_ARITHMETIC
-            | OP_SHIFT_LEFT_LOGICAL
-            | OP_BITWISE_OR
-            | OP_BITWISE_XOR
-            | OP_BITWISE_AND
-            | OP_NOT => operands.get(1).copied(),
-            _ => None,
-        };
-
-        if let Some(id) = result_id {
-            if id == 0 || id >= bound {
-                return Err(IrError::EmitFailed {
-                    target: "spirv-1.3",
-                    detail: format!("result id %{id} out of range 1..{bound}"),
-                });
-            }
-            if defined_ids[id as usize] {
-                return Err(IrError::EmitFailed {
-                    target: "spirv-1.3",
-                    detail: format!("duplicate SSA definition of %{id}"),
-                });
-            }
-            defined_ids[id as usize] = true;
-        }
-
-        if let Some(merge_op) = pending_merge.take()
-            && !matches!(opcode, OP_BRANCH | OP_BRANCH_CONDITIONAL)
-        {
-            return Err(IrError::EmitFailed {
-                target: "spirv-1.3",
-                detail: format!(
-                    "merge instruction {merge_op} must immediately precede OpBranch or OpBranchConditional (found opcode {opcode} at word {pos})"
-                ),
-            });
-        }
-        if matches!(opcode, OP_LOOP_MERGE | OP_SELECTION_MERGE) {
-            pending_merge = Some(opcode);
-        }
-
-        if opcode == OP_LABEL {
-            if in_block {
-                return Err(IrError::EmitFailed {
-                    target: "spirv-1.3",
-                    detail: format!("OpLabel at word {pos} while previous block was unterminated"),
-                });
-            }
-            in_block = true;
-        } else if matches!(opcode, OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_RETURN) {
-            if !in_block {
-                return Err(IrError::EmitFailed {
-                    target: "spirv-1.3",
-                    detail: format!("terminator opcode {opcode} outside basic block at word {pos}"),
-                });
-            }
-            in_block = false;
-        }
-
-        pos += word_count;
-    }
-
-    if in_function || in_block || pending_merge.is_some() || !seen_entry_point || !seen_memory_model
-    {
-        return Err(IrError::EmitFailed {
-            target: "spirv-1.3",
-            detail:
-                "incomplete SPIR-V module (missing entry point, memory model, or OpFunctionEnd)"
-                    .to_owned(),
-        });
-    }
-    Ok(())
 }

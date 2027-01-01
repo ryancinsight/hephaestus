@@ -1,5 +1,12 @@
 # Hephaestus release checklist
 
+## IR 0.2.1 [patch]
+
+- [x] [patch] Compare fresh and reused emission, typed constant identity,
+  portable ID limits, cross-word definitions and recovery after failure.
+- [x] [patch] Validate emitted words with spirv-val and compile the WGPU and facade consumers.
+- [ ] [patch] Verify hosted gates, provider publication and registry consumption (#732).
+
 [Versioned backlog](../../backlog.md#hephaestus-stable-qualification) · [Milestone exits](../../backlog/milestones.md) · [Release scope](../adr/0088-release-scope-1-0.md)
 
 ## Next sprint · v0.32.1

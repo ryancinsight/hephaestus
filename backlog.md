@@ -2,6 +2,12 @@
 
 [Atlas v1 dependency backlog and release checklist](docs/atlas-v1-handoffs.md)
 
+## SPIR-V scratch [patch]
+
+- [patch] #732 migrates the workspace tables and bounds verification.
+  Check hosted and package receipts. Track deep control-stack spill in #733
+  and allocator selection in [Mnemosyne #471](https://github.com/ryancinsight/Mnemosyne/issues/471).
+
 <a id="hephaestus-stable-qualification"></a>
 ## HEPHAESTUS-STABLE-QUALIFICATION — hephaestus stable-release qualification [patch] — todo
 - priority: verification; milestone: M-backend-parity; basis: `92cc0ad2b62d`.

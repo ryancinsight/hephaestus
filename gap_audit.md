@@ -1,5 +1,26 @@
 # Gap Audit - hephaestus
 
+## IR 0.2.1 [patch] — SPIR-V workspace (#732)
+
+At 54d0006e, the public verifier accepted an otherwise valid SAXPY module
+with bound 4,194,304. SPIRV-Tools rejected it and accepted 4,194,303.
+The verifier now checks the default portable range before sizing its bitmap.
+Each quotient and remainder modulo 64 identifies one definition bit.
+Up to 512 IDs fit in 64 stack bytes. The largest supported bound needs
+65,536 initialized words (512 KiB). Reused words reset on every check.
+
+Aligned word rows store the ID and interning tables without assuming tuple
+or enum layouts. A local release comparison against 54d0006e on Apple
+silicon produced identical SPIR-V words for SAXPY groups 1 and 64 and
+reduction group 256. All three passed spirv-val. Sixteen alternating runs
+of 10,000 cycles over these three inputs had median elapsed times 22.49 ms
+before and 22.30 ms after, with zero measured warm process allocations
+in both. These timings cover these inputs only.
+
+Arena 0.13 uses the process allocator for AlignedVec storage (Mnemosyne
+#471). Control-stack overflow beyond sixteen inline frames remains #733.
+The compiler checks that require DXC and PTXAS were not enforced here.
+
 ## Incremental release baseline
 
 The reconciled tree includes [the published source](https://github.com/ryancinsight/hephaestus/commit/fc9fba13e0edcaea4f322d709dfd4d292fb770cc) and the default-branch planning history. Each archive’s embedded source revision equals `fc9fba13e0edcaea4f322d709dfd4d292fb770cc`. Each checksum below matches its non-yanked registry entry. Compared file counts cover package-authored files, including the original manifest. Cargo-generated metadata, normalized manifests and generated package lockfiles are excluded from the byte count.
