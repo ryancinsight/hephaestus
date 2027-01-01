@@ -29,9 +29,17 @@ pub(crate) struct QReflector {
 // Q accumulation kernel:  Q ← H₁ (H₂ (⋯ (H_k · I)))
 // ---------------------------------------------------------------------------
 
-/// WGSL source accumulating **Q** by applying the stored reflectors to an
-/// identity, one workgroup per column of **Q**.
-pub(crate) fn q_accumulate_shader_source() -> String {
+/// Each strategy supplies its shader and launch geometry together. Its
+/// concrete TypeId is the pipeline cache identity; callers cannot choose
+/// a different source or column count for an existing marker.
+pub(super) trait QKernel: 'static {
+    const COLUMNS_PER_GROUP: u32;
+    fn shader_source() -> String;
+}
+
+/// Generate the tiled accumulation shader, retaining the original 256-way
+/// per-column reduction tree.
+fn q_accumulate_shader_source() -> String {
     r#"struct QMeta {
     m: u32,
     n: u32,
@@ -50,17 +58,30 @@ struct QReflector {
 
 var<workgroup> sdata: array<f32, 256>;
 
+fn partial_dot(k: u32, col: u32, span: u32, lane: u32, head: f32) -> f32 {
+    var partial = f32(0.0);
+    var row = lane;
+    while (row < span) {
+        let r = k + row;
+        var v = packed[r * params.n + k];
+        if (row == 0u) { v = head; }
+        partial = partial + v * q[r * params.m + col];
+        row = row + 256u;
+    }
+    return partial;
+}
+
 @compute @workgroup_size(256)
 
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id)        wid: vec3<u32>,
 ) {
-    let col = wid.x;
-    if (col >= params.m) {
-        return;
-    }
     let tid = lid.x;
+    let row_lane = tid / 4u;
+    let col_lane = tid % 4u;
+    let col = wid.x * 4u + col_lane;
+    let active_col = col < params.m;
     let m = params.m;
     let n = params.n;
 
@@ -72,41 +93,39 @@ fn main(
         let beta = reflectors[k].beta;
         let span = m - k;
 
-        // Phase 1: dot = v_kᵀ · Q[k:m, col], reduced as a 256-way tree.
-        var partial = f32(0.0);
-        var row = tid;
-        while (row < span) {
-            let r = k + row;
-            // The packed diagonal slot holds R[k][k]; the reflector head
-            // arrives separately.
-            var v = packed[r * n + k];
-            if (row == 0u) { v = head; }
-            partial = partial + v * q[r * m + col];
-            row = row + 256u;
+        // Each physical lane computes four original logical lane streams.
+        // Preserve the r, r+256, ... accumulation and the old first two
+        // tree levels (128, then 64) before the shared 64-way tree.
+        var p0 = f32(0.0);
+        var p1 = f32(0.0);
+        var p2 = f32(0.0);
+        var p3 = f32(0.0);
+        if (active_col) {
+            p0 = partial_dot(k, col, span, row_lane, head);
+            p1 = partial_dot(k, col, span, row_lane + 64u, head);
+            p2 = partial_dot(k, col, span, row_lane + 128u, head);
+            p3 = partial_dot(k, col, span, row_lane + 192u, head);
         }
-        sdata[tid] = partial;
+        sdata[tid] = (p0 + p2) + (p1 + p3);
         workgroupBarrier();
-        for (var s = 128u; s > 0u; s = s >> 1u) {
-            if (tid < s) { sdata[tid] = sdata[tid] + sdata[tid + s]; }
+        for (var s = 32u; s > 0u; s = s >> 1u) {
+            if (row_lane < s) { sdata[tid] = sdata[tid] + sdata[tid + s * 4u]; }
             workgroupBarrier();
         }
-        let scaled = beta * sdata[0];
+        let scaled = beta * sdata[col_lane];
         workgroupBarrier();
 
-        // Phase 2: Q[k:m, col] -= β_k · v_k · dot.
-        //
-        // A zero β is deliberately *not* skipped with `continue`: β is a
-        // storage read, so branching on it around the `workgroupBarrier()`
-        // calls above would be non-uniform control flow, which WGSL forbids.
-        // With β = 0 the update below is already the identity, so the
-        // reflector costs a pass and changes nothing.
-        row = tid;
-        while (row < span) {
-            let r = k + row;
-            var v = packed[r * n + k];
-            if (row == 0u) { v = head; }
-            q[r * m + col] = q[r * m + col] - scaled * v;
-            row = row + 256u;
+        // Distinct columns and row residues own disjoint Q cells. Inactive
+        // tail columns still participate in every barrier; never skip β=0.
+        if (active_col) {
+            var row = row_lane;
+            while (row < span) {
+                let r = k + row;
+                var v = packed[r * n + k];
+                if (row == 0u) { v = head; }
+                q[r * m + col] = q[r * m + col] - scaled * v;
+                row = row + 64u;
+            }
         }
         storageBarrier();
         workgroupBarrier();
@@ -116,7 +135,15 @@ fn main(
     .to_string()
 }
 
-pub(crate) struct QAccumulateKernel;
+pub(super) struct QAccumulateKernel;
+
+impl QKernel for QAccumulateKernel {
+    const COLUMNS_PER_GROUP: u32 = 4;
+
+    fn shader_source() -> String {
+        q_accumulate_shader_source()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Inline panel Householder QR

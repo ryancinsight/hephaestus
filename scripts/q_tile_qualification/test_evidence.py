@@ -1,0 +1,182 @@
+"""Offline negative controls for the hosted draft qualification parser."""
+import hashlib
+import json
+import re
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from . import evidence as e
+from .process import fresh, require_path, strict_json
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_dedicated_draft_trigger_scope(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/qr-tile-qualification.yml").read_text()
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([a-z_]+):", triggers, re.M), ["pull_request"])
+        base = re.search(r'^    branches: \["([^"]+)"\]$', triggers, re.M).group(1)
+        self.assertEqual(base, "codex/wgpu-contract-progress-709")
+        guard = re.search(r"^    if: (.+)$", workflow, re.M).group(1)
+        conditions = guard.split(" && ")
+        self.assertEqual(conditions, [
+            "github.repository == 'ryancinsight/hephaestus'",
+            "github.event.pull_request.draft",
+            "github.event.pull_request.base.ref == 'codex/wgpu-contract-progress-709'",
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            "github.event.pull_request.head.ref == 'codex/qr-four-column-qualification-709'",
+        ])
+        # Evaluate the exact parsed conjunction, not a broader independent
+        # model, against valid draft and retarget/owner/publication negatives.
+        def admitted(event, values):
+            if event != "pull_request" or values["github.event.pull_request.base.ref"] != base:
+                return False
+            for condition in conditions:
+                if " == " not in condition:
+                    if values[condition] is not True:
+                        return False
+                    continue
+                left, right = condition.split(" == ", 1)
+                expected = right[1:-1] if right.startswith("'") else values[right]
+                if values[left] != expected:
+                    return False
+            return True
+
+        valid = {
+            "github.repository": "ryancinsight/hephaestus",
+            "github.event.pull_request.draft": True,
+            "github.event.pull_request.base.ref": base,
+            "github.event.pull_request.head.repo.full_name": "ryancinsight/hephaestus",
+            "github.event.pull_request.head.ref": "codex/qr-four-column-qualification-709",
+        }
+        self.assertTrue(admitted("pull_request", valid))
+        for key, value in [
+            ("github.event.pull_request.base.ref", "master"),
+            ("github.event.pull_request.base.ref", "fix/654-qr-063-registry"),
+            ("github.event.pull_request.head.ref", "fix/654-qr-063-registry"),
+            ("github.event.pull_request.head.repo.full_name", "foreign/hephaestus"),
+            ("github.event.pull_request.draft", False),
+        ]:
+            with self.subTest(key=key, value=value):
+                self.assertFalse(admitted("pull_request", {**valid, key: value}))
+        for event in ("push", "release", "workflow_dispatch", "schedule"):
+            self.assertFalse(admitted(event, valid))
+        self.assertNotIn("id-token:", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertNotIn("crates-publish", workflow)
+
+    def test_json_duplicate_nonfinite(self):
+        for bad in (b'{"k":1,"k":2}', b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}',
+                    b'{"x":1e999}', b'{"x":-1e999}'):
+            with self.assertRaises(ValueError):
+                strict_json(bad)
+        self.assertEqual(strict_json(b'{"x":1e200,"y":-1e200}'), {"x": 1e200, "y": -1e200})
+
+    def test_exact_libtest(self):
+        name = "bytes_and_reconstruction"
+        identity = e.TEST_PREFIX + "q_tile_same_adapter_" + name
+        valid = (f"running 1 test\ntest {identity} ... ok\n"
+                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 3.14s\n")
+        e.exact_libtest(valid.encode(), name)
+        for bad in (valid.replace(identity, "wrong"), valid.replace("running 1", "running 0"),
+                    valid + valid, valid.replace("1 passed", "0 passed")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                e.exact_libtest(bad.encode(), name)
+
+    def test_factor_exact_bytes_and_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            factors = fresh(root / "factors")
+            lines = []
+            for m, n in sorted(e.TESTS["buffer_requests"]):
+                k = min(m, n)
+                data = b"HEPHQF01" + struct.pack("<5Q", m,n,m*n,k,k) + struct.pack("<I", 0x80000000)*(m*n+2*k)
+                path = factors / f"factor-{m}x{n}.bin"
+                path.write_bytes(data)
+                lines.append(f"qr-tile shape={m}x{n} factor_sha256={hashlib.sha256(data).hexdigest()} factor_bytes={len(data)}")
+            log = "\n".join(lines).encode()
+            self.assertEqual(len(e.factor_receipts(factors, log, "buffer_requests")), 2)
+            with self.assertRaises(ValueError):
+                e.factor_receipts(factors, log + b"\n" + log, "buffer_requests")
+            path = factors / "factor-70x35.bin"
+            data = path.read_bytes()
+            path.write_bytes(data[:-1] + b"\x00")
+            with self.assertRaises(ValueError):
+                e.factor_receipts(factors, log, "buffer_requests")
+            path.unlink()
+            target = root / "target"
+            target.write_bytes(data)
+            path.symlink_to(target)
+            with self.assertRaises(ValueError):
+                e.factor_receipts(factors, log, "buffer_requests")
+            with self.assertRaises(FileExistsError):
+                fresh(factors)
+            with self.assertRaises(ValueError):
+                require_path(path, "file")
+
+    def test_sample_inventory_and_threshold(self):
+        rows = []
+        for m,n in ((70,35),(2048,129)):
+            for pair,order in enumerate(((0,1),(1,0),(1,0),(0,1))):
+                for role in order:
+                    for sample in range(64 if m == 70 else 1):
+                        rows.append(f"qr-tile shape={m}x{n} pair={pair} role={role} sample={sample} submit_ns=100000 wait_ns={10000000 if role == 0 else 8000000} requests=0")
+        data = "\n".join(rows).encode()
+        self.assertEqual(len(e.samples(data)), 2)
+        with self.assertRaises(ValueError):
+            e.samples("\n".join(rows[:-1]).encode())
+        with self.assertRaises(ValueError):
+            e.samples(data.replace(b"wait_ns=8000000", b"wait_ns=10500000"))
+
+    def test_native_buffer_requests(self):
+        rows = [f"qr-tile shape={m}x{n} warm-buffer-requests order=[{a}, {b}] A=BufferRequests {{ count: 3, bytes: {4*m*m+4*m*n+8*n} }} B=BufferRequests {{ count: 3, bytes: {4*m*m+4*m*n+8*n} }}"
+                for m,n in ((70,35),(2048,129)) for a,b in (("true","false"),("false","true"))]
+        data = "\n".join(rows).encode()
+        e.buffer_requests(data)
+        for bad in (data.replace(b"count: 3", b"count: 0"), data.replace(b"B=BufferRequests { count: 3", b"B=BufferRequests { count: 4")):
+            with self.assertRaises(ValueError):
+                e.buffer_requests(bad)
+
+    def test_nextest_and_libtest_binary_identity(self):
+        package_id = "path+file:///private/source/crates/hephaestus-wgpu#0.52.0"
+        binary = {"rust-binaries": {"hephaestus-wgpu::contracts": {
+            "binary-id": "hephaestus-wgpu::contracts","binary-name":"contracts","kind":"test",
+            "build-platform":"target","package-id":package_id,"binary-path":"/private/target/contracts"}}}
+        self.assertEqual(e.nextest_binary(json.dumps(binary).encode(), package_id), Path("/private/target/contracts"))
+        with self.assertRaises(ValueError):
+            e.nextest_binary(json.dumps(binary).encode(), "foreign")
+        lib_source = Path("/private/source/crates/hephaestus-wgpu/src/lib.rs")
+        record = {"reason":"compiler-artifact","package_id":package_id,"features":["decomposition","default","mnemosyne-memory","parallel","sparse"],"target":{"name":"hephaestus_wgpu","kind":["lib"],"src_path":str(lib_source)},"profile":{"test":True,"opt_level":"3","debug_assertions":False,"debuginfo":0},"fresh":False,"executable":"/private/target/libtest"}
+        self.assertEqual(e.libtest_binary(json.dumps(record).encode(), True, package_id, lib_source), Path("/private/target/libtest"))
+        for changed in ({**record,"fresh":True}, {**record,"package_id":"foreign"},
+                        {**record,"profile":{**record["profile"],"debuginfo":False}},
+                        {**record,"profile":{**record["profile"],"debug_assertions":True}},
+                        {**record,"features":["default"]},
+                        {**record,"target":{**record["target"],"src_path":"/foreign/lib.rs"}}):
+            with self.assertRaises(ValueError):
+                e.libtest_binary(json.dumps(changed).encode(), True, package_id, lib_source)
+
+    def test_original_aggregate_order_count_and_deadline(self):
+        adapter = ('AdapterInfo { name: "llvmpipe (LLVM 20.1.2, 256 bits)", vendor: 65541, device: 0, '
+                   'device_type: Cpu, device_pci_bus_id: "", driver: "llvmpipe", '
+                   'driver_info: "Mesa 25.2.8", backend: Vulkan, subgroup_min_size: 8, '
+                   'subgroup_max_size: 8, transient_saves_memory: Some(false), limit_bucket: None }')
+        lines = ["PASS [  12.345s] (2/2) hephaestus-wgpu::contracts integration_contract_cases_share_process_devices",
+                 f"wgpu-contract device end elapsed_ms=1 adapter=Some({adapter})"]
+        for i in range(1, 193):
+            lines += [f"wgpu-contract {i}/192 begin case::{i}", f"wgpu-contract {i}/192 end case::{i} elapsed_ms=1 failed=false"]
+        data = "\n".join(lines).encode()
+        self.assertEqual(len(e.aggregate(data,b"",192,"no-default","Vulkan")["names"]),192)
+        for bad in (data.replace(b"12.345s",b"60.001s"), data.replace(b"failed=false",b"failed=true"), data.replace(b"192/192",b"191/192"),
+                    data.replace(adapter.encode(),b'AdapterInfo { name: "fake" }'),
+                    data.replace(b"device_type: Cpu",b"device_type: DiscreteGpu"),
+                    data.replace(b'backend: Vulkan',b'backend: Metal'),
+                    data.replace(b'name: "llvmpipe (LLVM 20.1.2, 256 bits)"', b'name: "foo, backend: Vulkan, subgroup_min_size: 8"')):
+            with self.assertRaises(ValueError):
+                e.aggregate(bad,b"",192,"no-default","Vulkan")
+
+
+if __name__ == "__main__":
+    unittest.main()

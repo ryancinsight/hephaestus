@@ -91,3 +91,5 @@ fn blocked_schedule_accumulates_orthogonal_q() {
         "schedule Q is not orthogonal at [{m}, {n}]: max |QᵀQ − I| = {max_residual} exceeds {tolerance}"
     );
 }
+
+mod q_tile;
