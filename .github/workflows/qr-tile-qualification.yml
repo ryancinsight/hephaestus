@@ -1,0 +1,119 @@
+name: QR tile draft qualification
+
+# Temporary, read-only qualification on a dedicated draft branch. Not a
+# release workflow or a substitute for the existing mandatory backend checks.
+on:
+  pull_request:
+    branches: ["codex/wgpu-contract-progress-709"]
+    types: [opened, reopened, synchronize, converted_to_draft]
+    paths: [".github/workflows/qr-tile-qualification.yml", "scripts/qualify_q_tile.py", "scripts/q_tile_qualification/**", "crates/hephaestus-wgpu/src/application/decomposition/qr/**", "crates/hephaestus-wgpu/src/infrastructure/device/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qr-tile-draft-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    if: github.repository == 'ryancinsight/hephaestus' && github.event.pull_request.draft && github.event.pull_request.base.ref == 'codex/wgpu-contract-progress-709' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'codex/qr-four-column-qualification-709'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            backend: vulkan
+          - os: macos-15
+            backend: metal
+    runs-on: ${{ matrix.os }}
+    name: QR tile isolated ${{ matrix.backend }}
+    # Separate role builds and explicit benchmark runs, not a change to the
+    # original nextest 30s×2 watchdog or any original backend job timeout.
+    timeout-minutes: 90
+    env:
+      RUST_TOOLCHAIN: 1.95.0
+      WGPU_BACKEND: ${{ matrix.backend }}
+      HEPHAESTUS_WGPU_REQUIRE_DEVICE: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4699218c4671be6bd30d17131bdba392a120f01c
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ryancinsight/atlas
+          ref: 8ca6434e3627879b75ddefe9ea76d02091716078
+          path: atlas-tooling
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/process_tree.py
+            scripts/windows_process.py
+            scripts/darwin_process.py
+            .github/actions/crate-release-identity/strict_checkout.py
+          sparse-checkout-cone-mode: false
+      - if: matrix.backend == 'vulkan'
+        name: Install actual Vulkan software adapter and original linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers mold clang
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.95.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.11"
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
+        with:
+          tool: nextest@0.9.140
+      - name: Verify qualification evidence parser
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          PYTHONPATH=scripts python3 -B -m unittest q_tile_qualification.test_evidence q_tile_qualification.test_pair_mapping
+          Q_TILE_ATLAS_TEST_ROOT="$(cd "$GITHUB_WORKSPACE/atlas-tooling" && pwd -P)" \
+            PYTHONPATH=scripts python3 -B -m unittest q_tile_qualification.test_provider
+      - name: Qualify exact old and tiled device Q
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          LANE: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          # Presence (even "0") requests a real Metal adapter in the canary.
+          # Vulkan must not inherit that Metal-only requirement.
+          if [[ "$LANE" == metal ]]; then
+            export HEPHAESTUS_METAL_REQUIRE_DEVICE=1
+          else
+            unset HEPHAESTUS_METAL_REQUIRE_DEVICE
+          fi
+          cargo +1.95.0 nextest --version
+          native_root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          python3 -B "$GITHUB_WORKSPACE/candidate/scripts/qualify_q_tile.py" \
+            --baseline "$GITHUB_WORKSPACE/baseline" --candidate "$GITHUB_WORKSPACE/candidate" \
+            --atlas "$GITHUB_WORKSPACE/atlas-tooling" \
+            --candidate-sha "$CANDIDATE_SHA" --lane "$LANE" \
+            --artifact-root "$native_root/heph-q-tile-artifacts" \
+            --build-parent "$native_root/heph-q-tile-builds"
+      - name: Preserve actual qualification receipts and raw logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qr-tile-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/heph-q-tile-artifacts
+          if-no-files-found: error
+          retention-days: 14

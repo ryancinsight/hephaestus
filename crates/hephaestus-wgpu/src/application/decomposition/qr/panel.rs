@@ -1,6 +1,6 @@
 //! Blocked panel QR factorization.
 
-use super::accumulate::{QAccumulateKernel, QMeta, QReflector, q_accumulate_shader_source};
+use super::accumulate::{QAccumulateKernel, QKernel, QMeta, QReflector};
 use crate::application::pipeline::cached_pipeline;
 use crate::application::strided::map_layout_err;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -69,8 +69,8 @@ impl GpuQrDecomposition {
     /// form, and this method materialises **Q** for the callers that ask.
     ///
     /// Starting from a device identity, the stored reflectors apply in reverse
-    /// — **Q** = **H₁**(**H₂**(⋯(**H_k I**))) — with one workgroup per column
-    /// of **Q**, mirroring the panel kernel's reduce-then-update shape.
+    /// — **Q** = **H₁**(**H₂**(⋯(**H_k I**))) — with one workgroup per four adjacent columns
+    /// of **Q**, preserving each column's reduction order.
     ///
     /// The transfer trade is `4mn + 8·min(m, n)` bytes uploaded (the packed
     /// factor and the per-reflector head/β pairs) in place of the `4m²` bytes
@@ -82,6 +82,15 @@ impl GpuQrDecomposition {
     /// - Buffer allocation or dispatch failure.
     /// - Dimensions exceeding `u32`.
     pub fn accumulate_q(&self, device: &WgpuDevice) -> Result<WgpuBuffer<f32>> {
+        self.accumulate_q_with::<QAccumulateKernel>(device)
+    }
+
+    // The test-only historical shader uses the identical allocation, binding,
+    // and submission path with its original one-column dispatch geometry.
+    pub(super) fn accumulate_q_with<Kernel: QKernel>(
+        &self,
+        device: &WgpuDevice,
+    ) -> Result<WgpuBuffer<f32>> {
         let (m, n) = (self.rows, self.cols);
         let layout = leto::Layout::c_contiguous([m, m]).map_err(map_layout_err)?;
         let q = crate::application::linalg::device_identity::<f32>(device, &layout)?;
@@ -125,9 +134,9 @@ impl GpuQrDecomposition {
 
         let pipeline = cached_pipeline(
             device,
-            (TypeId::of::<QAccumulateKernel>(), TypeId::of::<f32>(), 256),
+            (TypeId::of::<Kernel>(), TypeId::of::<f32>(), 256),
             "hephaestus-qr-q-accumulate",
-            q_accumulate_shader_source,
+            Kernel::shader_source,
         );
         let bind_group = device
             .inner()
@@ -156,7 +165,7 @@ impl GpuQrDecomposition {
 
         let groups = crate::application::pipeline::validate_workgroups_1d(
             device,
-            meta.m,
+            meta.m.div_ceil(Kernel::COLUMNS_PER_GROUP),
             "hephaestus-qr-panel",
         )?;
         let mut encoder = device
