@@ -68,7 +68,7 @@ impl AttentionOps<HostDevice, f32> for HostAttentionOps {
         let causal = operands.mask.causality() == AttentionCausality::Causal;
         let keep = operands.mask.grouped_keep();
 
-        let mut reads: Vec<&HostBuffer<f32>> = vec![
+        let mut reads: smallvec::SmallVec<[&HostBuffer<f32>; 4]> = smallvec::smallvec![
             operands.query.buffer,
             operands.key.buffer,
             operands.value.buffer,
@@ -163,7 +163,7 @@ impl AttentionOps<HostDevice, f32> for HostAttentionOps {
     ) -> Result<()> {
         let operands = &prepared.operands;
         let plan = prepared.plan;
-        let reads: Vec<&HostBuffer<f32>> = vec![
+        let reads: [&HostBuffer<f32>; 5] = [
             operands.grad_output.buffer,
             operands.query.buffer,
             operands.key.buffer,

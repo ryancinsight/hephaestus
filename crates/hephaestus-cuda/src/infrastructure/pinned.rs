@@ -14,10 +14,68 @@ use crate::infrastructure::device::{CudaContext, CurrentContext};
 use core::marker::PhantomData;
 use eunomia::Pod;
 use hephaestus_core::{HephaestusError, Result};
+use moirai_sync::{ShardedResourcePool, SizeBounded};
 use std::sync::Arc;
 
-/// A page-locked host buffer of `len` elements of `T`, freed via
-/// `cuMemFreeHost` on drop.
+/// Maximum number of idle pinned host slabs retained per device across all shards.
+pub(crate) const PINNED_POOL_MAX_BUFFERS: usize = 32;
+
+/// Maximum total bytes of idle pinned host slabs retained per device across all shards.
+pub(crate) const PINNED_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A reusable raw page-locked host allocation owned by a [`CudaContext`].
+///
+/// Freed via `cuMemFreeHost` when dropped (never pooled again) so pooled
+/// transfers amortize driver pinning cost across repeated downloads.
+pub(crate) struct PinnedSlab {
+    ptr: *mut std::ffi::c_void,
+    byte_capacity: usize,
+    context: Arc<CudaContext>,
+}
+
+// SAFETY: `PinnedSlab` uniquely owns a page-locked host allocation and carries
+// an `Arc<CudaContext>` for the drop-time bind; no aliased pointer exists.
+unsafe impl Send for PinnedSlab {}
+// SAFETY: `PinnedSlab` exposes no interior mutability; `&PinnedSlab` only reads
+// immutable metadata (`byte_capacity`).
+unsafe impl Sync for PinnedSlab {}
+
+impl SizeBounded for PinnedSlab {
+    fn size(&self) -> u64 {
+        self.byte_capacity as u64
+    }
+}
+
+impl Drop for PinnedSlab {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        // Freeing requires the owning context current; restore the previously
+        // current context so drop-time binding never retargets the thread.
+        let Ok(previous) = CurrentContext::capture(self.context.driver) else {
+            return;
+        };
+        if self.context.bind().is_ok() {
+            // SAFETY: `self.ptr` is non-null and was returned by
+            // `cuMemAllocHost_v2` in this context; this slab owns it uniquely.
+            let res = unsafe { (self.context.driver.memory.free_host)(self.ptr) };
+            if res != 0 {
+                tracing::error!(
+                    operation = "cuMemFreeHost",
+                    status = res,
+                    "CUDA resource release failed; resource retained"
+                );
+                previous.restore();
+                return;
+            }
+        }
+        previous.restore();
+    }
+}
+
+/// A page-locked host buffer of `len` elements of `T`, returned to its owning
+/// [`ShardedResourcePool`] or freed via `cuMemFreeHost` on drop.
 ///
 /// Behaves like a `Vec<T>` for host-side reads/writes (`Deref`/`DerefMut` to
 /// `[T]`) but the backing allocation is DMA-eligible, so passing its pointer
@@ -26,7 +84,9 @@ use std::sync::Arc;
 pub(crate) struct PinnedHostBuffer<T> {
     ptr: *mut T,
     len: usize,
+    byte_capacity: usize,
     context: Arc<CudaContext>,
+    pool: Option<Arc<ShardedResourcePool<PinnedSlab>>>,
     marker: PhantomData<T>,
 }
 
@@ -56,7 +116,9 @@ impl<T: Pod> PinnedHostBuffer<T> {
             return Ok(Self {
                 ptr: std::ptr::null_mut(),
                 len: 0,
+                byte_capacity: 0,
                 context,
+                pool: None,
                 marker: PhantomData,
             });
         }
@@ -82,9 +144,75 @@ impl<T: Pod> PinnedHostBuffer<T> {
         Ok(Self {
             ptr: raw.cast::<T>(),
             len,
+            byte_capacity: byte_len,
             context,
+            pool: None,
             marker: PhantomData,
         })
+    }
+
+    /// Acquire an uninitialized pinned host buffer from `pool` when a suitably
+    /// sized and aligned slab is available, otherwise allocate via
+    /// `cuMemAllocHost_v2`. Dropping the buffer recycles its slab back to `pool`.
+    ///
+    /// # Safety
+    ///
+    /// Same initialization contract as [`Self::uninitialized`].
+    ///
+    /// # Errors
+    /// Returns [`HephaestusError::AllocationFailed`] if the byte size
+    /// overflows `usize` or the driver allocation fails.
+    pub(crate) unsafe fn allocate_pooled(
+        context: Arc<CudaContext>,
+        pool: &Arc<ShardedResourcePool<PinnedSlab>>,
+        len: usize,
+    ) -> Result<Self> {
+        if len == 0 {
+            return Ok(Self {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+                byte_capacity: 0,
+                context,
+                pool: None,
+                marker: PhantomData,
+            });
+        }
+
+        let byte_len = len.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+            HephaestusError::AllocationFailed {
+                message: format!("pinned host buffer of {len} elements overflows byte size"),
+            }
+        })?;
+        let max_slack = byte_len.saturating_mul(2).max(4096);
+        let align = std::mem::align_of::<T>();
+
+        if let Some(mut slab) = pool.take_at_least(byte_len as u64) {
+            let compatible = Arc::ptr_eq(&slab.context, &context)
+                && slab.byte_capacity <= max_slack
+                && (slab.ptr as usize).is_multiple_of(align);
+            if compatible {
+                let ptr = slab.ptr.cast::<T>();
+                let byte_capacity = slab.byte_capacity;
+                // Transfer ownership of the raw allocation to `self`.
+                slab.ptr = std::ptr::null_mut();
+                drop(slab);
+                return Ok(Self {
+                    ptr,
+                    len,
+                    byte_capacity,
+                    context,
+                    pool: Some(Arc::clone(pool)),
+                    marker: PhantomData,
+                });
+            }
+            // Drop mismatched slab back to driver (or recycle if oversized? Drop keeps pool tidy).
+            drop(slab);
+        }
+
+        // SAFETY: caller upholds `uninitialized`'s initialization contract.
+        let mut fresh = unsafe { Self::uninitialized(context, len)? };
+        fresh.pool = Some(Arc::clone(pool));
+        Ok(fresh)
     }
 
     /// Raw pointer for a `cuMemcpy*` call that writes into this buffer (e.g.
@@ -133,34 +261,16 @@ impl<T> Drop for PinnedHostBuffer<T> {
         if self.ptr.is_null() {
             return;
         }
-        // Freeing requires the owning context current, but this drop can run
-        // between a consumer's `device.bind()` and a raw-handle driver call;
-        // restore the previously current context so the drop-time bind cannot
-        // silently retarget the dropping thread.
-        let Ok(previous) = CurrentContext::capture(self.context.driver) else {
-            // Without the previous context, retain this one resource in
-            // the driver rather than retarget the dropping thread.
-            return;
+        let slab = PinnedSlab {
+            ptr: self.ptr.cast::<std::ffi::c_void>(),
+            byte_capacity: self.byte_capacity,
+            context: Arc::clone(&self.context),
         };
-        if self.context.bind().is_ok() {
-            // SAFETY: `self.ptr` is non-null and was returned by
-            // `cuMemAllocHost_v2` in this context; this buffer owns that
-            // allocation exactly once and never frees it elsewhere.
-            let res = unsafe {
-                (self.context.driver.memory.free_host)(self.ptr.cast::<std::ffi::c_void>())
-            };
-            if res != 0 {
-                tracing::error!(
-                    operation = "cuMemFreeHost",
-                    status = res,
-                    "CUDA resource release failed; resource retained"
-                );
-                // Preserve thread routing and leave this unreleased
-                // allocation/module with CUDA after a release failure.
-                previous.restore();
-                return;
-            }
+        self.ptr = std::ptr::null_mut();
+        if let Some(pool) = self.pool.take() {
+            pool.recycle(slab);
+        } else {
+            drop(slab);
         }
-        previous.restore();
     }
 }

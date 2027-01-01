@@ -84,39 +84,21 @@ mod native {
         HIP_SUCCESS, HIPRTC_SUCCESS, HipDriver, HipRtcDriver, HipRtcResult,
     };
     use core::ffi::{c_char, c_void};
-    use std::collections::HashMap;
     use std::ffi::{CStr, CString};
-    use std::hash::{Hash, Hasher};
     use std::ptr;
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    const CACHE_SHARDS: usize = 16;
+    use std::sync::{Arc, OnceLock};
 
     type PipelineSlot = Arc<OnceLock<Arc<RocmKernel>>>;
-    type PipelineShard = Mutex<HashMap<PipelineKey, PipelineSlot>>;
 
     /// Sharded cache of kernels compiled for one HIP device context.
     ///
-    /// Compiling happens outside all shard locks, coordinated per key via
-    /// `Arc<OnceLock<Arc<RocmKernel>>>`.
-    pub(crate) struct PipelineCache {
-        shards: [PipelineShard; CACHE_SHARDS],
-    }
-
-    impl PipelineCache {
-        #[inline]
-        fn shard_for(&self, key: &PipelineKey) -> &PipelineShard {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            key.hash(&mut hasher);
-            let idx = (hasher.finish() as usize) & (CACHE_SHARDS - 1);
-            &self.shards[idx]
-        }
-    }
+    /// Backed by `moirai_sync::sync::ConcurrentHashMap` for cache-line-aligned
+    /// read-parallel shards matching `hephaestus-cuda` and `hephaestus-wgpu`.
+    /// Compiling happens outside all shard locks via `Arc<OnceLock<Arc<RocmKernel>>>`.
+    pub(crate) type PipelineCache = moirai_sync::sync::ConcurrentHashMap<PipelineKey, PipelineSlot>;
 
     pub(crate) fn new_cache() -> Arc<PipelineCache> {
-        Arc::new(PipelineCache {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-        })
+        Arc::new(PipelineCache::new())
     }
 
     /// A loaded HIP module and its entry point, owned by the device cache.
@@ -298,17 +280,12 @@ mod native {
         func_name: &str,
         source: impl FnOnce() -> String,
     ) -> hephaestus_core::Result<Arc<RocmKernel>> {
-        let cell = {
-            let mut shard = device
-                .pipeline_cache
-                .shard_for(&key)
-                .lock()
-                .expect("ROCm pipeline cache shard mutex is not poisoned");
-            shard
-                .entry(key)
-                .or_insert_with(|| Arc::new(OnceLock::new()))
-                .clone()
-        };
+        let cell = device
+            .pipeline_cache
+            .get_or_insert_with(key, || Arc::new(OnceLock::new()))
+            .map_err(|e| hephaestus_core::HephaestusError::DispatchFailed {
+                message: format!("ROCm pipeline cache segment poisoned: {e}"),
+            })?;
         if let Some(kernel) = cell.get() {
             return Ok(kernel.clone());
         }

@@ -1,11 +1,129 @@
 use crate::CudaDevice;
 use hephaestus_core::{BlockWidth, FusionPipelineKey, HephaestusError, Result};
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod key;
 
 pub(crate) use key::PipelineKey;
+
+/// Default maximum compiled runtime-fusion kernels retained per CUDA device.
+pub(crate) const DEFAULT_CUDA_FUSION_CACHE_CAPACITY: usize = 256;
+
+/// Occupancy and hit/miss counters for the bounded CUDA runtime-fusion cache.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CudaFusionCacheStats {
+    pub(crate) entries: usize,
+    pub(crate) max_entries: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+}
+
+type FusionCell<V> = Arc<OnceLock<Arc<V>>>;
+
+/// Bounded, lock-sharded FIFO cache for runtime-generated CUDA fusion kernels.
+///
+/// Mirrors `hephaestus-wgpu`'s `BoundedFusionPipelineCache` using
+/// `moirai_sync::sync::ConcurrentHashMap` for sharded lookups and a FIFO queue
+/// for eviction so dynamic expression workloads cannot grow module memory
+/// without bound.
+#[derive(Debug)]
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+pub(crate) struct BoundedCudaFusionCache<V> {
+    entries: moirai_sync::sync::ConcurrentHashMap<FusionPipelineKey, FusionCell<V>>,
+    order: Mutex<VecDeque<FusionPipelineKey>>,
+    max_entries: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl<V> Default for BoundedCudaFusionCache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+impl<V> BoundedCudaFusionCache<V> {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(DEFAULT_CUDA_FUSION_CACHE_CAPACITY)
+    }
+
+    #[must_use]
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: moirai_sync::sync::ConcurrentHashMap::new(),
+            order: Mutex::new(VecDeque::with_capacity(cap.min(512))),
+            max_entries: cap,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn get_or_insert_cell(
+        &self,
+        key: FusionPipelineKey,
+    ) -> std::result::Result<(FusionCell<V>, bool), String> {
+        if let Ok(Some(cell)) = self.entries.get(&key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((cell, true));
+        }
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(Some(cell)) = self.entries.get(&key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((cell, true));
+        }
+        while order.len() >= self.max_entries {
+            if let Some(oldest) = order.pop_front() {
+                let _ = self.entries.remove(&oldest);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                break;
+            }
+        }
+        let cell: FusionCell<V> = Arc::new(OnceLock::new());
+        match self.entries.insert(key.clone(), Arc::clone(&cell)) {
+            Ok(None) => {
+                order.push_back(key);
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                Ok((cell, false))
+            }
+            Ok(Some(existing)) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Ok((existing, true))
+            }
+            Err(error) => Err(format!("{error:?}")),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn stats(&self) -> CudaFusionCacheStats {
+        let entries = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        CudaFusionCacheStats {
+            entries,
+            max_entries: self.max_entries,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+        }
+    }
+}
 
 #[cfg(feature = "cuda")]
 pub(crate) use crate::infrastructure::compiler::SafeCachedKernel;
@@ -39,7 +157,13 @@ pub(crate) fn cached_kernel(
 ) -> Result<Arc<SafeCachedKernel>> {
     #[cfg(feature = "cuda")]
     {
-        cached_kernel_in(device, &device.pipeline_cache, key, func_name, source)
+        let cell = device
+            .pipeline_cache
+            .get_or_insert_with(key, || Arc::new(OnceLock::new()))
+            .map_err(|e| HephaestusError::DispatchFailed {
+                message: format!("pipeline cache segment poisoned: {e}"),
+            })?;
+        cached_kernel_in_cell(device, &cell, func_name, source)
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -52,7 +176,7 @@ pub(crate) fn cached_kernel(
 }
 
 /// Retrieve a runtime-fusion kernel through the same compiler and launch
-/// ownership as fixed operation kernels.
+/// ownership as fixed operation kernels, bounded by FIFO eviction.
 pub(crate) fn cached_fusion_kernel(
     device: &CudaDevice,
     key: FusionPipelineKey,
@@ -61,13 +185,13 @@ pub(crate) fn cached_fusion_kernel(
 ) -> Result<Arc<SafeCachedKernel>> {
     #[cfg(feature = "cuda")]
     {
-        cached_kernel_in(
-            device,
-            &device.fusion_pipeline_cache,
-            key,
-            func_name,
-            source,
-        )
+        let (cell, _hit) = device
+            .fusion_pipeline_cache
+            .get_or_insert_cell(key)
+            .map_err(|e| HephaestusError::DispatchFailed {
+                message: format!("fusion pipeline cache segment poisoned: {e}"),
+            })?;
+        cached_kernel_in_cell(device, &cell, func_name, source)
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -80,24 +204,12 @@ pub(crate) fn cached_fusion_kernel(
 }
 
 #[cfg(feature = "cuda")]
-fn cached_kernel_in<K>(
+fn cached_kernel_in_cell(
     device: &CudaDevice,
-    cache: &moirai_sync::sync::ConcurrentHashMap<
-        K,
-        Arc<std::sync::OnceLock<Arc<SafeCachedKernel>>>,
-    >,
-    key: K,
+    cell: &Arc<OnceLock<Arc<SafeCachedKernel>>>,
     func_name: &str,
     source: impl FnOnce() -> String,
-) -> Result<Arc<SafeCachedKernel>>
-where
-    K: Hash + Eq,
-{
-    let cell = cache
-        .get_or_insert_with(key, || std::sync::Arc::new(std::sync::OnceLock::new()))
-        .map_err(|e| HephaestusError::DispatchFailed {
-            message: format!("pipeline cache segment poisoned: {e}"),
-        })?;
+) -> Result<Arc<SafeCachedKernel>> {
     if let Some(kernel) = cell.get() {
         return Ok(kernel.clone());
     }
@@ -347,4 +459,44 @@ pub fn grid_size(len: usize, width: BlockWidth) -> Result<u32> {
                 message: format!("dispatch size {len} exceeds u32 grid range"),
             })?;
     Ok(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::any::TypeId;
+
+    #[test]
+    fn bounded_cuda_fusion_cache_enforces_fifo_capacity_and_tracks_stats() {
+        let cache: BoundedCudaFusionCache<u32> = BoundedCudaFusionCache::with_capacity(2);
+        let mk = |expr: &str| FusionPipelineKey {
+            family: TypeId::of::<()>(),
+            scalar: TypeId::of::<f32>(),
+            rank: 1,
+            input_count: 1,
+            reduction: None,
+            expression: Arc::from(expr),
+        };
+        let (c1, hit1) = cache.get_or_insert_cell(mk("a")).expect("insert a");
+        assert!(!hit1);
+        let (c1_again, hit1_again) = cache.get_or_insert_cell(mk("a")).expect("hit a");
+        assert!(hit1_again);
+        assert!(Arc::ptr_eq(&c1, &c1_again));
+
+        let (_, hit2) = cache.get_or_insert_cell(mk("b")).expect("insert b");
+        assert!(!hit2);
+        let (_, hit3) = cache.get_or_insert_cell(mk("c")).expect("insert c");
+        assert!(!hit3);
+
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.max_entries, 2);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.evictions, 1);
+
+        // Oldest ("a") was evicted, so reinserting it is a miss.
+        let (_, hit_a_evicted) = cache.get_or_insert_cell(mk("a")).expect("reinsert a");
+        assert!(!hit_a_evicted);
+    }
 }

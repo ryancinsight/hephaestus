@@ -1,6 +1,7 @@
 use super::context::CudaContext;
-use crate::application::pipeline::PipelineKey;
-use hephaestus_core::{DeviceInfo, DeviceLimits, FusionPipelineKey};
+use crate::application::pipeline::{BoundedCudaFusionCache, PipelineKey};
+use crate::infrastructure::pinned::PinnedSlab;
+use hephaestus_core::{DeviceInfo, DeviceLimits};
 use std::sync::Arc;
 
 /// An acquired CUDA device.
@@ -22,14 +23,12 @@ pub struct CudaDevice {
             Arc<std::sync::OnceLock<Arc<crate::infrastructure::compiler::SafeCachedKernel>>>,
         >,
     >,
-    /// Runtime-fusion cache keyed by the complete generated expression and
-    /// its provider-visible specialization dimensions.
-    pub(crate) fusion_pipeline_cache: Arc<
-        moirai_sync::sync::ConcurrentHashMap<
-            FusionPipelineKey,
-            Arc<std::sync::OnceLock<Arc<crate::infrastructure::compiler::SafeCachedKernel>>>,
-        >,
-    >,
+    /// Bounded runtime-fusion cache keyed by the complete generated expression
+    /// and its provider-visible specialization dimensions.
+    pub(crate) fusion_pipeline_cache:
+        Arc<BoundedCudaFusionCache<crate::infrastructure::compiler::SafeCachedKernel>>,
+    /// Sharded pool of page-locked host staging slabs reused across transfers.
+    pub(crate) pinned_pool: Arc<moirai_sync::ShardedResourcePool<PinnedSlab>>,
     pub(super) topology: Option<Arc<themis::GpuTopology>>,
     pub(super) device_info: Arc<DeviceInfo>,
 }

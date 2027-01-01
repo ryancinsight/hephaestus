@@ -30,8 +30,8 @@ hephaestus-conformance = { path = "crates/hephaestus-conformance" }
 hephaestus-core = { version = "0.54.0", path = "crates/hephaestus-core" }
 hephaestus-ir = { version = "0.2.1", path = "crates/hephaestus-ir" }
 hephaestus-wgpu = { version = "0.52.0", path = "crates/hephaestus-wgpu" }
-hephaestus-cuda = { version = "0.52.0", path = "crates/hephaestus-cuda", default-features = false }
-hephaestus-rocm = { version = "0.52.0", path = "crates/hephaestus-rocm", default-features = false }
+hephaestus-cuda = { version = "0.52.1", path = "crates/hephaestus-cuda", default-features = false }
+hephaestus-rocm = { version = "0.52.1", path = "crates/hephaestus-rocm", default-features = false }
 hephaestus-metal = { version = "0.52.0", path = "crates/hephaestus-metal" }
 
 # â”€â”€ GPU â”€â”€

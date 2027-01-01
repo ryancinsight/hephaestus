@@ -151,7 +151,7 @@ struct BatchFlushPayload {
     arena_buf: Option<wgpu::Buffer>,
     scratch_buf: Option<wgpu::Buffer>,
     retired_scratch: Vec<wgpu::Buffer>,
-    staging: Vec<u8>,
+    staging: mnemosyne_arena::AlignedVec<u8>,
 }
 
 struct StagedUniformGroup<const N: usize> {
@@ -171,8 +171,8 @@ pub(super) struct BatchInner {
     uniform_arena_buf: Option<wgpu::Buffer>,
     batch_scratch: Option<wgpu::Buffer>,
     retired_scratch: Vec<wgpu::Buffer>,
-    uniform_staging: Vec<u8>,
-    uniform_staging_spare: Vec<u8>,
+    uniform_staging: mnemosyne_arena::AlignedVec<u8>,
+    uniform_staging_spare: mnemosyne_arena::AlignedVec<u8>,
 }
 
 #[inline]
@@ -607,7 +607,7 @@ impl WgpuDevice {
         }
     }
 
-    fn recycle_uniform_staging(&self, staging: Vec<u8>) {
+    fn recycle_uniform_staging(&self, staging: mnemosyne_arena::AlignedVec<u8>) {
         if staging.capacity() == 0 {
             return;
         }
@@ -638,10 +638,10 @@ impl WgpuDevice {
             padded[..bytes.len()].copy_from_slice(bytes);
             self.queue.write_buffer(&buffer, 0, &padded[..padded_len]);
         } else {
-            let mut padded = Vec::with_capacity(padded_len);
-            padded.extend_from_slice(bytes);
-            padded.resize(padded_len, 0);
-            self.queue.write_buffer(&buffer, 0, &padded);
+            Self::with_padded_host_bytes(bytes, |padded| {
+                self.queue.write_buffer(&buffer, 0, padded);
+                Ok(())
+            })?;
         }
         Ok(UniformBinding::Pooled { buffer, size })
     }
@@ -683,7 +683,7 @@ impl WgpuDevice {
                 Flush {
                     payload: Option<BatchFlushPayload>,
                     orphan_arena: Option<wgpu::Buffer>,
-                    orphan_staging: Vec<u8>,
+                    orphan_staging: mnemosyne_arena::AlignedVec<u8>,
                 },
             }
 
@@ -723,7 +723,7 @@ impl WgpuDevice {
                                 std::mem::take(&mut state.uniform_staging),
                             )
                         } else {
-                            (None, Vec::new())
+                            (None, mnemosyne_arena::AlignedVec::default())
                         };
                         Step::Flush {
                             payload,
@@ -740,9 +740,9 @@ impl WgpuDevice {
                             continue;
                         };
                         if state.uniform_staging.capacity() == 0 {
-                            state
-                                .uniform_staging
-                                .reserve(ARENA_STAGING_INITIAL_CAPACITY.max(cursor));
+                            state.uniform_staging = mnemosyne_arena::AlignedVec::with_capacity(
+                                ARENA_STAGING_INITIAL_CAPACITY.max(cursor),
+                            );
                         }
                         for i in 0..N {
                             state.uniform_staging.resize(offsets[i], 0);
@@ -818,7 +818,7 @@ impl WgpuDevice {
         let (arena_buf, staging) = if state.uniform_staging.is_empty() {
             // Keep an unused arena buffer attached to the batch if nothing was
             // written to it yet; `end_batch` recycles it when `depth == 0`.
-            (None, Vec::new())
+            (None, mnemosyne_arena::AlignedVec::default())
         } else {
             let replacement = std::mem::take(&mut state.uniform_staging_spare);
             let staging = std::mem::replace(&mut state.uniform_staging, replacement);
@@ -856,7 +856,7 @@ impl WgpuDevice {
             let orphan_scratch = state.batch_scratch.take();
             let orphan_retired = std::mem::take(&mut state.retired_scratch);
             let orphan_staging = if state.uniform_staging.is_empty() {
-                Vec::new()
+                mnemosyne_arena::AlignedVec::default()
             } else {
                 std::mem::take(&mut state.uniform_staging)
             };
@@ -900,7 +900,7 @@ impl WgpuDevice {
             if let Some(arena) = arena_buf.as_ref()
                 && !staging.is_empty()
             {
-                self.queue.write_buffer(arena, 0, &staging);
+                self.queue.write_buffer(arena, 0, staging.as_slice());
             }
             let _index = self.queue.submit(Some(encoder.finish()));
             Ok(())

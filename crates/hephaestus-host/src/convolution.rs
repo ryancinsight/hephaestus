@@ -225,7 +225,8 @@ fn dispatch_forward<T, const R: usize>(
 where
     T: Pod,
 {
-    let mut reads: Vec<&HostBuffer<T>> = vec![operands.input.buffer, operands.weight.buffer];
+    let mut reads: smallvec::SmallVec<[&HostBuffer<T>; 3]> =
+        smallvec::smallvec![operands.input.buffer, operands.weight.buffer];
     if let Some(bias) = operands.bias {
         reads.push(bias.buffer);
     }
@@ -270,7 +271,7 @@ fn dispatch_backward<T, const R: usize>(
 where
     T: Pod,
 {
-    let reads: Vec<&HostBuffer<T>> = vec![
+    let reads: [&HostBuffer<T>; 3] = [
         operands.input.buffer,
         operands.weight.buffer,
         operands.grad_output.buffer,

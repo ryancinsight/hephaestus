@@ -44,22 +44,26 @@ pub(crate) fn checked_bind_group(
     label: &'static str,
     entries: &[wgpu::BindGroupEntry<'_>],
 ) -> Result<wgpu::BindGroup> {
-    let validation = device
-        .inner()
-        .push_error_scope(wgpu::ErrorFilter::Validation);
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries,
-        });
-    if let Some(error) = moirai_executor::block_on(validation.pop()) {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!("{label} bind-group creation failed: {error}"),
-        });
-    }
-    Ok(bind_group)
+    device
+        .scoped_operation(label, || {
+            Ok(device
+                .inner()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries,
+                }))
+        })
+        .map_err(|error| match error {
+            HephaestusError::DispatchFailed { message } => HephaestusError::DispatchFailed {
+                message: message
+                    .strip_prefix(&format!("{label}: "))
+                    .map_or(message.clone(), |rest| {
+                        format!("{label} bind-group creation failed: {rest}")
+                    }),
+            },
+            other => other,
+        })
 }
 
 pub(crate) fn checked_submit(

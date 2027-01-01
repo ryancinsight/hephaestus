@@ -68,7 +68,13 @@ impl CudaDevice {
             limits,
             features,
             pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
-            fusion_pipeline_cache: Arc::new(moirai_sync::sync::ConcurrentHashMap::new()),
+            fusion_pipeline_cache: Arc::new(
+                crate::application::pipeline::BoundedCudaFusionCache::new(),
+            ),
+            pinned_pool: Arc::new(moirai_sync::ShardedResourcePool::new(
+                crate::infrastructure::pinned::PINNED_POOL_MAX_BUFFERS,
+                crate::infrastructure::pinned::PINNED_POOL_MAX_BYTES,
+            )),
             topology,
             device_info,
         };
