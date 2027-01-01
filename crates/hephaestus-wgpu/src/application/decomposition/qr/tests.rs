@@ -5,6 +5,7 @@ use super::panel::GpuQrDecomposition;
 use crate::infrastructure::device::WgpuDevice;
 use hephaestus_core::{BlockedDecompositionBackend, ComputeDevice, blocked_qr};
 
+mod q_tile;
 mod q_tile_portable;
 
 fn device_or_skip() -> Option<WgpuDevice> {
