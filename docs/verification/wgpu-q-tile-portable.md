@@ -23,7 +23,7 @@ artifact, paired-performance or allocation instrumentation into production.
 A single ignored, expressly selected test exercises historical and
 production shaders through the same device, factors and submission path.
 It has no file writes, external Python, timers, or uploaded artifacts.
-It retains all fifteen original numerical fixture shapes (including empty,
+It retains all fourteen original numerical fixture shapes (including empty,
 ragged/tail, 255/256/257 and 2048×129), strict finite every-element f32 bit
 parity, exact-length host Q reference, independent f64 reconstruction
 and Gram checks, plus the wide zero-beta signed-zero fixture. Full Gram is
