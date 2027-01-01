@@ -48,6 +48,63 @@ def require(output: str, *markers: str) -> None:
         previous = at + len(marker)
 
 
+def require_owner_summary(output: str) -> None:
+    """Recognize nextest's indented stderr frame, not unrelated stdout."""
+    lines = output.splitlines()
+    starts = [i for i, line in enumerate(lines) if re.fullmatch(r"[ \t]*stderr ─+[ \t]*", line)]
+    if len(starts) != 1:
+        raise AssertionError(f"missing or ambiguous nextest stderr frame\n{output}")
+    rest = lines[starts[0] + 1:]
+    stop = next((i for i, line in enumerate(rest) if re.fullmatch(r"[ \t]*─+[ \t]*", line)), None)
+    if stop is None:
+        raise AssertionError(f"unterminated nextest stderr frame\n{output}")
+    stderr = rest[:stop]
+    summaries = [i for i, line in enumerate(stderr) if line.lstrip().startswith("[contract summary]")]
+    if len(summaries) != 1:
+        raise AssertionError(f"missing or duplicate owner timing summary\n{output}")
+    i = summaries[0]
+    if (
+        not re.fullmatch(r"[ \t]*\[contract summary\] 1 cases in [0-9]+\.[0-9]{2} s; top 10 slowest:[ \t]*", stderr[i])
+        or i + 1 >= len(stderr)
+        or not re.fullmatch(r"[ \t]+[0-9]+\.[0-9] ms  completed[ \t]*", stderr[i + 1])
+        or any(line.strip() for line in stderr[i + 2:])
+    ):
+        raise AssertionError(f"owner timing summary missing exact completed case\n{output}")
+    begin = [j for j, line in enumerate(stderr) if line.strip() == "wgpu-contract 1/1 begin completed"]
+    end = [j for j, line in enumerate(stderr)
+           if re.fullmatch(r"[ \t]*wgpu-contract 1/1 end completed elapsed_ms=[0-9]+ failed=false[ \t]*", line)]
+    if len(begin) != 1 or len(end) != 1 or not begin[0] < end[0] < i:
+        raise AssertionError(f"owner timing summary is detached from completed case\n{output}")
+
+
+def verify_summary_parser_controls() -> None:
+    # Pinned nextest renders process stderr four spaces in from its frame.
+    captured = (
+        "  stderr ───\n"
+        "    wgpu-contract 1/1 begin completed\n"
+        "    wgpu-contract 1/1 end completed elapsed_ms=0 failed=false\n"
+        "    [contract summary] 1 cases in 0.00 s; top 10 slowest:\n"
+        "           0.0 ms  completed\n\n"
+        "────────────\n"
+    )
+    require_owner_summary(captured)
+    for invalid in (
+        captured.replace("stderr ───", "stdout ───"),
+        captured.replace("────────────\n", ""),
+        captured.replace("0.0 ms  completed", "0.0 ms  other"),
+        captured.replace("1 cases", "2 cases"),
+        captured.replace("failed=false", "failed=true"),
+        captured.replace("    [contract summary]", "    [contract summary] duplicate\n    [contract summary]"),
+        captured.replace("           0.0 ms  completed\n", "           0.0 ms  completed\n           0.1 ms  other\n"),
+        captured.replace("    wgpu-contract 1/1 begin completed", "    wgpu-contract 1/1 begin other"),
+    ):
+        try:
+            require_owner_summary(invalid)
+        except AssertionError:
+            continue
+        raise AssertionError("owner summary parser admitted a malformed negative control")
+
+
 def fixture_environment(workspace: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["HEPHAESTUS_WGPU_REQUIRE_DEVICE"] = "1"
@@ -113,8 +170,7 @@ def run_control(workspace: Path, mode: str) -> None:
         require(output, "wgpu-contract 1/1 begin completed", "wgpu-contract 1/1 end completed")
         if "failed=false" not in output:
             raise AssertionError(f"success trace missing status\n{output}")
-        if not re.search(r"(?m)^\[contract summary\] 1 cases in [0-9.]+ s; top 10 slowest:\s*\n\s+[0-9.]+ ms  completed\s*$", output):
-            raise AssertionError(f"owner timing summary missing exact completed case\n{output}")
+        require_owner_summary(output)
     elif mode == "timeout":
         if not re.search(rf"(?m)^.*\bTIMEOUT\b.*{TEST}\s*$", output):
             raise AssertionError(f"missing nextest timeout result for the exact test\n{output}")
@@ -198,6 +254,7 @@ def verify_fixture_inventory(workspace: Path) -> None:
 
 
 def main() -> None:
+    verify_summary_parser_controls()
     with tempfile.TemporaryDirectory(prefix="hephaestus-wgpu-progress-") as folder:
         workspace = Path(folder)
         write_workspace_members(workspace)

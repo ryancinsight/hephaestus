@@ -7,6 +7,46 @@ use hephaestus_core::{FullPivLuHandle, LuHandle};
 
 use super::tolerance::DECOMP_BOUND;
 
+/// Verify the direct host-delegated LU error for an analytically singular
+/// matrix. The provider must identify factor column zero with its typed
+/// error, and the backend must preserve that diagnostic in DispatchFailed.
+///
+/// # Panics
+/// Panics if the CPU provider or delegated backend accepts the matrix,
+/// rejects for the wrong reason, or the fixture's upload fails.
+pub fn assert_delegated_lu_singular_rejection<D, T, F>(device: &D, factor: F)
+where
+    D: ComputeDevice,
+    F: FnOnce(&D, &D::Buffer<f32>, &Layout<2>) -> hephaestus_core::Result<T>,
+{
+    use hephaestus_core::HephaestusError;
+    use leto::LetoError;
+
+    // The first column vanishes identically; row pivoting cannot repair it.
+    let values = [0.0f32, 0.0, 0.0, 1.0];
+    let layout = Layout::c_contiguous([2, 2]).expect("singular fixture layout");
+    let host = leto::ArrayView2::new(layout, &values);
+    let expected = match leto_ops::lu_decompose(&host) {
+        Err(error @ LetoError::SingularMatrix { column: 0 }) => {
+            format!("LU decomposition failed: {error}")
+        }
+        Err(error) => panic!("expected typed singular pivot at column zero, got {error}"),
+        Ok(_) => panic!("CPU provider accepted an exactly singular matrix"),
+    };
+    let matrix = device.upload(&values).expect("singular fixture upload");
+    let result = factor(device, &matrix, &layout);
+    match result {
+        Err(HephaestusError::DispatchFailed { message }) => {
+            assert_eq!(
+                message, expected,
+                "delegated LU must preserve the provider's singular pivot"
+            );
+        }
+        Err(error) => panic!("expected delegated LU dispatch rejection, got {error}"),
+        Ok(_) => panic!("delegated LU accepted an exactly singular matrix"),
+    }
+}
+
 /// LU with a forced pivot: `A = [[0,2,1],[1,1,1],[2,4,1]]` has `a₀₀ = 0`,
 /// `det A = 4`, and `A·[1,1,1]ᵀ = [3,3,7]ᵀ`.
 pub(crate) fn lu_pivots_solves_and_reconstructs<D, R>(device: &D, ops: &R)
