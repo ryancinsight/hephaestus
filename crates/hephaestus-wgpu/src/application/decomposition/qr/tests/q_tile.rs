@@ -9,6 +9,7 @@ use std::time::Instant;
 
 mod factor_receipt;
 mod frozen_factor;
+mod null_control;
 mod paired;
 
 struct HistoricalQ;
@@ -73,24 +74,41 @@ fn factor(device: &WgpuDevice, m: usize, n: usize) -> (Vec<f32>, GpuQrDecomposit
     (a, decomp)
 }
 
+#[derive(Clone, Copy)]
+enum QRoute {
+    Historical,
+    Selected,
+    Alias,
+}
+
 fn run_q(
     device: &WgpuDevice,
     decomp: &GpuQrDecomposition,
     historical: bool,
 ) -> (Vec<f32>, u128, u128, u64) {
+    let route = if historical {
+        QRoute::Historical
+    } else {
+        QRoute::Selected
+    };
+    run_q_route(device, decomp, route)
+}
+
+fn run_q_route(
+    device: &WgpuDevice,
+    decomp: &GpuQrDecomposition,
+    route: QRoute,
+) -> (Vec<f32>, u128, u128, u64) {
     let (m, _) = decomp.shape();
     let mut out = vec![0.0; m * m];
     let before = device.storage_pool_stats();
     let start = Instant::now();
-    let q = if historical {
-        decomp
-            .accumulate_q_with::<HistoricalQ>(device)
-            .expect("accumulate historical Q on device")
-    } else {
-        decomp
-            .accumulate_q(device)
-            .expect("accumulate tiled Q on device")
-    };
+    let q = match route {
+        QRoute::Historical => decomp.accumulate_q_with::<HistoricalQ>(device),
+        QRoute::Selected => decomp.accumulate_q(device),
+        QRoute::Alias => decomp.accumulate_q_with::<null_control::HistoricalAlias>(device),
+    }
+    .expect("accumulate Q on mandatory device");
     let submit = start.elapsed().as_nanos();
     let start = Instant::now();
     device
@@ -272,6 +290,12 @@ fn q_tile_same_adapter_bytes_and_reconstruction() {
             assert_eq!(new[row * m + col], expected);
         }
     }
+}
+
+#[test]
+#[ignore = "diagnostic only: identical-path/identical-source paired timing controls"]
+fn q_tile_same_adapter_null_controls() {
+    null_control::qualify();
 }
 
 #[test]

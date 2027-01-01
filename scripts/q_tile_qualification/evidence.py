@@ -60,8 +60,11 @@ def exact_libtest(stdout: bytes, name: str) -> None:
 
 
 def factor_receipts(directory: Path, stderr: bytes, name: str) -> dict:
+    return factor_receipts_for_shapes(directory, stderr, TESTS[name])
+
+
+def factor_receipts_for_shapes(directory: Path, stderr: bytes, expected: set[tuple[int, int]]) -> dict:
     require_path(directory, "dir")
-    expected = TESTS[name]
     matches = measurement_rows(stderr, FACTOR, r"\b(?:factor_sha256|factor_bytes)\s*[:=]")
     if len(matches) != len(expected):
         raise ValueError("missing/duplicate factor marker")
