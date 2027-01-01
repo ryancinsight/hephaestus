@@ -90,6 +90,7 @@ def run_bounded_control(
 def run_control(workspace: Path, mode: str) -> None:
     env = fixture_environment(workspace)
     env["WGPU_CONTRACT_PROGRESS_CONTROL"] = mode
+    env["HEPHAESTUS_CONTRACT_TIMING"] = "1" if mode == "success" else "0"
     result = run_bounded_control(
         [
             "cargo", "+1.95.0", "nextest", "run", "--workspace", "--locked", "--offline",
@@ -112,6 +113,8 @@ def run_control(workspace: Path, mode: str) -> None:
         require(output, "wgpu-contract 1/1 begin completed", "wgpu-contract 1/1 end completed")
         if "failed=false" not in output:
             raise AssertionError(f"success trace missing status\n{output}")
+        if not re.search(r"(?m)^\[contract summary\] 1 cases in [0-9.]+ s; top 10 slowest:\s*\n\s+[0-9.]+ ms  completed\s*$", output):
+            raise AssertionError(f"owner timing summary missing exact completed case\n{output}")
     elif mode == "timeout":
         if not re.search(rf"(?m)^.*\bTIMEOUT\b.*{TEST}\s*$", output):
             raise AssertionError(f"missing nextest timeout result for the exact test\n{output}")
