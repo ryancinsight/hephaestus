@@ -30,6 +30,19 @@ def strict_lines(data: bytes) -> list[str]:
     return [ANSI.sub("", line).strip() for line in data.decode("utf-8").splitlines()]
 
 
+def measurement_rows(data: bytes, pattern: re.Pattern, fields: str) -> list[re.Match]:
+    """Reject malformed instances of this marker namespace, not phase notices."""
+    namespace = re.compile(r"^qr-tile(?:\s|$)")
+    marker = re.compile(fields)
+    result = []
+    for line in strict_lines(data):
+        if match := pattern.fullmatch(line):
+            result.append(match)
+        elif namespace.match(line) and marker.search(line):
+            raise ValueError("malformed qualification measurement marker")
+    return result
+
+
 def exact_libtest(stdout: bytes, name: str) -> None:
     lines = strict_lines(stdout)
     test = TEST_PREFIX + "q_tile_same_adapter_" + name
@@ -47,7 +60,7 @@ def exact_libtest(stdout: bytes, name: str) -> None:
 def factor_receipts(directory: Path, stderr: bytes, name: str) -> dict:
     require_path(directory, "dir")
     expected = TESTS[name]
-    matches = [m for line in strict_lines(stderr) if (m := FACTOR.fullmatch(line))]
+    matches = measurement_rows(stderr, FACTOR, r"\b(?:factor_sha256|factor_bytes)\s*[:=]")
     if len(matches) != len(expected):
         raise ValueError("missing/duplicate factor marker")
     records = {}
@@ -70,15 +83,20 @@ def factor_receipts(directory: Path, stderr: bytes, name: str) -> dict:
 
 
 def samples(stderr: bytes) -> dict:
-    rows = [tuple(map(int, match.groups())) for line in strict_lines(stderr) if (match := SAMPLE.fullmatch(line))]
+    rows = [tuple(map(int, match.groups())) for match in measurement_rows(
+        stderr, SAMPLE, r"\b(?:pair|role|sample|submit_ns|wait_ns|requests)\s*[:=]")]
+    shapes = ((70, 35, 64), (2048, 129, 1))
+    expected = [(m, n, pair, role, i) for m, n, reps in shapes
+                for pair, order in enumerate(((0, 1), (1, 0), (1, 0), (0, 1)))
+                for role in order for i in range(reps)]
+    if [row[:5] for row in rows] != expected:
+        raise ValueError("wrong global paired benchmark inventory or order")
     result = {}
-    for m, n in [(70, 35), (2048, 129)]:
-        reps = 64 if m == 70 else 1
+    for m, n, _ in shapes:
         actual = [row for row in rows if row[:2] == (m, n)]
-        expected = [(m, n, pair, role, i) for pair, order in enumerate(((0, 1), (1, 0), (1, 0), (0, 1)))
-                    for role in order for i in range(reps)]
-        if [row[:5] for row in actual] != expected:
-            raise ValueError("wrong paired benchmark inventory or order")
+        requests = actual[0][7]
+        if any(row[7] != requests for row in actual):
+            raise ValueError("paired storage-pool request count differs within shape")
         ratios, totals = [], []
         for pair in range(4):
             submit, wait = [0, 0], [0, 0]
@@ -92,14 +110,12 @@ def samples(stderr: bytes) -> dict:
             totals.append((wait[1] + submit[1]) / (wait[0] + submit[0]))
         if statistics.median(ratios) > (1.05 if m == 70 else 0.90) or statistics.median(totals) > 1.05:
             raise ValueError("paired performance criterion failed")
-        result[f"{m}x{n}"] = {"wait_ratios": ratios, "total_ratios": totals, "samples": actual}
-    if len(rows) != 4 * 2 * 65:
-        raise ValueError("unexpected sample shape")
+        result[f"{m}x{n}"] = {"wait_ratios": ratios, "total_ratios": totals, "storage_pool_requests": requests, "samples": actual}
     return result
 
 
 def buffer_requests(stderr: bytes) -> dict:
-    matches = [match.groups() for line in strict_lines(stderr) if (match := COUNTS.fullmatch(line))]
+    matches = [match.groups() for match in measurement_rows(stderr, COUNTS, r"\bwarm-buffer-requests\b")]
     expected = [("70", "35", "true", "false"), ("70", "35", "false", "true"),
                 ("2048", "129", "true", "false"), ("2048", "129", "false", "true")]
     if [m[:4] for m in matches] != expected:

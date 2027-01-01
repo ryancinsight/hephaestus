@@ -187,6 +187,11 @@ class EvidenceTests(unittest.TestCase):
             log = "\n".join(lines).encode()
             self.assertEqual(len(e.factor_receipts(factors, log, "buffer_requests")), 2)
             with self.assertRaises(ValueError):
+                e.factor_receipts(factors, log + b"\n" + lines[0].replace("factor_bytes=", "factor_bytes=invalid").encode(), "buffer_requests")
+            with self.assertRaises(ValueError):
+                e.factor_receipts(factors, log + b"\nqr-tile shape=70x35 factor_sha256=invalid", "buffer_requests")
+            self.assertEqual(len(e.factor_receipts(factors, log + b"\nqr-tile shape=70x35 phase=factor ns=1", "buffer_requests")), 2)
+            with self.assertRaises(ValueError):
                 e.factor_receipts(factors, log + b"\n" + log, "buffer_requests")
             path = factors / "factor-70x35.bin"
             data = path.read_bytes()
@@ -214,7 +219,27 @@ class EvidenceTests(unittest.TestCase):
         data = "\n".join(rows).encode()
         self.assertEqual(len(e.samples(data)), 2)
         with self.assertRaises(ValueError):
+            e.samples(data + b"\n" + rows[0].replace("requests=0", "requests=not-a-number").encode())
+        with self.assertRaises(ValueError):
+            e.samples(data + b"\n" + rows[0].replace("pair=0", "pair=invalid").encode())
+        self.assertEqual(len(e.samples(data + b"\nqr-tile shape=70x35 cold A submit=1 wait=2 B submit=1 wait=2")), 2)
+        # Zero warm storage-pool requests can be legitimate. The exact same
+        # count is required across every role and sample of a shape.
+        self.assertEqual(e.samples(data)["70x35"]["storage_pool_requests"], 0)
+        self.assertEqual(e.samples(data.replace(b"requests=0", b"requests=7"))["2048x129"]["storage_pool_requests"], 7)
+        differing_roles = "\n".join(row.replace("requests=0", "requests=999")
+                                   if "role=1 " in row else row for row in rows)
+        for mutant in (differing_roles.encode(), data.replace(b"requests=0", b"requests=9", 1),
+                       data.replace(b"requests=0", b"requests=1", 519)):
+            with self.assertRaises(ValueError):
+                e.samples(mutant)
+        with self.assertRaises(ValueError):
             e.samples("\n".join(rows[:-1]).encode())
+        # Both per-shape orders remain intact, but the real harness finishes
+        # one shape before beginning the next.
+        interleaved = rows[:1] + rows[512:513] + rows[1:512] + rows[513:]
+        with self.assertRaises(ValueError):
+            e.samples("\n".join(interleaved).encode())
         with self.assertRaises(ValueError):
             e.samples(data.replace(b"wait_ns=8000000", b"wait_ns=10500000"))
 
@@ -223,6 +248,9 @@ class EvidenceTests(unittest.TestCase):
                 for m,n in ((70,35),(2048,129)) for a,b in (("true","false"),("false","true"))]
         data = "\n".join(rows).encode()
         e.buffer_requests(data)
+        with self.assertRaises(ValueError):
+            e.buffer_requests(data + b"\n" + rows[0].replace("count: 3", "count: invalid").encode())
+        e.buffer_requests(data + b"\nqr-tile shape=70x35 cold-buffer-requests A=BufferRequests { count: 3, bytes: 123 }")
         for bad in (data.replace(b"count: 3", b"count: 0"), data.replace(b"B=BufferRequests { count: 3", b"B=BufferRequests { count: 4")):
             with self.assertRaises(ValueError):
                 e.buffer_requests(bad)

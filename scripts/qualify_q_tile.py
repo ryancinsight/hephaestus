@@ -81,13 +81,36 @@ OVERLAY_ADDED = {
 }
 
 
+# Critical added test/harness/measurement bytes must match the reviewed
+# source, independently of the allowed names. The orchestrator itself cannot
+# self-hash; strict checkout binds it to the externally reviewed exact commit.
+OVERLAY_CRITICAL = {
+    ".github/workflows/qr-portable-current-lock-diagnostic.yml":
+        "47e8c0253f91d098b51a57fd3359956df4df6d60a764fed4fd321449b73f457d",
+    "scripts/q_tile_qualification/adapter.py":
+        "23fb774a74bcc448e84f44ec4cd3f808a054d8443f7c31d12279693abed3aefb",
+    "scripts/q_tile_qualification/evidence.py":
+        "f0074b68018d94473bf5e2b7b7f80693237cf52cd09d856efe6cbdeef4a49b84",
+    "scripts/q_tile_qualification/process.py":
+        "127b85d3f57691498460bd41d7e05ae15c3ada5a4ab958678f23737f0cd7ccc2",
+    "crates/hephaestus-wgpu/src/application/decomposition/qr/tests/q_tile.rs":
+        "a62484e6aff1915159a0a852342d2c10f039ac6aa5e2858d251e983f0d6552b7",
+    "crates/hephaestus-wgpu/src/application/decomposition/qr/tests/q_tile/factor_receipt.rs":
+        "b6c59c4e41510badde77ea2988b488378268bf6994c5b9658cb8403fcb3966af",
+    "crates/hephaestus-wgpu/src/application/decomposition/qr/tests/q_tile/frozen_factor.rs":
+        "91c86ef9c1d27d0b4932fa97b9b2380d048308a66d3be4c11731dbceb10ced61",
+    "crates/hephaestus-wgpu/src/infrastructure/device/qualification_allocations.rs":
+        "b0b296b66192c2e104321be77df6523c693b7b27c6fcb0f69bd36467c0457fee",
+}
+
+
 def verify_overlay(candidate: Path, revision: str, portable: Path) -> None:
     raw = git(candidate, "diff", "--name-status", "--no-renames", "-z", PORTABLE, revision)
     entries = raw.decode("utf-8").rstrip("\0").split("\0")
     expected = {("M", key) for key in OVERLAY_MODIFIED} | {("A", key) for key in OVERLAY_ADDED}
     if len(entries) != 2 * len(expected) or set(zip(entries[::2], entries[1::2])) != expected:
         raise ValueError("diagnostic overlay contains unexpected edits")
-    for relative, expected_sha in OVERLAY_MODIFIED.items():
+    for relative, expected_sha in (OVERLAY_MODIFIED | OVERLAY_CRITICAL).items():
         if digest(candidate / relative) != expected_sha:
             raise ValueError(f"wrong test-only overlay source: {relative}")
     for file in ("accumulate.rs", "panel.rs"):
