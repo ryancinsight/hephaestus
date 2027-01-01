@@ -5,8 +5,9 @@
 //! this file only supplies the device and the backend's seam value per scalar.
 
 use hephaestus_conformance::assert_dense_vector_contract;
-use hephaestus_core::{DeviceFeature, DevicePreference};
-use hephaestus_wgpu::{WgpuDevice, WgpuVectorOps};
+use hephaestus_wgpu::WgpuVectorOps;
+
+use super::f64_capability::{F64Contract, run_f64_contract};
 
 pub(super) fn wgpu_satisfies_the_dense_vector_contract() {
     let Some(device) = super::device_or_skip() else {
@@ -17,25 +18,8 @@ pub(super) fn wgpu_satisfies_the_dense_vector_contract() {
 }
 
 pub(super) fn wgpu_satisfies_the_dense_vector_contract_f64() {
-    let Some(device) = f64_device_or_skip() else {
-        return;
-    };
-    let ops = WgpuVectorOps::<f64>::new(&device).expect("vector kernels compile");
-    assert_dense_vector_contract(&device, &ops);
-}
-
-/// Acquire a ShaderF64-capable device, skipping when the adapter lacks it.
-fn f64_device_or_skip() -> Option<WgpuDevice> {
-    let device = WgpuDevice::try_with_device_preference_and_optional_device_features(
-        "hephaestus-vector-f64",
-        DevicePreference::HighPerformance,
-        &[DeviceFeature::ShaderF64],
-    )
-    .ok()?;
-    if device.supports_device_feature(DeviceFeature::ShaderF64) {
-        Some(device)
-    } else {
-        eprintln!("skipping WGPU f64 dense-vector conformance: ShaderF64 unavailable");
-        None
-    }
+    run_f64_contract(F64Contract::DenseVector, |device| {
+        let ops = WgpuVectorOps::<f64>::new(device).expect("vector kernels compile");
+        assert_dense_vector_contract(device, &ops);
+    });
 }

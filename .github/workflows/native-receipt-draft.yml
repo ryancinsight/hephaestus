@@ -1,0 +1,104 @@
+name: Native inventory draft diagnostics
+
+# Review-only discovery of exact native inventories. Not a release workflow,
+# not an Atlas qualification receipt, and never an independently reviewed list.
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, converted_to_draft]
+    paths:
+      - ".github/workflows/native-receipt-draft.yml"
+      - "scripts/native_receipt/**"
+      - "crates/hephaestus-wgpu/tests/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-inventory-draft-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  observe:
+    if: github.repository == 'ryancinsight/hephaestus' && github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'codex/native-receipt-pilot-709' && github.event.pull_request.base.ref == 'master' && github.event.pull_request.base.sha == 'f4f49c847de08d46895ac9887a332dce8be64c0c'
+    name: Draft native inventory (${{ matrix.lane }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: vulkan
+            os: ubuntu-24.04
+          - lane: metal
+            os: macos-15
+    # Additional isolated list/build roles, not a change to nextest's existing
+    # per-test 30s x 2 timeout, profile, or mandatory case inventories.
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact draft
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+          submodules: false
+      - name: Check out immutable Atlas providers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ryancinsight/atlas
+          ref: 8ca6434e3627879b75ddefe9ea76d02091716078
+          path: atlas-tooling
+          persist-credentials: false
+          submodules: false
+          sparse-checkout: |
+            scripts/process_tree.py
+            scripts/windows_process.py
+            scripts/darwin_process.py
+            .github/actions/crate-release-identity/strict_checkout.py
+          sparse-checkout-cone-mode: false
+      - if: matrix.lane == 'vulkan'
+        name: Install actual Vulkan software adapter and original linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers mold clang
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.95.0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.11"
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
+        with:
+          tool: nextest@0.9.140
+      - name: Verify source controls
+        shell: bash
+        working-directory: candidate
+        run: python3 -B -m unittest scripts.native_receipt.test_pilot scripts.native_receipt.test_capture
+      - name: Observe exact candidate native inventories and diagnostics
+        env:
+          PILOT_BASE: ${{ github.event.pull_request.base.sha }}
+          PILOT_HEAD: ${{ github.event.pull_request.head.sha }}
+          PILOT_LANE: ${{ matrix.lane }}
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          native_root="$(cd "$RUNNER_TEMP" && pwd -P)"
+          candidate_root="$(pwd -P)"
+          atlas_root="$(cd ../atlas-tooling && pwd -P)"
+          python3 -B -m scripts.native_receipt.capture \
+            --source "$candidate_root" --atlas "$atlas_root" \
+            --revision "$PILOT_HEAD" --lane "$PILOT_LANE" \
+            --artifacts "$native_root/heph-native-inventory" \
+            --build-root "$native_root/heph-native-builds"
+      - name: Preserve untrusted diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: draft-native-inventory-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/heph-native-inventory
+          if-no-files-found: error
+          retention-days: 1

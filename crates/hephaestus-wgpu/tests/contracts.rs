@@ -15,6 +15,9 @@ use contract_trace::{contract_progress, report_unavailable_adapter, run_contract
 #[path = "device_features.rs"]
 mod device_features;
 
+#[path = "f64_capability.rs"]
+mod f64_capability;
+
 #[path = "metal_acquisition.rs"]
 mod metal_acquisition;
 
