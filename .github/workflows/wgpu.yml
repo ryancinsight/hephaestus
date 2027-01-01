@@ -100,6 +100,23 @@ jobs:
           cargo "+$RUST_TOOLCHAIN" test --package hephaestus-wgpu --doc --locked
           cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-wgpu --no-deps --locked
 
+      - name: Qualify portable Q tile parity on selected adapter
+        working-directory: hephaestus
+        env:
+          WGPU_BACKEND: vulkan
+          HEPHAESTUS_WGPU_REQUIRE_DEVICE: "1"
+          HEPHAESTUS_Q_TILE_REQUIRE_LANE: software-vulkan
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Additive correctness case; the existing aggregate and its 60s
+          # watchdog run unchanged before this exact separate selection.
+          selector='binary_id(=hephaestus-wgpu) & test(=application::decomposition::qr::tests::q_tile_portable::tiled_q_preserves_historical_bits_and_numerical_contract)'
+          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked \
+            --run-ignored only --no-tests fail --success-output immediate -E "$selector"
+          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked --release \
+            --run-ignored only --no-tests fail --success-output immediate -E "$selector"
+
       - name: sccache stats
         if: always()
         run: sccache --show-stats

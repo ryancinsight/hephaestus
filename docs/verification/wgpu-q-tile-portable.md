@@ -1,0 +1,83 @@
+# Four-column device QR Q: portable native regression
+
+Hephaestus #709, #713 and stacked experimental #721.
+
+The production change in this candidate preserves the original 256-way
+per-column arithmetic tree while processing four adjacent columns per
+workgroup. The two first reduction levels exchange rounded values across
+invocations rather than relying on a private four-term expression that
+Metal may reassociate. Workgroup scratch remains 1 KiB and global buffer
+allocation/submission paths remain shared with the historical shader;
+only the strategy's private shader and statically bound launch geometry
+differ. The production shader and submission code are the exact R9 blobs
+previously exercised on both native diagnostic lanes.
+
+## Qualification on the current provider line
+
+This candidate starts from owner master `f4f49c847de08d46895ac9887a332dce8be64c0c`
+and keeps its original registry lock and all #718 behavior. It does not
+merge the separate #713 dependency migration, change the owner provider
+guard, bump versions, modify release policy, or carry experimental
+artifact, paired-performance or allocation instrumentation into production.
+
+A single ignored, expressly selected test exercises historical and
+production shaders through the same device, factors and submission path.
+It has no file writes, external Python, timers, or uploaded artifacts.
+It retains all fifteen original numerical fixture shapes (including empty,
+ragged/tail, 255/256/257 and 2048×129), strict finite every-element f32 bit
+parity, exact-length host Q reference, independent f64 reconstruction
+and Gram checks, plus the wide zero-beta signed-zero fixture. Full Gram is
+used for smaller shapes and cross-tile columns at larger shapes; the
+existing owner schedule Gram also remains. The synthetic 255×9 captured
+factor bytes (SHA-256
+`5571a1ffd05aa7d351078426f6e3c98154ec373defa54a1eaa88a940c425a720`)
+retain the previously failing Metal case, independent Q[3] reference,
+and a separate Gram check. The historical test-only WGSL is frozen at
+SHA-256 `5e716957710c28572fd0287e76e3cef3cf8bee9b06e5b978f817bb452f8e6893`.
+No backend-specific numerical tolerance replaces the strict all-bit gate.
+
+The existing required WGPU and Metal jobs add a separate named step that
+selects the exact ignored test under both the default test compiler
+profile and release profile. Real adapter acquisition is mandatory:
+Mesa llvmpipe CPU Vulkan or native integrated/discrete Metal respectively.
+The prior default full suites, 241/192 registered inner cases, explicit
+isolated owner QR run, nextest's original 30-second warning/second-period
+60-second termination, lint and docs remain unchanged. The one added
+ignored unit test is additive: default-feature outer inventory has one
+additional ignored entry, not an altered aggregate. An explicitly selected
+local device may run the test with `HEPHAESTUS_Q_TILE_REQUIRE_LANE=selected`
+but such a run does not replace the two hosted lanes. Both commands must
+actually run exactly one case, with `--no-tests fail`; no missing-device
+skip is permitted.
+
+## Prior experimental R9 evidence (not qualification for this candidate)
+
+Exact #721 source `64a6b9a05e71296a1f18de5cc536c89bce431335`
+(tree `c5d78cb6944f56aaa9b1d0b126cad6f5c045d38c`) passed native job
+53081155160, Vulkan job 164370957756 and Metal job 164370957939.
+Its provider graph was the #713 Leto0.59.2/Ops0.65.1 cohort, not this
+candidate's current master registry graph.
+
+| Native lane | Prior/candidate inner aggregate (s) | Exact parity test default/release (s) |
+| --- | --- | --- |
+| Vulkan | 32.141 / 21.756 (241) | 14.96 / 6.96 |
+| Metal default | 36.173 / 30.346 (241) | 10.10 / 1.62 |
+| Metal no-default | 26.929 / 21.978 (192) | not applicable |
+
+The prior controlled adjacent pairs for 2048×129 gave median Q wait/readback
+candidate/baseline ratios 0.594/0.588 (Vulkan default/release) and
+0.369/0.375 (Metal default/release). Warm WGPU create-buffer requests
+and descriptor bytes were unchanged: 3/29,680 for 70×35 and 3/17,835,016
+for 2048×129. These are request observations, not physical peak memory
+or full host allocator accounting. At 70×35 the Metal ratios 1.022 and
+1.033 remained inside the predeclared 1.05 threshold; Vulkan 0.764 and
+0.708. No prior timing is represented as a measurement for current master.
+
+Before any merge or release: review the exact source and new case inventory,
+run both actual native jobs on the exact candidate including the old full
+aggregates and both portable selections, then repeat the separately
+reviewed historical/candidate paired measurement on this exact locked
+provider line using an isolated, read-only qualification arrangement,
+without turning the draft benchmark or evidence machinery into production
+code. Preserve the present publication cutoff hold; no release is qualified
+by previous PR logs, diagnostic results or this source-only change.
