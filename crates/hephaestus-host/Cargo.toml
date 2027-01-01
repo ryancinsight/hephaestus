@@ -17,6 +17,8 @@ aequitas = { workspace = true }
 eunomia = { workspace = true }
 leto = { workspace = true, default-features = false, features = ["std"] }
 leto-ops = { workspace = true }
+mnemosyne-arena = { workspace = true }
+smallvec = { workspace = true }
 themis = { workspace = true }
 
 [dev-dependencies]

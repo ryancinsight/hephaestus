@@ -33,6 +33,10 @@ impl<T> HostBuffer<T> {
         }
     }
 
+    pub(crate) fn from_vec(cells: Vec<T>) -> Self {
+        Self::new(cells)
+    }
+
     /// Read access to the underlying host memory.
     ///
     /// # Panics
@@ -172,12 +176,44 @@ impl ComputeDevice for HostDevice {
         hint: themis::PlacementHint,
     ) -> Result<Self::Buffer<T>> {
         let _ = hint;
-        // The reservation only asks whether the length can be had; `vec!` then
-        // takes pages the system has already zeroed, where filling the
-        // reservation would write, and so commit, every one of them.
-        // `black_box` keeps the unused reservation from being optimized away.
-        drop(core::hint::black_box(reserved::<T>(len)?));
-        Ok(HostBuffer::new(vec![T::zeroed(); len]))
+        if len == 0 || core::mem::size_of::<T>() == 0 {
+            return Ok(HostBuffer::new(vec![T::zeroed(); len]));
+        }
+        let layout = std::alloc::Layout::array::<T>(len).map_err(|error| {
+            HephaestusError::AllocationFailed {
+                message: format!("host allocation of {len} elements overflows layout: {error}"),
+            }
+        })?;
+        if layout.size() > isize::MAX as usize {
+            return Err(HephaestusError::AllocationFailed {
+                message: format!(
+                    "host allocation of {len} elements ({} bytes) exceeds isize::MAX",
+                    layout.size()
+                ),
+            });
+        }
+        // SAFETY: `layout.size()` is nonzero (checked above) and does not
+        // exceed `isize::MAX`; `alloc_zeroed` returns either a null pointer
+        // (handled below) or a uniquely owned, properly aligned zeroed block
+        // matching `layout` for `len` initialized `T: Pod` values.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(HephaestusError::AllocationFailed {
+                message: format!(
+                    "host allocation of {len} elements ({} bytes) failed",
+                    layout.size()
+                ),
+            });
+        }
+        // SAFETY: `ptr` was allocated with the global allocator using
+        // `Layout::array::<T>(len)`, all bytes are zero-initialized (valid for
+        // `T: Pod`), and capacity equals `len`.
+        #[expect(
+            clippy::same_length_and_capacity,
+            reason = "reconstructs exact Vec from alloc_zeroed allocation of len elements"
+        )]
+        let cells = unsafe { Vec::from_raw_parts(ptr.cast::<T>(), len, len) };
+        Ok(HostBuffer::new(cells))
     }
 
     fn alloc_uninitialized_with_hint<T: Pod>(

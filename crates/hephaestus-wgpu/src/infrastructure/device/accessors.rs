@@ -157,6 +157,40 @@ impl WgpuDevice {
         Ok(Cow::Owned(padded))
     }
 
+    /// Borrow copy-aligned host bytes directly, or stage zero-padded bytes
+    /// through a thread-local [`mnemosyne_arena::ScratchPool`] when padding is
+    /// required, avoiding per-transfer heap allocations.
+    pub(crate) fn with_padded_host_bytes<T: Pod, R>(
+        host: &[T],
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        let bytes: &[u8] = eunomia::layout::cast_slice(host);
+        let padded_len = usize::try_from(Self::padded_size::<T>(host.len())?).map_err(|_| {
+            HephaestusError::AllocationFailed {
+                message: format!(
+                    "padded byte size does not fit usize for {} elements of {} bytes",
+                    host.len(),
+                    core::mem::size_of::<T>()
+                ),
+            }
+        })?;
+        if bytes.len() == padded_len {
+            return f(bytes);
+        }
+        thread_local! {
+            static PADDING_POOL: mnemosyne_arena::ScratchPool<u8> =
+                const { mnemosyne_arena::ScratchPool::new() };
+        }
+        PADDING_POOL.with(|pool| {
+            pool.with_scratch(padded_len, |scratch| {
+                let target = &mut scratch[..padded_len];
+                target[..bytes.len()].copy_from_slice(bytes);
+                target[bytes.len()..].fill(0);
+                f(target)
+            })
+        })
+    }
+
     /// Ensure a WGPU copy starts at a valid byte boundary.
     pub(super) fn validate_copy_offset(byte_offset: u64) -> Result<()> {
         if !byte_offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {

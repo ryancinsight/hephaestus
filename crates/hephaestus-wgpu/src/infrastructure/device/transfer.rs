@@ -4,7 +4,6 @@ use super::{ReadbackRegion, WgpuDevice, device_wait_deadline};
 use crate::infrastructure::buffer::WgpuBuffer;
 use eunomia::Pod;
 use hephaestus_core::{HephaestusError, Result, validate_slice_alignment};
-use std::borrow::Cow;
 use std::time::Duration;
 
 impl WgpuDevice {
@@ -141,20 +140,21 @@ impl WgpuDevice {
         let byte_offset = Self::byte_size::<T>(offset)?;
         Self::validate_copy_offset(byte_offset)?;
         let bytes = eunomia::layout::cast_slice(host);
-        let payload = if end == buffer.len {
-            Self::padded_host_bytes(host)?
+        if end == buffer.len {
+            Self::with_padded_host_bytes(host, |payload| {
+                self.write_bytes(buffer, byte_offset, payload)
+            })
         } else if bytes.len() % (wgpu::COPY_BUFFER_ALIGNMENT as usize) == 0 {
-            Cow::Borrowed(bytes)
+            self.write_bytes(buffer, byte_offset, bytes)
         } else {
-            return Err(HephaestusError::TransferFailed {
+            Err(HephaestusError::TransferFailed {
                 message: format!(
                     "interior sub-buffer byte length {} must be a multiple of {} bytes",
                     bytes.len(),
                     wgpu::COPY_BUFFER_ALIGNMENT
                 ),
-            });
-        };
-        self.write_bytes(buffer, byte_offset, payload.as_ref())
+            })
+        }
     }
 
     pub(super) fn write_bytes<T: Pod>(

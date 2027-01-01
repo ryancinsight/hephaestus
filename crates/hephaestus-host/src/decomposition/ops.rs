@@ -1,6 +1,6 @@
 use hephaestus_core::{ComputeDevice, DecompositionOps, Result, StridedView};
 
-use crate::operands::{upload_array, with_matrix_view};
+use crate::operands::{upload_array, upload_array_owned, with_matrix_view};
 use crate::{HostBuffer, HostDevice};
 
 use super::basic::HostCholesky;
@@ -43,11 +43,11 @@ impl DecompositionOps<HostDevice> for HostDecompositionOps {
 
     fn qr<'op>(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         input: StridedView<'op, HostBuffer<f32>, 2>,
     ) -> Result<Self::Qr<'op>> {
         let inner = with_matrix_view(&input, |view| leto_ops::qr_decompose(&view))?;
-        let r = upload_array(device, &inner.r())?;
+        let r = upload_array_owned(inner.r());
         Ok(HostQr { inner, r })
     }
 
@@ -101,12 +101,12 @@ impl DecompositionOps<HostDevice> for HostDecompositionOps {
 
     fn symmetric_eigenvalues(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         input: StridedView<'_, HostBuffer<f32>, 2>,
     ) -> Result<HostBuffer<f32>> {
         let values =
             with_matrix_view(&input, |view| leto_ops::symmetric_eigenvalues_jacobi(&view))?;
-        device.upload(&values)
+        Ok(HostBuffer::from_vec(values))
     }
 
     fn svd<'op>(
@@ -126,33 +126,33 @@ impl DecompositionOps<HostDevice> for HostDecompositionOps {
 
     fn singular_values(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         input: StridedView<'_, HostBuffer<f32>, 2>,
     ) -> Result<HostBuffer<f32>> {
         let values = with_matrix_view(&input, |view| leto_ops::singular_values(&view))?;
-        device.upload(&values)
+        Ok(HostBuffer::from_vec(values))
     }
 
     fn eigenvalues(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         input: StridedView<'_, HostBuffer<f32>, 2>,
     ) -> Result<HostBuffer<eunomia::Complex<f32>>> {
         let values = with_matrix_view(&input, |view| leto_ops::eigenvalues(&view))?;
-        device.upload(&values)
+        Ok(HostBuffer::from_vec(values))
     }
 
     fn schur<'op>(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         input: StridedView<'op, HostBuffer<f32>, 2>,
     ) -> Result<Self::Schur<'op>> {
         let order = input.layout.shape()[0];
         let inner = with_matrix_view(&input, |view| leto_ops::schur(&view))?;
         Ok(HostSchur {
             order,
-            q: upload_array(device, &inner.q())?,
-            t: upload_array(device, &inner.t())?,
+            q: upload_array_owned(inner.q()),
+            t: upload_array_owned(inner.t()),
         })
     }
 
@@ -187,15 +187,15 @@ impl DecompositionOps<HostDevice> for HostDecompositionOps {
 
     fn bunch_kaufman<'op>(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         input: StridedView<'op, HostBuffer<f32>, 2>,
     ) -> Result<Self::BunchKaufman<'op>> {
         let order = input.layout.shape()[0];
         let inner = with_matrix_view(&input, |view| leto_ops::bunch_kaufman(&view))?;
         Ok(HostBunchKaufman {
             order,
-            l: upload_array(device, &inner.l())?,
-            d: upload_array(device, &inner.d())?,
+            l: upload_array_owned(inner.l()),
+            d: upload_array_owned(inner.d()),
             inner,
         })
     }
@@ -209,7 +209,7 @@ impl DecompositionOps<HostDevice> for HostDecompositionOps {
         let inner = with_matrix_view(&input, |view| leto_ops::udu_decompose(&view))?;
         Ok(HostUdu {
             order,
-            u: upload_array(device, &inner.u())?,
+            u: upload_array_owned(inner.u()),
             d: device.upload(inner.diagonal())?,
             inner,
         })
