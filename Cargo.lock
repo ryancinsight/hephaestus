@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.50.8"
+version = "0.50.9"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.51.16"
+version = "0.51.17"
 dependencies = [
  "aequitas",
  "criterion",
