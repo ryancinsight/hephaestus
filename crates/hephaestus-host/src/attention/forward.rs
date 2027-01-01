@@ -69,7 +69,7 @@ fn forward_arithmetic_status(
     plan: AttentionPlan,
     scale: f32,
 ) -> u32 {
-    let mut status = u32::MAX;
+    let nonfinite_code = AttentionSemanticStatus::NonFiniteWeightsArithmetic.code();
     // Reuse one scratch buffer across all `(batch, query_index)` lanes so pass 2
     // consumes the exact kept scores computed in pass 1 without recomputing the
     // O(key_feature) dot products.
@@ -92,7 +92,7 @@ fn forward_arithmetic_status(
                     scale,
                 );
                 if nonfinite {
-                    status = status.min(AttentionSemanticStatus::NonFiniteWeightsArithmetic.code());
+                    return nonfinite_code;
                 }
                 if score > maximum {
                     maximum = score;
@@ -106,10 +106,10 @@ fn forward_arithmetic_status(
             for &score in &kept_scores {
                 denominator += (score - maximum).exp();
                 if !denominator.is_finite() {
-                    status = status.min(AttentionSemanticStatus::NonFiniteWeightsArithmetic.code());
+                    return nonfinite_code;
                 }
             }
         }
     }
-    status
+    u32::MAX
 }
