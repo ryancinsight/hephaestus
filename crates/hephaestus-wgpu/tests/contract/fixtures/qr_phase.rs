@@ -3,9 +3,7 @@ use hephaestus_wgpu::ComputeDevice;
 
 // Test-only phase traces preserve both QR routes and the asynchronous boundary.
 fn qr_phase_begin(m: usize, n: usize, phase: &str) -> std::time::Instant {
-    contract_progress(format_args!(
-        "wgpu-contract qr-q {m}x{n} begin {phase}"
-    ));
+    contract_progress(format_args!("wgpu-contract qr-q {m}x{n} begin {phase}"));
     std::time::Instant::now()
 }
 
