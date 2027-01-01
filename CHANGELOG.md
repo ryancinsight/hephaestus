@@ -1,5 +1,13 @@
 # Changelog
 
+## hephaestus-ir 0.2.1 — Unreleased
+
+### Fixed
+
+- [patch] Route the thirteen reusable SPIR-V scratch tables through
+  Mnemosyne Arena. Check the portable ID bound before allocating verifier
+  scratch and reject bounds above 4,194,303 (#732).
+
 ## [0.52.0] - 2027-01-01
 
 `hephaestus-core` 0.54.0, `hephaestus-ir` 0.2.0, `hephaestus-host` 0.51.0,

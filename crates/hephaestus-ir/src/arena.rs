@@ -3,8 +3,9 @@
 
 use core::fmt;
 
-use crate::scalar::IrType;
+pub(crate) mod spirv;
 use mnemosyne_arena::AlignedVec;
+use spirv::{Definitions, Rows};
 
 /// Compact 8-byte reference into an [`IrStringTable`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -155,8 +156,8 @@ impl fmt::Write for AlignedTextWriter<'_> {
 /// Reusable 64-byte-aligned emission scratch workspace backed by `mnemosyne-arena`.
 ///
 /// Reusing a single `EmitWorkspace` across kernels and targets keeps all SPIR-V
-/// section buffers and text output buffers hot in L1/L2 cache with zero heap
-/// reallocations after warmup.
+/// sections, ID tables and text buffers available for subsequent emissions.
+/// Inputs exceeding retained capacity or the inline control stack may allocate.
 pub struct EmitWorkspace {
     /// Final SPIR-V 1.3 binary words (64-byte aligned).
     pub(crate) spv_out: AlignedVec<u32>,
@@ -169,19 +170,17 @@ pub struct EmitWorkspace {
     /// Secondary text staging buffer (e.g. PTX register declarations vs instruction body).
     pub(crate) text_aux: AlignedVec<u8>,
     /// Reusable SPIR-V emitter dedup and mapping scratch tables.
-    pub(crate) spv_vec_tys: Vec<(IrType, u32)>,
-    pub(crate) spv_ptr_tys: Vec<(u32, u32, u32)>,
-    pub(crate) spv_const_u32s: Vec<(u32, u32)>,
-    pub(crate) spv_const_i32s: Vec<(i32, u32)>,
-    pub(crate) spv_const_f32s: Vec<(u32, u32)>,
-    pub(crate) spv_const_f64s: Vec<(u64, u32)>,
-    pub(crate) spv_const_nulls: Vec<(u32, u32)>,
-    pub(crate) spv_binding_vars: Vec<(u32, u32)>,
-    pub(crate) spv_shared_vars: Vec<(u32, u32)>,
-    pub(crate) spv_local_vars: Vec<(u32, u32)>,
-    pub(crate) spv_val_ids: Vec<u32>,
-    pub(crate) spv_field_ty_ids: Vec<u32>,
-    pub(crate) spv_defined_ids: Vec<bool>,
+    pub(crate) spv_vec_tys: Rows<2>,
+    pub(crate) spv_ptr_tys: Rows<3>,
+    pub(crate) spv_word_literals: [Rows<2>; 3],
+    pub(crate) spv_wide_literals: Rows<3>,
+    pub(crate) spv_const_nulls: Rows<2>,
+    pub(crate) spv_binding_vars: Rows<2>,
+    pub(crate) spv_shared_vars: Rows<2>,
+    pub(crate) spv_local_vars: Rows<2>,
+    pub(crate) spv_val_ids: AlignedVec<u32>,
+    pub(crate) spv_field_ty_ids: AlignedVec<u32>,
+    pub(crate) spv_defined_ids: Definitions,
 }
 
 impl Default for EmitWorkspace {
@@ -216,19 +215,17 @@ impl EmitWorkspace {
             spv_debug: AlignedVec::dangling(),
             text_out: AlignedVec::dangling(),
             text_aux: AlignedVec::dangling(),
-            spv_vec_tys: Vec::new(),
-            spv_ptr_tys: Vec::new(),
-            spv_const_u32s: Vec::new(),
-            spv_const_i32s: Vec::new(),
-            spv_const_f32s: Vec::new(),
-            spv_const_f64s: Vec::new(),
-            spv_const_nulls: Vec::new(),
-            spv_binding_vars: Vec::new(),
-            spv_shared_vars: Vec::new(),
-            spv_local_vars: Vec::new(),
-            spv_val_ids: Vec::new(),
-            spv_field_ty_ids: Vec::new(),
-            spv_defined_ids: Vec::new(),
+            spv_vec_tys: Rows::new(),
+            spv_ptr_tys: Rows::new(),
+            spv_word_literals: [Rows::new(), Rows::new(), Rows::new()],
+            spv_wide_literals: Rows::new(),
+            spv_const_nulls: Rows::new(),
+            spv_binding_vars: Rows::new(),
+            spv_shared_vars: Rows::new(),
+            spv_local_vars: Rows::new(),
+            spv_val_ids: AlignedVec::dangling(),
+            spv_field_ty_ids: AlignedVec::dangling(),
+            spv_defined_ids: Definitions::new(),
         }
     }
 
@@ -246,19 +243,21 @@ impl EmitWorkspace {
             spv_debug: AlignedVec::with_capacity(spv_words / 4),
             text_out: AlignedVec::with_capacity(text_bytes),
             text_aux: AlignedVec::with_capacity(text_bytes / 2),
-            spv_vec_tys: Vec::with_capacity(8),
-            spv_ptr_tys: Vec::with_capacity(16),
-            spv_const_u32s: Vec::with_capacity(16),
-            spv_const_i32s: Vec::with_capacity(8),
-            spv_const_f32s: Vec::with_capacity(16),
-            spv_const_f64s: Vec::with_capacity(4),
-            spv_const_nulls: Vec::with_capacity(8),
-            spv_binding_vars: Vec::with_capacity(8),
-            spv_shared_vars: Vec::with_capacity(4),
-            spv_local_vars: Vec::with_capacity(8),
-            spv_val_ids: Vec::with_capacity(64),
-            spv_field_ty_ids: Vec::with_capacity(16),
-            spv_defined_ids: Vec::with_capacity(128),
+            spv_vec_tys: Rows::with_capacity(8),
+            spv_ptr_tys: Rows::with_capacity(16),
+            spv_word_literals: [
+                Rows::with_capacity(16),
+                Rows::with_capacity(8),
+                Rows::with_capacity(16),
+            ],
+            spv_wide_literals: Rows::with_capacity(4),
+            spv_const_nulls: Rows::with_capacity(8),
+            spv_binding_vars: Rows::with_capacity(8),
+            spv_shared_vars: Rows::with_capacity(4),
+            spv_local_vars: Rows::with_capacity(8),
+            spv_val_ids: AlignedVec::with_capacity(64),
+            spv_field_ty_ids: AlignedVec::with_capacity(16),
+            spv_defined_ids: Definitions::new(),
         }
     }
 
@@ -279,10 +278,10 @@ impl EmitWorkspace {
         self.spv_debug.clear();
         self.spv_vec_tys.clear();
         self.spv_ptr_tys.clear();
-        self.spv_const_u32s.clear();
-        self.spv_const_i32s.clear();
-        self.spv_const_f32s.clear();
-        self.spv_const_f64s.clear();
+        for table in &mut self.spv_word_literals {
+            table.clear();
+        }
+        self.spv_wide_literals.clear();
         self.spv_const_nulls.clear();
         self.spv_binding_vars.clear();
         self.spv_shared_vars.clear();

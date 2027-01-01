@@ -5,9 +5,9 @@ Compute-only, zero-copy, arena-backed typed SSA intermediate representation for 
 ## Design
 
 - **Zero `naga` / zero GPU driver dependencies:** compiles anywhere `hephaestus-core` compiles.
-- **`mnemosyne-arena` 64-byte aligned storage:** flat interned symbol table (`AlignedVec<u8>`) and reusable emission buffers (`AlignedVec<u32>`, `AlignedVec<u8>`, `ScratchBank`) eliminate per-kernel heap churn.
+- **`mnemosyne-arena` 64-byte aligned storage:** the symbol table, emitted words and reusable scratch tables retain aligned storage. Arena uses the process allocator for backing storage.
 - **Zero-sized monomorphized targets (`IrTarget` + `KernelDialect` + `DialectScalar`):**
-  - `SpirvTarget` — direct binary SPIR-V 1.3 (`&[u32]`) with built-in structural binary verification
+  - `SpirvTarget` — direct binary SPIR-V 1.3 (`&[u32]`) with structural verification of portable ID bounds from 2 through 4,194,303. Definition tracking uses one bit per ID and reuses aligned scratch above 512 IDs.
   - `WgslIrTarget` — WebGPU Shading Language (`&str`)
   - `MslTarget` — Apple Metal Shading Language 2.3 (`&str`)
   - `HlslTarget` — DirectX 12 HLSL Shader Model 6.0 (`&str`)
