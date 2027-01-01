@@ -76,9 +76,10 @@ Move layout and window parameter callers together. Compare public APIs
 against their published baselines. Publish Core before dependent backends
 and update Athena after registry verification.
 
-The QR gate in `scripts/check_qr_provider.py` requires exact provider
-versions, edges, features and source digests. Requalify those requirements
-before changing the lock. The local trial uses different provider sources
+The QR gate in `scripts/check_qr_provider.py` checks registry identities
+and versions, required dependency edges, a minimum set of Leto Ops
+features and the digest of the QR decomposition source. Requalify those
+requirements before changing the lock. The local trial uses different provider sources
 and cannot qualify a release. Run native Vulkan and Metal gates on the
 exact publishing revision as specified in [GPU release qualification](../../scripts/GPU_RELEASE.md).
 
