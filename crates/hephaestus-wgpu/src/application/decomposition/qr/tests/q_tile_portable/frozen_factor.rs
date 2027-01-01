@@ -1,6 +1,6 @@
 //! Exact synthetic factor from the native Metal regression. No factorization
 //! or backend-specific expected bits: the original shader is the byte oracle.
-use super::{GpuQrDecomposition, compare_host_q, equal_bits, gram, run_q};
+use super::{GpuQrDecomposition, QTestRoute, compare_host_q, equal_bits, gram, run_q};
 use crate::infrastructure::device::WgpuDevice;
 use hephaestus_core::ComputeDevice;
 
@@ -36,8 +36,10 @@ pub(super) fn verify(device: &WgpuDevice) {
         rows: m,
         cols: n,
     };
-    let old = run_q(device, &decomp, true);
-    let new = run_q(device, &decomp, false);
+    let old = run_q(device, &decomp, QTestRoute::Historical);
+    let selected = run_q(device, &decomp, QTestRoute::Selected);
+    let new = run_q(device, &decomp, QTestRoute::FourColumn);
+    equal_bits(&old, &selected);
     equal_bits(&old, &new);
     let host = decomp.inner().q();
     compare_host_q(&new, leto::Storage::as_slice(host.storage()), m, n);

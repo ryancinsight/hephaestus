@@ -1,6 +1,8 @@
 //! Blocked panel QR factorization.
 
-use super::accumulate::{QAccumulateKernel, QKernel, QMeta, QReflector};
+use super::accumulate::{
+    QAccumulateKernel, QKernel, QMeta, QReflector, SingleColumnQKernel, use_single_column_q,
+};
 use crate::application::pipeline::cached_pipeline;
 use crate::application::strided::map_layout_err;
 use crate::infrastructure::buffer::WgpuBuffer;
@@ -69,8 +71,9 @@ impl GpuQrDecomposition {
     /// form, and this method materialises **Q** for the callers that ask.
     ///
     /// Starting from a device identity, the stored reflectors apply in reverse
-    /// — **Q** = **H₁**(**H₂**(⋯(**H_k I**))) — with one workgroup per four adjacent columns
-    /// of **Q**, preserving each column's reduction order.
+    /// — **Q** = **H₁**(**H₂**(⋯(**H_k I**))) — using the original one-column
+    /// workgroup for short reflector spans and four adjacent columns otherwise.
+    /// Both strategies preserve each column's reduction order.
     ///
     /// The transfer trade is `4mn + 8·min(m, n)` bytes uploaded (the packed
     /// factor and the per-reflector head/β pairs) in place of the `4m²` bytes
@@ -82,11 +85,15 @@ impl GpuQrDecomposition {
     /// - Buffer allocation or dispatch failure.
     /// - Dimensions exceeding `u32`.
     pub fn accumulate_q(&self, device: &WgpuDevice) -> Result<WgpuBuffer<f32>> {
-        self.accumulate_q_with::<QAccumulateKernel>(device)
+        if use_single_column_q(self.rows) {
+            self.accumulate_q_with::<SingleColumnQKernel>(device)
+        } else {
+            self.accumulate_q_with::<QAccumulateKernel>(device)
+        }
     }
 
-    // The test-only historical shader uses the identical allocation, binding,
-    // and submission path with its original one-column dispatch geometry.
+    // Both strategies and the independent historical test marker share the
+    // same allocation, binding, and submission implementation.
     pub(super) fn accumulate_q_with<Kernel: QKernel>(
         &self,
         device: &WgpuDevice,

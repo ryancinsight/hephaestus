@@ -1,7 +1,9 @@
-//! Same-device correctness regression for the production four-column shader.
-//! The historical source and captured synthetic factors are test-only.
+//! Same-device correctness for selected and forced four-column accumulation.
+//! The original shader asset is shared; captured synthetic factors are test-only.
 
-use super::super::accumulate::{QAccumulateKernel, QKernel};
+use super::super::accumulate::{
+    QAccumulateKernel, QKernel, SingleColumnQKernel, use_single_column_q,
+};
 use super::super::api::qr_decompose_blocked;
 use super::super::panel::GpuQrDecomposition;
 use crate::application::strided::StridedOperand;
@@ -16,7 +18,7 @@ impl QKernel for HistoricalQ {
     const COLUMNS_PER_GROUP: u32 = 1;
 
     fn shader_source() -> String {
-        include_str!("q_tile_portable/q_accumulate_baseline.wgsl").to_owned()
+        include_str!("../q_accumulate_single.wgsl").to_owned()
     }
 }
 
@@ -78,13 +80,20 @@ fn factor(device: &WgpuDevice, m: usize, n: usize) -> (Vec<f32>, GpuQrDecomposit
     (a, decomp)
 }
 
-fn run_q(device: &WgpuDevice, decomp: &GpuQrDecomposition, historical: bool) -> Vec<f32> {
+#[derive(Clone, Copy)]
+enum QTestRoute {
+    Historical,
+    Selected,
+    FourColumn,
+}
+
+fn run_q(device: &WgpuDevice, decomp: &GpuQrDecomposition, route: QTestRoute) -> Vec<f32> {
     let (m, _) = decomp.shape();
     let mut out = vec![0.0; m * m];
-    let q = if historical {
-        decomp.accumulate_q_with::<HistoricalQ>(device)
-    } else {
-        decomp.accumulate_q(device)
+    let q = match route {
+        QTestRoute::Historical => decomp.accumulate_q_with::<HistoricalQ>(device),
+        QTestRoute::Selected => decomp.accumulate_q(device),
+        QTestRoute::FourColumn => decomp.accumulate_q_with::<QAccumulateKernel>(device),
     }
     .expect("accumulate actual Q");
     device.download(&q, &mut out).expect("read actual Q");
@@ -115,8 +124,30 @@ fn source_contract_controls() {
         TypeId::of::<HistoricalQ>(),
         TypeId::of::<QAccumulateKernel>()
     );
+    assert_ne!(
+        TypeId::of::<HistoricalQ>(),
+        TypeId::of::<SingleColumnQKernel>()
+    );
+    assert_ne!(
+        TypeId::of::<SingleColumnQKernel>(),
+        TypeId::of::<QAccumulateKernel>()
+    );
     assert_eq!(HistoricalQ::COLUMNS_PER_GROUP, 1);
+    assert_eq!(SingleColumnQKernel::COLUMNS_PER_GROUP, 1);
     assert_eq!(QAccumulateKernel::COLUMNS_PER_GROUP, 4);
+    assert_eq!(
+        SingleColumnQKernel::shader_source(),
+        HistoricalQ::shader_source()
+    );
+    assert_ne!(
+        SingleColumnQKernel::shader_source(),
+        QAccumulateKernel::shader_source()
+    );
+    assert!(use_single_column_q(0));
+    assert!(use_single_column_q(255));
+    assert!(use_single_column_q(256));
+    assert!(!use_single_column_q(257));
+    assert!(!use_single_column_q(usize::MAX));
     for m in 0..300u32 {
         let old_groups = m.div_ceil(HistoricalQ::COLUMNS_PER_GROUP);
         let new_groups = m.div_ceil(QAccumulateKernel::COLUMNS_PER_GROUP);
@@ -207,14 +238,27 @@ fn tiled_q_preserves_historical_bits_and_numerical_contract() {
         (255, 9),
         (256, 9),
         (257, 9),
+        (255, 1),
+        (256, 1),
+        (257, 1),
+        (255, 35),
+        (256, 35),
+        (257, 35),
         (70, 35),
         (2048, 129),
     ] {
         let (a, decomp) = factor(&device, m, n);
-        let old = run_q(&device, &decomp, true);
-        let new = run_q(&device, &decomp, false);
+        let old = run_q(&device, &decomp, QTestRoute::Historical);
+        let new = run_q(&device, &decomp, QTestRoute::Selected);
         equal_bits(&old, &new);
         numerical(&a, &decomp, &new);
+        // The short production path must not hide a defect in the tiled
+        // shader. Preserve every prior tiled numerical/bitwise witness.
+        if use_single_column_q(m) && m.min(n) != 0 {
+            let tiled = run_q(&device, &decomp, QTestRoute::FourColumn);
+            equal_bits(&old, &tiled);
+            numerical(&a, &decomp, &tiled);
+        }
     }
 
     frozen_factor::verify(&device);
@@ -239,9 +283,11 @@ fn tiled_q_preserves_historical_bits_and_numerical_contract() {
         rows: m,
         cols: n,
     };
-    let old = run_q(&device, &decomp, true);
-    let new = run_q(&device, &decomp, false);
+    let old = run_q(&device, &decomp, QTestRoute::Historical);
+    let new = run_q(&device, &decomp, QTestRoute::Selected);
     equal_bits(&old, &new);
+    let tiled = run_q(&device, &decomp, QTestRoute::FourColumn);
+    equal_bits(&old, &tiled);
     for row in 0..m {
         for col in 0..m {
             let expected = if row != col {

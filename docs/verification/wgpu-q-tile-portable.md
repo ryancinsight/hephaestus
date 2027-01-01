@@ -9,8 +9,12 @@ invocations rather than relying on a private four-term expression that
 Metal may reassociate. Workgroup scratch remains 1 KiB and global buffer
 allocation/submission paths remain shared with the historical shader;
 only the strategy's private shader and statically bound launch geometry
-differ. The production shader and submission code are the exact R9 blobs
-previously exercised on both native diagnostic lanes.
+differ. The tiled shader and common submission code retain the exact R9
+algorithm. After the small-shape Metal regression below, the production host
+selects the original one-column shader for m ≤ 256 and the four-column shader
+otherwise. That row-span boundary is the original workgroup width, not a
+device/profile/timing decision. Both use one fixed marker per shader and
+1 KiB scratch, with one cache lookup and no new per-dispatch allocation.
 
 ## Qualification on the current provider line
 
@@ -24,16 +28,20 @@ A single ignored, expressly selected test exercises historical and
 production shaders through the same device, factors and submission path.
 It has no file writes, external Python, timers, or uploaded artifacts.
 It retains all fourteen original numerical fixture shapes (including empty,
-ragged/tail, 255/256/257 and 2048×129), strict finite every-element f32 bit
-parity, exact-length host Q reference, independent f64 reconstruction
-and Gram checks, plus the wide zero-beta signed-zero fixture. Full Gram is
+ragged/tail, 255/256/257 and 2048×129) and adds six boundary shapes
+255/256/257 × 1 and × 35. Every selected path has strict finite every-element
+f32 bit parity, exact-length host Q reference, independent f64 reconstruction
+and Gram checks, plus the wide zero-beta signed-zero fixture. The short
+shapes additionally force the tiled shader, preserving the original
+tiled witnesses rather than routing around their numerical assertions. Full Gram is
 used for smaller shapes and cross-tile columns at larger shapes; the
 existing owner schedule Gram also remains. The synthetic 255×9 captured
 factor bytes (SHA-256
 `5571a1ffd05aa7d351078426f6e3c98154ec373defa54a1eaa88a940c425a720`)
 retain the previously failing Metal case, independent Q[3] reference,
-and a separate Gram check. The historical test-only WGSL is frozen at
-SHA-256 `5e716957710c28572fd0287e76e3cef3cf8bee9b06e5b978f817bb452f8e6893`.
+and a separate Gram check on the forced tiled result. The single-column
+production WGSL is exactly the historical asset, shared by the independent
+test marker without a duplicate shader file, frozen at SHA-256 `5e716957710c28572fd0287e76e3cef3cf8bee9b06e5b978f817bb452f8e6893`.
 No backend-specific numerical tolerance replaces the strict all-bit gate.
 
 The existing required WGPU and Metal jobs add a separate named step that
@@ -72,6 +80,19 @@ for 2048×129. These are request observations, not physical peak memory
 or full host allocator accounting. At 70×35 the Metal ratios 1.022 and
 1.033 remained inside the predeclared 1.05 threshold; Vulkan 0.764 and
 0.708. No prior timing is represented as a measurement for current master.
+
+## Exact current-lock regression, #724 (not a passing qualification)
+
+The first current-lock experiment at overlay 96a34bb83c60eab269bf83935306762f012fe839
+(run 53087995554) passed Vulkan, but the Metal default-profile 70×35 wait
+ratio was 1.1103 and total ratio 1.0675, exceeding the existing 1.05 bounds.
+All four small-pair wait ratios exceeded 1.0; no 2048×129 default-profile
+pair or default allocation run followed the failed test. Metal release
+70×35 passed (wait 1.0251, total 1.0085) and 2048×129 passed (0.3561,
+0.3649). This is a real unresolved performance failure, not a numerical
+failure or a reason to relax the checks. The new deterministic row-span
+selection retains the original shorter reduction for small matrices;
+actual paired current-lock native requalification is still required.
 
 Before any merge or release: review the exact source and new case inventory,
 run both actual native jobs on the exact candidate including the old full

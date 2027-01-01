@@ -37,6 +37,26 @@ pub(super) trait QKernel: 'static {
     fn shader_source() -> String;
 }
 
+/// One original workgroup spans every reflector row at this limit. Keep
+/// the original short reduction path when a lane never needs a second load.
+const SINGLE_COLUMN_MAX_ROWS: usize = 256;
+
+#[inline]
+pub(super) const fn use_single_column_q(rows: usize) -> bool {
+    rows <= SINGLE_COLUMN_MAX_ROWS
+}
+
+pub(super) struct SingleColumnQKernel;
+
+impl QKernel for SingleColumnQKernel {
+    const COLUMNS_PER_GROUP: u32 = 1;
+
+    fn shader_source() -> String {
+        // Keep the qualified original arithmetic and reduction order intact.
+        include_str!("q_accumulate_single.wgsl").to_owned()
+    }
+}
+
 /// Generate the tiled accumulation shader, retaining the original 256-way
 /// per-column reduction tree.
 fn q_accumulate_shader_source() -> String {
