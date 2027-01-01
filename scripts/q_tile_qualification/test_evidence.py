@@ -18,16 +18,16 @@ class EvidenceTests(unittest.TestCase):
         triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(re.findall(r"^  ([a-z_]+):", triggers, re.M), ["pull_request"])
         base = re.search(r'^    branches: \["([^"]+)"\]$', triggers, re.M).group(1)
-        self.assertEqual(base, "codex/qr-row-span-shape-709")
+        self.assertEqual(base, "codex/qr-four-column-portable-709")
         guard = re.search(r"^    if: (.+)$", workflow, re.M).group(1)
         conditions = guard.split(" && ")
         self.assertEqual(conditions, [
             "github.event.pull_request.base.sha == '269978ee24f0c9cb6f387ef2a7f1ca79b53aced2'",
             "github.repository == 'ryancinsight/hephaestus'",
             "github.event.pull_request.draft",
-            "github.event.pull_request.base.ref == 'codex/qr-row-span-shape-709'",
+            "github.event.pull_request.base.ref == 'codex/qr-four-column-portable-709'",
             "github.event.pull_request.head.repo.full_name == github.repository",
-            "github.event.pull_request.head.ref == 'codex/qr-row-span-diagnostic-709'",
+            "github.event.pull_request.head.ref == 'codex/qr-portable-current-lock-diagnostic-r2-709'",
         ])
         # Evaluate the exact parsed conjunction, not a broader independent
         # model, against valid draft and retarget/owner/publication negatives.
@@ -51,7 +51,7 @@ class EvidenceTests(unittest.TestCase):
             "github.event.pull_request.draft": True,
             "github.event.pull_request.base.ref": base,
             "github.event.pull_request.head.repo.full_name": "ryancinsight/hephaestus",
-            "github.event.pull_request.head.ref": "codex/qr-row-span-diagnostic-709",
+            "github.event.pull_request.head.ref": "codex/qr-portable-current-lock-diagnostic-r2-709",
         }
         self.assertTrue(admitted("pull_request", valid))
         for key, value in [

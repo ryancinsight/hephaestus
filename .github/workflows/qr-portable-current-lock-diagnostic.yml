@@ -4,7 +4,7 @@ name: QR row-span current-lock diagnostic
 # release workflow or a substitute for the existing mandatory backend checks.
 on:
   pull_request:
-    branches: ["codex/qr-row-span-shape-709"]
+    branches: ["codex/qr-four-column-portable-709"]
     types: [opened, reopened, synchronize, converted_to_draft]
     paths: [".github/workflows/qr-portable-current-lock-diagnostic.yml", "scripts/qualify_q_tile.py", "scripts/q_tile_qualification/**", "crates/hephaestus-wgpu/src/application/decomposition/qr/**", "crates/hephaestus-wgpu/src/infrastructure/device/**"]
 
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   qualify:
-    if: github.event.pull_request.base.sha == '269978ee24f0c9cb6f387ef2a7f1ca79b53aced2' && github.repository == 'ryancinsight/hephaestus' && github.event.pull_request.draft && github.event.pull_request.base.ref == 'codex/qr-row-span-shape-709' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'codex/qr-row-span-diagnostic-709'
+    if: github.event.pull_request.base.sha == '269978ee24f0c9cb6f387ef2a7f1ca79b53aced2' && github.repository == 'ryancinsight/hephaestus' && github.event.pull_request.draft && github.event.pull_request.base.ref == 'codex/qr-four-column-portable-709' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'codex/qr-portable-current-lock-diagnostic-r2-709'
     strategy:
       fail-fast: false
       matrix:

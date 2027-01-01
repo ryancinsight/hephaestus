@@ -87,7 +87,7 @@ OVERLAY_ADDED = {
 # self-hash; strict checkout binds it to the externally reviewed exact commit.
 OVERLAY_CRITICAL = {
     ".github/workflows/qr-portable-current-lock-diagnostic.yml":
-        "11a48bb87dc689176c993973b6b9500930d3dc60dc2e9a228cb4a2183fd3a0f4",
+        "f2c225ffcffbcbd293cc1ce280364ff8af2cb7fd83afaff8cd1699d7fd5156b9",
     "scripts/q_tile_qualification/adapter.py":
         "23fb774a74bcc448e84f44ec4cd3f808a054d8443f7c31d12279693abed3aefb",
     "scripts/q_tile_qualification/evidence.py":
