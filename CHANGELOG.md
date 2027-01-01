@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.52.0] - 2027-01-01
+
+`hephaestus-core` 0.54.0, `hephaestus-ir` 0.2.0, `hephaestus-host` 0.51.0,
+`hephaestus-cuda`, `hephaestus-rocm`, `hephaestus-wgpu` and `hephaestus-metal` 0.52.0.
+
+### Breaking
+
+- [major] Move Leto layout and operation identities together to registry
+  Leto 0.59.2 and Leto Ops 0.65.1. Public layouts, decompositions and Core
+  role traits are distinct across the prior incompatible provider lines.
+  Retain the shared Leto Q optimization from #718. Broader
+  Moirai/Mnemosyne migration remains #703.
+
+### Qualification
+
+- Overlap independent host Q reconstruction with submitted work. Tile the
+  scalar GEMM references with unchanged reduction order and precision.
+- Require matching first-attempt Vulkan and Metal evidence for the exact
+  publishing revision (#709). Keep unrelated release cohorts independent.
+  See [GPU release qualification](scripts/GPU_RELEASE.md).
+
 ## [0.51.16] - 2026-12-31
 
 `hephaestus-ir` 0.1.10, `hephaestus-wgpu` 0.51.16, `hephaestus-metal` 0.51.16.

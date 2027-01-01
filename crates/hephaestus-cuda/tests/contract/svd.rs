@@ -31,20 +31,9 @@ fn lu_rejects_singular_matrix() {
         return;
     };
     use hephaestus_cuda::lu_decompose;
-
-    let singular_host = vec![0.0f32, 0.0, 0.0, 1.0];
-    let matrix = dev.upload(&singular_host).unwrap();
-    let layout = Layout::c_contiguous([2, 2]).unwrap();
-    let result = lu_decompose(
+    hephaestus_conformance::decomposition::assert_delegated_lu_singular_rejection(
         &dev,
-        StridedOperand {
-            buffer: &matrix,
-            layout: &layout,
-        },
-    );
-    assert_rejects(
-        &result,
-        "kernel dispatch failed: LU decomposition failed: Storage error: LU pivot column 0 is exactly zero: matrix is singular",
+        |device, buffer, layout| lu_decompose(device, StridedOperand { buffer, layout }),
     );
 }
 

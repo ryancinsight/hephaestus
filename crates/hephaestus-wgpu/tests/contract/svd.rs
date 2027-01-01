@@ -365,21 +365,9 @@ pub(crate) fn lu_rejects_singular_matrix() {
         return;
     };
     use hephaestus_wgpu::{StridedOperand, lu_decompose};
-    use leto::Layout;
-
-    let singular_host = vec![0.0f32, 0.0, 0.0, 1.0];
-    let matrix = device.upload(&singular_host).unwrap();
-    let layout = Layout::c_contiguous([2, 2]).unwrap();
-    let result = lu_decompose(
+    hephaestus_conformance::decomposition::assert_delegated_lu_singular_rejection(
         &device,
-        StridedOperand {
-            buffer: &matrix,
-            layout: &layout,
-        },
-    );
-    assert_rejects(
-        &result,
-        "kernel dispatch failed: LU decomposition failed: Storage error: LU pivot column 0 is exactly zero: matrix is singular",
+        |device, buffer, layout| lu_decompose(device, StridedOperand { buffer, layout }),
     );
 }
 

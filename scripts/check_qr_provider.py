@@ -15,7 +15,7 @@ def verify(metadata):
 
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     providers = {}
-    for name, version in [("leto", "0.58.0"), ("leto-ops", "0.63.2"), ("hermes-simd", "0.13.1")]:
+    for name, version in [("leto", "0.59.2"), ("leto-ops", "0.65.1"), ("hermes-simd", "0.13.1")]:
         package = unique(name)
         if package["source"] != REGISTRY or package["version"] != version:
             raise RuntimeError(f"unexpected registry provider: {package['id']}")
