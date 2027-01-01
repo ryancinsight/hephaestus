@@ -11,10 +11,11 @@
 //! Lock discipline: shard mutexes are never held across
 //! `wgpu::Device::create_bind_group` or across dropping evicted/racing/drained entries.
 
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LockResult, Mutex, MutexGuard, OnceLock};
+
+use smallvec::SmallVec;
 
 use super::device::WgpuDevice;
 
@@ -341,6 +342,7 @@ fn create_layout(device: &wgpu::Device, kind: CanonicalLayoutKind) -> wgpu::Bind
 }
 
 struct CacheEntry {
+    key_hash: u64,
     layout: CanonicalLayoutKind,
     len: u8,
     slots: [Option<(wgpu::Buffer, u64)>; MAX_SLOTS],
@@ -348,8 +350,15 @@ struct CacheEntry {
 }
 
 impl CacheEntry {
-    fn matches(&self, layout: CanonicalLayoutKind, key: &[(&wgpu::Buffer, u64)]) -> bool {
-        if self.layout != layout || usize::from(self.len) != key.len() {
+    #[inline]
+    fn matches(
+        &self,
+        key_hash: u64,
+        layout: CanonicalLayoutKind,
+        key: &[(&wgpu::Buffer, u64)],
+    ) -> bool {
+        if self.key_hash != key_hash || self.layout != layout || usize::from(self.len) != key.len()
+        {
             return false;
         }
         for (idx, &(buf, size)) in key.iter().enumerate() {
@@ -375,12 +384,8 @@ struct BindGroupShard {
 
 impl Default for BindGroupShard {
     fn default() -> Self {
-        let mut sets = Vec::with_capacity(SETS_PER_SHARD);
-        for _ in 0..SETS_PER_SHARD {
-            sets.push([const { None }; NUM_WAYS]);
-        }
         Self {
-            sets,
+            sets: Vec::new(),
             cursors: [0; SETS_PER_SHARD],
             ref_bits: [0; SETS_PER_SHARD],
             generation: 0,
@@ -393,6 +398,17 @@ impl Default for BindGroupShard {
 }
 
 impl BindGroupShard {
+    /// Lazily allocate the shard's set table on first insertion so cold devices
+    /// do not pay ~2 MiB up front before any cached bind group is created.
+    fn ensure_sets(&mut self) {
+        if self.sets.is_empty() {
+            let mut sets = Vec::with_capacity(SETS_PER_SHARD);
+            for _ in 0..SETS_PER_SHARD {
+                sets.push([const { None }; NUM_WAYS]);
+            }
+            self.sets = sets;
+        }
+    }
     /// Select a victim way in `set_idx` using 8-way second-chance CLOCK.
     ///
     /// Guaranteed to terminate in at most `NUM_WAYS + 1` (= 9) checks because
@@ -422,12 +438,26 @@ fn hash_to_shard_and_set(h: u64) -> (usize, usize) {
     (shard_idx, set_idx)
 }
 
+#[repr(align(64))]
+struct AlignedBindGroupShard(Mutex<BindGroupShard>);
+
+impl AlignedBindGroupShard {
+    fn new() -> Self {
+        Self(Mutex::new(BindGroupShard::default()))
+    }
+
+    #[inline]
+    fn lock(&self) -> LockResult<MutexGuard<'_, BindGroupShard>> {
+        self.0.lock()
+    }
+}
+
 /// Fixed 8-shard × 128-set × 8-way (8,192-entry) cache of dynamic-uniform
 /// `wgpu::BindGroup`s plus per-device lazily initialized deduplicated
 /// [`CanonicalLayoutKind`] layouts.
 pub(crate) struct BindGroupCache {
     layouts: [OnceLock<wgpu::BindGroupLayout>; CANONICAL_LAYOUT_COUNT],
-    shards: [Mutex<BindGroupShard>; NUM_SHARDS],
+    shards: [AlignedBindGroupShard; NUM_SHARDS],
 }
 
 impl core::fmt::Debug for BindGroupCache {
@@ -448,8 +478,81 @@ impl Default for BindGroupCache {
     }
 }
 
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    const fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z ^= z >> 33;
+        z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        z ^= z >> 33;
+        z = z.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        z ^ (z >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (chunk, rest) = bytes.split_at(8);
+            let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte slice"));
+            self.mix(word);
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (chunk, rest) = bytes.split_at(4);
+            let word = u32::from_ne_bytes(chunk.try_into().expect("4-byte slice"));
+            self.mix(u64::from(word));
+            bytes = rest;
+        }
+        if bytes.len() >= 2 {
+            let (chunk, rest) = bytes.split_at(2);
+            let word = u16::from_ne_bytes(chunk.try_into().expect("2-byte slice"));
+            self.mix(u64::from(word));
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
 fn hash_key(layout: CanonicalLayoutKind, key: &[(&wgpu::Buffer, u64)]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FxHasher::new();
     layout.hash(&mut hasher);
     key.len().hash(&mut hasher);
     for &(buf, size) in key {
@@ -493,7 +596,7 @@ impl BindGroupCache {
     pub(crate) fn new() -> Self {
         Self {
             layouts: [const { OnceLock::new() }; CANONICAL_LAYOUT_COUNT],
-            shards: core::array::from_fn(|_| Mutex::new(BindGroupShard::default())),
+            shards: core::array::from_fn(|_| AlignedBindGroupShard::new()),
         }
     }
 
@@ -526,19 +629,27 @@ impl BindGroupCache {
                 let mut inner = shard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut local = Vec::with_capacity(inner.entries);
-                for set in &mut inner.sets {
-                    for slot in set {
-                        if let Some(entry) = slot.take() {
-                            local.push(entry);
+                inner.generation = inner.generation.wrapping_add(1);
+                if inner.entries == 0 {
+                    if !inner.sets.is_empty() {
+                        inner.cursors = [0; SETS_PER_SHARD];
+                        inner.ref_bits = [0; SETS_PER_SHARD];
+                    }
+                    Vec::new()
+                } else {
+                    let mut local = Vec::with_capacity(inner.entries);
+                    for set in &mut inner.sets {
+                        for slot in set {
+                            if let Some(entry) = slot.take() {
+                                local.push(entry);
+                            }
                         }
                     }
+                    inner.cursors = [0; SETS_PER_SHARD];
+                    inner.ref_bits = [0; SETS_PER_SHARD];
+                    inner.entries = 0;
+                    local
                 }
-                inner.cursors = [0; SETS_PER_SHARD];
-                inner.ref_bits = [0; SETS_PER_SHARD];
-                inner.generation = inner.generation.wrapping_add(1);
-                inner.entries = 0;
-                local
             };
             drop(drained);
         }
@@ -552,7 +663,7 @@ impl BindGroupCache {
         if victims.is_empty() {
             return;
         }
-        let refs: Vec<&wgpu::Buffer> = victims.iter().collect();
+        let refs: SmallVec<[&wgpu::Buffer; 8]> = victims.iter().collect();
         self.evict_buffer_refs(&refs);
     }
 
@@ -568,31 +679,37 @@ impl BindGroupCache {
                 let mut inner = shard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let BindGroupShard {
-                    sets,
-                    ref_bits,
-                    entries,
-                    generation,
-                    ..
-                } = &mut *inner;
-                let mut local = Vec::new();
-                for (set_idx, set) in sets.iter_mut().enumerate() {
-                    for (way, slot) in set.iter_mut().enumerate() {
-                        let matches_victim = slot.as_ref().is_some_and(|entry| {
-                            entry.slots[..usize::from(entry.len)]
-                                .iter()
-                                .flatten()
-                                .any(|(buf, _)| victims.contains(&buf))
-                        });
-                        if matches_victim && let Some(entry) = slot.take() {
-                            ref_bits[set_idx] &= !(1_u8 << way);
-                            *entries = entries.saturating_sub(1);
-                            local.push(entry);
+                inner.generation = inner.generation.wrapping_add(1);
+                if inner.entries == 0 {
+                    Vec::new()
+                } else {
+                    let BindGroupShard {
+                        sets,
+                        ref_bits,
+                        entries,
+                        ..
+                    } = &mut *inner;
+                    let mut local = Vec::new();
+                    for (set_idx, set) in sets.iter_mut().enumerate() {
+                        for (way, slot) in set.iter_mut().enumerate() {
+                            let matches_victim = slot.as_ref().is_some_and(|entry| {
+                                entry.slots[..usize::from(entry.len)]
+                                    .iter()
+                                    .flatten()
+                                    .any(|(buf, _)| victims.contains(&buf))
+                            });
+                            if matches_victim && let Some(entry) = slot.take() {
+                                ref_bits[set_idx] &= !(1_u8 << way);
+                                *entries = entries.saturating_sub(1);
+                                local.push(entry);
+                            }
+                        }
+                        if *entries == 0 {
+                            break;
                         }
                     }
+                    local
                 }
-                *generation = generation.wrapping_add(1);
-                local
             };
             drop(removed);
         }
@@ -621,23 +738,25 @@ impl BindGroupCache {
             key_buf[idx] = (buf, size.map_or(0, NonZeroU64::get));
         }
         let key = &key_buf[..bindings.len()];
-        let (shard_idx, set_idx) = hash_to_shard_and_set(hash_key(canonical, key));
+        let key_hash = hash_key(canonical, key);
+        let (shard_idx, set_idx) = hash_to_shard_and_set(key_hash);
         let shard = &self.shards[shard_idx];
 
         let observed_gen = {
             let mut inner = shard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((way, bg)) =
-                inner.sets[set_idx]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(way, slot)| {
-                        let entry = slot.as_ref()?;
-                        entry
-                            .matches(canonical, key)
-                            .then(|| (way, entry.bind_group.clone()))
-                    })
+            if !inner.sets.is_empty()
+                && let Some((way, bg)) =
+                    inner.sets[set_idx]
+                        .iter()
+                        .enumerate()
+                        .find_map(|(way, slot)| {
+                            let entry = slot.as_ref()?;
+                            entry
+                                .matches(key_hash, canonical, key)
+                                .then(|| (way, entry.bind_group.clone()))
+                        })
             {
                 inner.ref_bits[set_idx] |= 1_u8 << way;
                 inner.hits = inner.hits.saturating_add(1);
@@ -653,6 +772,7 @@ impl BindGroupCache {
             slots[idx] = Some((buf.clone(), size));
         }
         let candidate = CacheEntry {
+            key_hash,
             layout: canonical,
             len: u8::try_from(bindings.len()).expect("invariant: bind group len <= MAX_SLOTS (10)"),
             slots,
@@ -664,10 +784,11 @@ impl BindGroupCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.generation == observed_gen {
+                inner.ensure_sets();
                 let mut existing = None;
                 for (way, entry) in inner.sets[set_idx].iter().enumerate() {
                     if let Some(e) = entry
-                        && e.matches(canonical, key)
+                        && e.matches(key_hash, canonical, key)
                     {
                         existing = Some((way, e.bind_group.clone()));
                         break;
@@ -1145,5 +1266,25 @@ mod tests {
         let after_shared = cache.stats();
         assert_eq!(after_shared.hits, before_shared.hits + 1);
         assert_eq!(after_shared.entries, before_shared.entries);
+    }
+
+    #[test]
+    fn shards_allocate_sets_lazily_and_empty_clear_bumps_generation() {
+        let cache = BindGroupCache::new();
+        for shard in &cache.shards {
+            let guard = shard.lock().expect("lock");
+            assert!(guard.sets.is_empty(), "cold shard must not allocate sets");
+            assert_eq!(guard.entries, 0);
+            assert_eq!(guard.generation, 0);
+        }
+        cache.clear();
+        for shard in &cache.shards {
+            let guard = shard.lock().expect("lock");
+            assert!(
+                guard.sets.is_empty(),
+                "clear on cold shard must stay unallocated"
+            );
+            assert_eq!(guard.generation, 1);
+        }
     }
 }
