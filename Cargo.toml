@@ -79,7 +79,7 @@ leto = { version = "0.58.0", default-features = false, features = ["std", "paral
 themis = { package = "themis-topology", version = "0.11.6", default-features = false, features = ["std"] }
 # Keep the operation layer on the same default Leto source identity as the
 # metadata layer.
-leto-ops = { version = "0.63.2", default-features = false, features = ["std", "mnemosyne-memory", "topology"] }
+leto-ops = { version = "0.63.0", default-features = false, features = ["std", "mnemosyne-memory", "topology"] }
 # Moirai 0.13 moves onto Mnemosyne Memory 0.12, but Leto 0.55 and Hermes SIMD
 # 0.12 (through Leto Ops 0.56) still require Mnemosyne 0.11. Stay on Moirai 0.12
 # until they move, so the graph carries one Mnemosyne Memory.
