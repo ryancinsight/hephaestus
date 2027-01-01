@@ -1,11 +1,12 @@
 """Synthetic negative controls; no actual native/registry/receipt authority."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import unittest
 
 from .inventory import ReviewedListing, parse_listing
-from .trace import AGGREGATE, ISOLATED, MODES, PHASES, parse_inventory, pilot_mode, pilot_isolated
+from .trace import AGGREGATE, ISOLATED, MODES, PHASES, F64_CAPABILITY, parse_inventory, pilot_mode, pilot_isolated
 
 REGISTRATION = (Path(__file__).resolve().parents[2] /
                 "crates/hephaestus-wgpu/tests/contract_case_registry.rs").read_text()
@@ -74,6 +75,8 @@ def fixture(mode):
             lines.append(f"wgpu-contract {j}/{count} begin {name}")
             if default and name == "contract::qr_accumulated_q_matches_host_reference":
                 lines.extend(phases(adapter))
+            if backend == "Metal" and name in F64_CAPABILITY:
+                lines.append(F64_CAPABILITY[name])
             elapsed = 20 if default and name == "contract::qr_accumulated_q_matches_host_reference" else 1
             lines.append(f"wgpu-contract {j}/{count} end {name} elapsed_ms={elapsed} failed=false")
         lines.append(f"[contract summary] {count} cases in 0.75 s; top 10 slowest:")
@@ -91,6 +94,37 @@ class Pilot(unittest.TestCase):
                 result = pilot_mode(raw,encode(listing),mode,REGISTRATION,policy,packages)
                 self.assertEqual(result["case_count"],count)
                 self.assertEqual(result["aggregate_seconds"],1)
+                self.assertEqual(result["raw_trace_sha256"],hashlib.sha256(raw).hexdigest())
+                expected = [name for name in parse_inventory(REGISTRATION,default_features=MODES[mode][1])
+                            if name in F64_CAPABILITY]
+                observations = result["optional_f64_capability"]
+                self.assertEqual(observations["reported_unavailable_cases"], expected if mode.startswith("metal") else [])
+                self.assertEqual(observations["reported_unavailable_count"], 3 if mode.startswith("metal") else 0)
+                self.assertEqual(observations["no_unavailable_notice_cases"], [] if mode.startswith("metal") else expected)
+                self.assertIs(observations["numeric_execution_verified_by_trace"],False)
+
+    def test_optional_f64_notice_scope(self):
+        raw,listing,policy,packages = fixture("metal-default")
+        name, notice = next(iter(F64_CAPABILITY.items()))
+        marker = notice.encode()
+        for invalid in (
+            raw.replace(marker,marker+b"\n"+marker,1),
+            raw.replace(marker,b"skipping WGPU f64 unknown conformance: ShaderF64 unavailable",1),
+            raw.replace(marker,b"",1).replace(b"wgpu-contract device begin",b"wgpu-contract device begin\n"+marker,1),
+        ):
+            with self.assertRaises(ValueError):
+                pilot_mode(invalid,encode(listing),"metal-default",REGISTRATION,policy,packages)
+        # Missing negative evidence changes the observation, not the reported
+        # registered-case completion or any positive numeric claim. Future
+        # independently reviewed capability policy must reject where required.
+        without = raw.replace(marker+b"\n",b"",1)
+        both = pilot_mode(without,encode(listing),"metal-default",REGISTRATION,policy,packages)
+        observations = both["optional_f64_capability"]
+        self.assertEqual(both["case_count"],241)
+        self.assertEqual(observations["reported_unavailable_count"],2)
+        self.assertEqual(observations["no_unavailable_notice_cases"],[name])
+        self.assertIs(observations["numeric_execution_verified_by_trace"],False)
+        self.assertEqual(both["raw_trace_sha256"],hashlib.sha256(without).hexdigest())
 
     def test_trace_mutations(self):
         raw, listing, policy, packages = fixture("wgpu-default")

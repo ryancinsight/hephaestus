@@ -91,6 +91,37 @@ identity, its reported duration within print precision, and summary count.
 Unknown status, retry, abort or trailing events fail closed. The three
 source-owned optional-F64 capability notices are accepted only inside their
 respective cases; this does not turn a mandatory-adapter skip into a pass.
+The observation output enumerates names and count of reported unavailable
+cases separately from completed control-flow cases and explicitly marks
+numeric execution unverified by this trace, even if no notice is present.
+
+### Optional F64 scope (not a capability admission policy)
+
+Both actual Metal modes report all three registered
+`*_contract_f64` cases in
+`dense_vector_contracts::wgpu_satisfies_the_dense_vector_contract_f64`,
+`dot_contracts::wgpu_satisfies_the_dot_contract_f64`, and
+`retained_reduction_contracts::wgpu_satisfies_the_retained_reduction_contract_f64`
+as unavailable. Vulkan reports none. That means Metal's 192/241 registered
+case closures include three explicit optional capability returns (not numeric
+F64 executions); it does not prove every other case executed numerics.
+Vulkan's zero notices do not prove any of these three numerically executed
+either: the exact source helpers use `.ok()?` on fallible acquisition before
+the ShaderF64 check, allowing a silent return on acquisition error. Each F64
+helper acquires its own optional-feature device; the mandatory aggregate
+adapter observation is not sufficient proof of that per-case device.
+
+Independent review of the prospective policy must explicitly recognize only
+these three named optional notices, their source-owned capability scope,
+and the actual per-mode native device/feature evidence; do not permit an
+unrelated test skip, a mandatory device skip, or an acquisition error as
+an optional capability outcome. Require dedicated per-case typed acquisition
+success/feature-unavailable/error markers and a positive numeric completion
+witness before claiming F64 execution or using such a capability decision
+for a production receipt. If no notice is present, keep the named scope
+unconfirmed rather than inferring success. The historical Metal3/Vulkan0
+observation is not a hardcoded rule for future hardware or a gate to admit
+production. No additional native run or admission is performed here.
 Require actual process success and full exact source/lock/binary validation
 before and after each mode; parser success is no substitute for that.
 

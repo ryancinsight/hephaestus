@@ -129,11 +129,23 @@ def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: boo
     check(len(top) == 10 and all(h is not None and h[2] in expected for h in top)
           and len({h[2] for h in top}) == 10, "invalid exact owner top-10 diagnostic")
     # Top-10 values are display-only; they do not establish measured duration.
+    # These three optional tests can return silently on a failed acquisition
+    # (.ok()?) so absence of a notice does NOT prove numerical F64 execution.
+    # Keep the actual observed negative capability path separate from the
+    # completed registered-case count. No capability admission policy here.
+    unavailable = [name for name in expected if name in notices]
+    no_notice = [name for name in expected if name in F64_CAPABILITY and name not in notices]
     return {
         "backend": backend, "adapter": adapter_fields, "case_count": len(expected),
         "trace_sha256": hashlib.sha256(raw).hexdigest(),
         "inventory_sha256": hashlib.sha256("\n".join(expected).encode()).hexdigest(),
         "qr_phases_ms": phases,
+        "optional_f64_capability": {
+            "reported_unavailable_cases": unavailable,
+            "reported_unavailable_count": len(unavailable),
+            "no_unavailable_notice_cases": no_notice,
+            "numeric_execution_verified_by_trace": False,
+        },
     }
 
 
