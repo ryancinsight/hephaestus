@@ -5,8 +5,9 @@
 ## SPIR-V scratch [patch]
 
 - [patch] #732 migrates the workspace tables and bounds verification.
-  Check hosted and package receipts. Track deep control-stack spill in #733
-  and allocator selection in [Mnemosyne #471](https://github.com/ryancinsight/Mnemosyne/issues/471).
+  Check hosted and package receipts.
+- [patch] #733 reuses deep control storage. Verify release consumption and
+  track allocator selection in [Mnemosyne #471](https://github.com/ryancinsight/Mnemosyne/issues/471).
 
 <a id="hephaestus-stable-qualification"></a>
 ## HEPHAESTUS-STABLE-QUALIFICATION — hephaestus stable-release qualification [patch] — todo

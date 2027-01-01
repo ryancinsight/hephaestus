@@ -180,6 +180,7 @@ pub struct EmitWorkspace {
     pub(crate) spv_local_vars: Rows<2>,
     pub(crate) spv_val_ids: AlignedVec<u32>,
     pub(crate) spv_field_ty_ids: AlignedVec<u32>,
+    pub(crate) spv_control: Rows<5>,
     pub(crate) spv_defined_ids: Definitions,
 }
 
@@ -225,6 +226,7 @@ impl EmitWorkspace {
             spv_local_vars: Rows::new(),
             spv_val_ids: AlignedVec::dangling(),
             spv_field_ty_ids: AlignedVec::dangling(),
+            spv_control: Rows::new(),
             spv_defined_ids: Definitions::new(),
         }
     }
@@ -257,6 +259,7 @@ impl EmitWorkspace {
             spv_local_vars: Rows::with_capacity(8),
             spv_val_ids: AlignedVec::with_capacity(64),
             spv_field_ty_ids: AlignedVec::with_capacity(16),
+            spv_control: Rows::new(),
             spv_defined_ids: Definitions::new(),
         }
     }
@@ -288,6 +291,7 @@ impl EmitWorkspace {
         self.spv_local_vars.clear();
         self.spv_val_ids.clear();
         self.spv_field_ty_ids.clear();
+        self.spv_control.clear();
         self.spv_defined_ids.clear();
     }
 

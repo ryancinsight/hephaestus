@@ -1,5 +1,10 @@
 # Hephaestus release checklist
 
+## IR 0.2.2 [patch]
+
+- [x] [patch] Verify nested break targets, recovery, binary identity and warm allocation counts (#733).
+- [ ] [patch] Verify hosted checks and published IR consumption after the provider release.
+
 ## IR 0.2.1 [patch]
 
 - [x] [patch] Compare fresh and reused emission, typed constant identity,
