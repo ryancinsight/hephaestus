@@ -805,7 +805,12 @@ impl WgpuDevice {
     }
 
     fn take_flush_payload(&self, state: &mut BatchInner) -> Option<BatchFlushPayload> {
-        state.encoder.as_ref()?;
+        if state.encoder.is_none() {
+            // Re-sync `has_encoder` in case a prior batched `encode` closure
+            // unwound after taking `state.encoder`.
+            self.batch_state.has_encoder.store(false, Ordering::Release);
+            return None;
+        }
         drop(state.compute_pass.take());
         let encoder = state.encoder.take()?;
         self.batch_state.has_encoder.store(false, Ordering::Release);
@@ -1257,5 +1262,78 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn flush_batch_resets_has_encoder_after_encode_panic() {
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-batch-panic-has-encoder-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let guard = device.begin_batch();
+        // Record one no-op pass so `state.encoder` is populated and `has_encoder` becomes `true`.
+        device
+            .submit_pass_or_batch_retained("seed-pass", [], |_| {})
+            .expect("seed batched pass must succeed");
+        assert!(
+            device.batch_state.has_encoder.load(Ordering::Acquire),
+            "seeded batched pass must set has_encoder"
+        );
+
+        // Simulate an `encode` closure panicking after `state.encoder.take()` in a batched op.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = device.submit_pass_or_batch_retained("panicking-pass", [], |_| {
+                panic!("simulated encode unwind");
+            });
+        }));
+        assert!(panicked.is_err(), "simulated panic must unwind");
+
+        // Ending/flushing the batch must reset `has_encoder` back to `false` so
+        // subsequent `flush_batch()` calls return on the lock-free fast path.
+        guard.finish().expect("end_batch after unwind must succeed");
+        assert_eq!(device.batch_state.active_depth.load(Ordering::Acquire), 0);
+        assert!(
+            !device.batch_state.has_encoder.load(Ordering::Acquire),
+            "has_encoder must not remain permanently stuck true after an encode unwind"
+        );
+    }
+
+    #[test]
+    fn concurrent_batch_and_unbatched_dispatches_keep_mirrors_consistent() {
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-batch-concurrent-mirrors-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let dev = device.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..32 {
+                        if (tid + iter) % 2 == 0 {
+                            let guard = dev.begin_batch();
+                            dev.submit_pass_or_batch_retained("concurrent-batched", [], |_| {})
+                                .expect("batched pass");
+                            if iter % 4 == 0 {
+                                dev.flush_batch().expect("mid-batch flush");
+                            }
+                            guard.finish().expect("end_batch");
+                        } else {
+                            dev.submit_pass_or_batch_retained("concurrent-unbatched", [], |_| {})
+                                .expect("unbatched pass");
+                            dev.flush_batch().expect("idle flush");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("worker thread must not panic");
+        }
+        assert_eq!(device.batch_state.active_depth.load(Ordering::Acquire), 0);
+        assert!(!device.batch_state.has_encoder.load(Ordering::Acquire));
     }
 }
