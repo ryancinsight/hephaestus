@@ -83,41 +83,12 @@ impl<K: GroupedKernelSource<Wgsl>> WgpuBoundGroupedDispatch<K> {
     /// WGPU.
     pub fn update_params(&mut self, device: &WgpuDevice, params: &K::Params) -> Result<()> {
         validate_device_owner(&self.owner, device, "bound grouped dispatch")?;
-        let out_of_memory = device
-            .inner()
-            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = device.inner().push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = device
-            .inner()
-            .push_error_scope(wgpu::ErrorFilter::Validation);
-        device
-            .queue()
-            .write_buffer(&self.parameters, 0, eunomia::layout::bytes_of(params));
-        let validation_error = moirai_executor::block_on(validation.pop());
-        let internal_error = moirai_executor::block_on(internal.pop());
-        let out_of_memory_error = moirai_executor::block_on(out_of_memory.pop());
-        if let Some(error) = out_of_memory_error {
-            return Err(HephaestusError::AllocationFailed {
-                message: format!("{} retained parameter update failed: {error}", self.label),
-            });
-        }
-        if let Some(error) = internal_error {
-            return Err(HephaestusError::DispatchFailed {
-                message: format!(
-                    "{} retained parameter update failed internally: {error}",
-                    self.label
-                ),
-            });
-        }
-        if let Some(error) = validation_error {
-            return Err(HephaestusError::DispatchFailed {
-                message: format!(
-                    "{} retained parameter update failed validation: {error}",
-                    self.label
-                ),
-            });
-        }
-        Ok(())
+        device.scoped_operation(self.label, || {
+            device
+                .queue()
+                .write_buffer(&self.parameters, 0, eunomia::layout::bytes_of(params));
+            Ok(())
+        })
     }
 }
 
@@ -152,48 +123,19 @@ impl WgpuDevice {
                 ),
             });
         }
-        let out_of_memory = self
-            .inner()
-            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = self.inner().push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = self.inner().push_error_scope(wgpu::ErrorFilter::Validation);
-        let parameters = self.inner().create_buffer(&wgpu::BufferDescriptor {
-            label: Some(K::LABEL),
-            size: parameter_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue()
-            .write_buffer(&parameters, 0, eunomia::layout::bytes_of(params));
-        let bind_groups = build_grouped_bind_groups(self.inner(), prepared, bindings, &parameters);
-        let validation_error = moirai_executor::block_on(validation.pop());
-        let internal_error = moirai_executor::block_on(internal.pop());
-        let out_of_memory_error = moirai_executor::block_on(out_of_memory.pop());
-        if let Some(error) = out_of_memory_error {
-            return Err(HephaestusError::AllocationFailed {
-                message: format!(
-                    "{} retained binding allocation failed: {error}",
-                    prepared.label
-                ),
+        let (parameters, bind_groups) = self.scoped_operation(prepared.label, || {
+            let parameters = self.inner().create_buffer(&wgpu::BufferDescriptor {
+                label: Some(K::LABEL),
+                size: parameter_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
-        }
-        if let Some(error) = internal_error {
-            return Err(HephaestusError::DispatchFailed {
-                message: format!(
-                    "{} retained binding failed internally: {error}",
-                    prepared.label
-                ),
-            });
-        }
-        if let Some(error) = validation_error {
-            return Err(HephaestusError::DispatchFailed {
-                message: format!(
-                    "{} retained binding validation failed: {error}",
-                    prepared.label
-                ),
-            });
-        }
-        let bind_groups = bind_groups?;
+            self.queue()
+                .write_buffer(&parameters, 0, eunomia::layout::bytes_of(params));
+            let bind_groups =
+                build_grouped_bind_groups(self.inner(), prepared, bindings, &parameters)?;
+            Ok((parameters, bind_groups))
+        })?;
         Ok(WgpuBoundGroupedDispatch {
             pipeline: prepared.pipeline.clone(),
             bind_groups,

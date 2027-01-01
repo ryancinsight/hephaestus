@@ -4,9 +4,8 @@ use hephaestus_core::{
     DeviceLimits, DevicePreference, HephaestusError, Result,
 };
 
-use crate::application::pipeline::PipelineKey;
+use crate::application::pipeline::{BoundedCudaFusionCache, PipelineKey};
 use crate::infrastructure::buffer::CudaBuffer;
-use hephaestus_core::FusionPipelineKey;
 
 /// Stub CUDA device for builds without the `cuda` feature.
 ///
@@ -29,8 +28,7 @@ pub struct CudaDevice {
         dead_code,
         reason = "stub never constructed; fields keep the contract shape"
     )]
-    pub(crate) fusion_pipeline_cache:
-        std::sync::Arc<moirai_sync::sync::ConcurrentHashMap<FusionPipelineKey, ()>>,
+    pub(crate) fusion_pipeline_cache: std::sync::Arc<BoundedCudaFusionCache<()>>,
     #[expect(
         dead_code,
         reason = "stub never constructed; fields keep the contract shape"

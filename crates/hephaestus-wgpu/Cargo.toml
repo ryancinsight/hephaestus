@@ -36,6 +36,7 @@ leto-ops = { workspace = true, optional = true }
 themis = { workspace = true }
 moirai-executor = { workspace = true }
 moirai-sync = { workspace = true }
+mnemosyne-arena = { workspace = true }
 wgpu = { workspace = true }
 naga = { workspace = true, optional = true }
 smallvec = { workspace = true }

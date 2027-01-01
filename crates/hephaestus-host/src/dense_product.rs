@@ -19,7 +19,9 @@ use hephaestus_core::{
 use leto::{Array2, ArrayView, ArrayViewMut};
 use leto_ops::Scalar;
 
-use crate::operands::{require_disjoint_output, upload_array, with_matrix_view, with_operands};
+use crate::operands::{
+    require_disjoint_output, upload_array_owned, with_matrix_view, with_operands,
+};
 use crate::{HostBuffer, HostDevice, map_leto_error};
 
 /// Dense linear-algebra operations for the host reference device.
@@ -104,12 +106,12 @@ where
 impl DenseCompositionOps<HostDevice> for HostDenseProductOps {
     fn matpow(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         matrix: StridedView<'_, HostBuffer<f32>, 2>,
         exponent: u32,
     ) -> Result<HostBuffer<f32>> {
         let output = with_matrix_view(&matrix, |view| leto_ops::matpow(&view, exponent))?;
-        upload_array(device, &output)
+        Ok(upload_array_owned(output))
     }
 
     fn det(
@@ -151,7 +153,7 @@ impl DenseMatrixFunctionOps<HostDevice> for HostDenseProductOps {
             return device.alloc_zeroed(0);
         }
         let output = with_matrix_view(&matrix, |view| leto_ops::matexp(&view))?;
-        upload_array(device, &output)
+        Ok(upload_array_owned(output))
     }
 
     fn pinv(
@@ -164,6 +166,6 @@ impl DenseMatrixFunctionOps<HostDevice> for HostDenseProductOps {
             return device.alloc_zeroed(0);
         }
         let output = with_matrix_view(&matrix, |view| leto_ops::pinv(&view))?;
-        upload_array(device, &output)
+        Ok(upload_array_owned(output))
     }
 }

@@ -91,67 +91,76 @@ fn forward_arithmetic_status(
 ) -> u32 {
     let nonfinite_code = AttentionSemanticStatus::NonFiniteWeightsArithmetic.code();
     let contiguous_qk = query.as_slice().zip(key.as_slice());
-    // Reuse one scratch buffer across all `(batch, query_index)` lanes so pass 2
-    // consumes the exact kept scores computed in pass 1 without recomputing the
-    // O(key_feature) dot products.
-    let mut kept_scores = Vec::with_capacity(plan.key_sequence);
-    for batch in 0..plan.batch {
-        for query_index in 0..plan.query_sequence {
-            let mut maximum = f32::MIN;
-            kept_scores.clear();
-            let q_row = contiguous_qk.map(|(q_slice, _)| {
-                contiguous_row3(
-                    q_slice,
-                    plan.query_sequence,
-                    plan.key_feature,
-                    batch,
-                    query_index,
-                )
-            });
-            for key_index in 0..plan.key_sequence {
-                if !is_kept(grouped, causal, batch, query_index, key_index) {
-                    continue;
-                }
-                let (score, nonfinite) =
-                    if let (Some(q_row), Some((_, k_slice))) = (q_row, contiguous_qk) {
-                        let k_row = contiguous_row3(
-                            k_slice,
-                            plan.key_sequence,
+    // Reuse one thread-local scratch buffer across all `(batch, query_index)`
+    // lanes so pass 2 consumes the exact kept scores computed in pass 1 without
+    // per-call heap allocations or recomputing the O(key_feature) dot products.
+    thread_local! {
+        static SCORE_POOL: mnemosyne_arena::ScratchPool<f32> =
+            const { mnemosyne_arena::ScratchPool::new() };
+    }
+    SCORE_POOL.with(|pool| {
+        pool.with_scratch(plan.key_sequence, |scratch| {
+            let kept_scores = &mut scratch[..plan.key_sequence];
+            for batch in 0..plan.batch {
+                for query_index in 0..plan.query_sequence {
+                    let mut maximum = f32::MIN;
+                    let mut kept_len = 0usize;
+                    let q_row = contiguous_qk.map(|(q_slice, _)| {
+                        contiguous_row3(
+                            q_slice,
+                            plan.query_sequence,
                             plan.key_feature,
-                            batch,
-                            key_index,
-                        );
-                        attention_score_slices(q_row, k_row, scale)
-                    } else {
-                        attention_score(
-                            query,
-                            key,
                             batch,
                             query_index,
-                            key_index,
-                            plan.key_feature,
-                            scale,
                         )
-                    };
-                if nonfinite {
-                    return nonfinite_code;
+                    });
+                    for key_index in 0..plan.key_sequence {
+                        if !is_kept(grouped, causal, batch, query_index, key_index) {
+                            continue;
+                        }
+                        let (score, nonfinite) =
+                            if let (Some(q_row), Some((_, k_slice))) = (q_row, contiguous_qk) {
+                                let k_row = contiguous_row3(
+                                    k_slice,
+                                    plan.key_sequence,
+                                    plan.key_feature,
+                                    batch,
+                                    key_index,
+                                );
+                                attention_score_slices(q_row, k_row, scale)
+                            } else {
+                                attention_score(
+                                    query,
+                                    key,
+                                    batch,
+                                    query_index,
+                                    key_index,
+                                    plan.key_feature,
+                                    scale,
+                                )
+                            };
+                        if nonfinite {
+                            return nonfinite_code;
+                        }
+                        if score > maximum {
+                            maximum = score;
+                        }
+                        kept_scores[kept_len] = score;
+                        kept_len += 1;
+                    }
+                    if kept_len == 0 {
+                        continue;
+                    }
+                    let mut denominator = 0.0_f32;
+                    for &score in &kept_scores[..kept_len] {
+                        denominator += (score - maximum).exp();
+                        if !denominator.is_finite() {
+                            return nonfinite_code;
+                        }
+                    }
                 }
-                if score > maximum {
-                    maximum = score;
-                }
-                kept_scores.push(score);
             }
-            if kept_scores.is_empty() {
-                continue;
-            }
-            let mut denominator = 0.0_f32;
-            for &score in &kept_scores {
-                denominator += (score - maximum).exp();
-                if !denominator.is_finite() {
-                    return nonfinite_code;
-                }
-            }
-        }
-    }
-    u32::MAX
+            u32::MAX
+        })
+    })
 }

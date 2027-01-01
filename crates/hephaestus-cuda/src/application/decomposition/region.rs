@@ -87,7 +87,11 @@ pub(crate) fn download_matrix_region_compact(
     // SAFETY: the entire compact allocation is written by the rectangular
     // transfer and synchronized before any slice reference or host read exists.
     let mut compact = unsafe {
-        PinnedHostBuffer::<f32>::uninitialized(device.cuda_context().clone(), extent.compact_len)?
+        PinnedHostBuffer::<f32>::allocate_pooled(
+            device.cuda_context().clone(),
+            &device.pinned_pool,
+            extent.compact_len,
+        )?
     };
     let copy = CopyRegion::new(
         Endpoint::device(extent.pointer, extent.pitch),

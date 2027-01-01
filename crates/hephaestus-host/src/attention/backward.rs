@@ -134,14 +134,15 @@ fn backward_probability_status(weights: &ArrayView<'_, f32, 3>, plan: AttentionP
 /// store-once algorithm rather than the shader's per-invocation
 /// recomputation: both perform the identical per-feature summation, so their
 /// results agree bit for bit.
-fn score_gradient_workspace(
+fn score_gradient_workspace_into(
     grad_output: &ArrayView<'_, f32, 3>,
     value: &ArrayView<'_, f32, 3>,
     weights: &ArrayView<'_, f32, 3>,
     plan: AttentionPlan,
-) -> (Vec<f32>, u32) {
+    workspace: &mut [f32],
+) -> u32 {
     let mut status = u32::MAX;
-    let mut workspace = vec![0.0_f32; plan.score_elements];
+    workspace.fill(0.0_f32);
     let contiguous_gv = grad_output.as_slice().zip(value.as_slice());
     let weights_slice = weights.as_slice();
     for batch in 0..plan.batch {
@@ -216,7 +217,7 @@ fn score_gradient_workspace(
             }
         }
     }
-    (workspace, status)
+    status
 }
 
 /// Recompute `hephaestus-wgpu`'s `backward_gradient_preflight_shader` for the
@@ -372,39 +373,41 @@ pub(super) fn backward_preflight_status(
     let mut status = u32::MAX;
 
     let needs_score = gradients.query.is_some() || gradients.key.is_some();
-    let workspace =
-        needs_score.then(|| score_gradient_workspace(grad_output, value, weights, plan));
-    if let Some((_, workspace_status)) = &workspace {
-        status = status.min(*workspace_status);
-    }
+    if needs_score {
+        thread_local! {
+            static SCORE_GRAD_POOL: mnemosyne_arena::ScratchPool<f32> =
+                const { mnemosyne_arena::ScratchPool::new() };
+        }
+        SCORE_GRAD_POOL.with(|pool| {
+            pool.with_scratch(plan.score_elements, |scratch| {
+                let workspace = &mut scratch[..plan.score_elements];
+                let workspace_status =
+                    score_gradient_workspace_into(grad_output, value, weights, plan, workspace);
+                status = status.min(workspace_status);
 
-    if let (Some(target), Some(cells)) = (gradients.query, query_grad_cells) {
-        let workspace = &workspace
-            .as_ref()
-            .expect("invariant: query gradient preparation computed the score workspace")
-            .0;
-        status = status.min(query_gradient_status(
-            key,
-            workspace,
-            cells,
-            target.layout,
-            plan,
-            scale,
-        )?);
-    }
-    if let (Some(target), Some(cells)) = (gradients.key, key_grad_cells) {
-        let workspace = &workspace
-            .as_ref()
-            .expect("invariant: key gradient preparation computed the score workspace")
-            .0;
-        status = status.min(key_gradient_status(
-            query,
-            workspace,
-            cells,
-            target.layout,
-            plan,
-            scale,
-        )?);
+                if let (Some(target), Some(cells)) = (gradients.query, query_grad_cells) {
+                    status = status.min(query_gradient_status(
+                        key,
+                        workspace,
+                        cells,
+                        target.layout,
+                        plan,
+                        scale,
+                    )?);
+                }
+                if let (Some(target), Some(cells)) = (gradients.key, key_grad_cells) {
+                    status = status.min(key_gradient_status(
+                        query,
+                        workspace,
+                        cells,
+                        target.layout,
+                        plan,
+                        scale,
+                    )?);
+                }
+                Ok::<(), hephaestus_core::HephaestusError>(())
+            })
+        })?;
     }
     if let (Some(target), Some(cells)) = (gradients.value, value_grad_cells) {
         status = status.min(value_gradient_status(

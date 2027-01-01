@@ -1025,81 +1025,89 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
     let mut q_buf = q_out.write();
     let mut k_buf = k_cache.write();
     let mut v_buf = v_cache.write();
-    let mut head_tmp = vec![0.0_f64; cfg.d_head];
-
-    for b in 0..cfg.batch {
-        for s in 0..cfg.seq_len {
-            let tok_base = (b * cfg.seq_len + s) * total_heads * cfg.d_head;
-            let rope_row = (cfg.pos_offset + s) * half;
-
-            // Q heads
-            for h in 0..cfg.n_q {
-                let src = tok_base + h * cfg.d_head;
-                let mut sum_sq = 0.0_f64;
-                for d in 0..cfg.d_head {
-                    let v = f64::from(qkv_s[src + d].to_f32_val());
-                    head_tmp[d] = v;
-                    sum_sq += v * v;
-                }
-                if cfg.apply_qk_norm {
-                    let scale = 1.0_f64 / (sum_sq * inv_d + f64::from(cfg.eps)).sqrt();
-                    for d in 0..cfg.d_head {
-                        head_tmp[d] *= scale * f64::from(qw_s[d].to_f32_val());
-                    }
-                }
-                let dst = ((b * cfg.n_q + h) * cfg.seq_len + s) * cfg.d_head;
-                for d in 0..half {
-                    let x0 = head_tmp[d];
-                    let x1 = head_tmp[d + half];
-                    let c = f64::from(cos_s[rope_row + d].to_f32_val());
-                    let sn = f64::from(sin_s[rope_row + d].to_f32_val());
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        q_buf[dst + d] = T::from_f32_val((x0 * c - x1 * sn) as f32);
-                        q_buf[dst + d + half] = T::from_f32_val((x1 * c + x0 * sn) as f32);
-                    }
-                }
-            }
-
-            // K heads
-            for h in 0..cfg.n_kv {
-                let src = tok_base + (cfg.n_q + h) * cfg.d_head;
-                let mut sum_sq = 0.0_f64;
-                for d in 0..cfg.d_head {
-                    let v = f64::from(qkv_s[src + d].to_f32_val());
-                    head_tmp[d] = v;
-                    sum_sq += v * v;
-                }
-                if cfg.apply_qk_norm {
-                    let scale = 1.0_f64 / (sum_sq * inv_d + f64::from(cfg.eps)).sqrt();
-                    for d in 0..cfg.d_head {
-                        head_tmp[d] *= scale * f64::from(kw_s[d].to_f32_val());
-                    }
-                }
-                let dst =
-                    ((b * cfg.n_kv + h) * cfg.kv_stride + (cfg.kv_write_offset + s)) * cfg.d_head;
-                for d in 0..half {
-                    let x0 = head_tmp[d];
-                    let x1 = head_tmp[d + half];
-                    let c = f64::from(cos_s[rope_row + d].to_f32_val());
-                    let sn = f64::from(sin_s[rope_row + d].to_f32_val());
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        k_buf[dst + d] = T::from_f32_val((x0 * c - x1 * sn) as f32);
-                        k_buf[dst + d + half] = T::from_f32_val((x1 * c + x0 * sn) as f32);
-                    }
-                }
-            }
-
-            // V heads
-            for h in 0..cfg.n_kv {
-                let src = tok_base + (cfg.n_q + cfg.n_kv + h) * cfg.d_head;
-                let dst =
-                    ((b * cfg.n_kv + h) * cfg.kv_stride + (cfg.kv_write_offset + s)) * cfg.d_head;
-                v_buf[dst..dst + cfg.d_head].copy_from_slice(&qkv_s[src..src + cfg.d_head]);
-            }
-        }
+    thread_local! {
+        static HEAD_TMP_POOL: mnemosyne_arena::ScratchPool<f64> =
+            const { mnemosyne_arena::ScratchPool::new() };
     }
+    HEAD_TMP_POOL.with(|pool| {
+        pool.with_scratch(cfg.d_head, |head_scratch| {
+            let head_tmp = &mut head_scratch[..cfg.d_head];
+
+            for b in 0..cfg.batch {
+                for s in 0..cfg.seq_len {
+                    let tok_base = (b * cfg.seq_len + s) * total_heads * cfg.d_head;
+                    let rope_row = (cfg.pos_offset + s) * half;
+
+                    // Q heads
+                    for h in 0..cfg.n_q {
+                        let src = tok_base + h * cfg.d_head;
+                        let mut sum_sq = 0.0_f64;
+                        for d in 0..cfg.d_head {
+                            let v = f64::from(qkv_s[src + d].to_f32_val());
+                            head_tmp[d] = v;
+                            sum_sq += v * v;
+                        }
+                        if cfg.apply_qk_norm {
+                            let scale = 1.0_f64 / (sum_sq * inv_d + f64::from(cfg.eps)).sqrt();
+                            for d in 0..cfg.d_head {
+                                head_tmp[d] *= scale * f64::from(qw_s[d].to_f32_val());
+                            }
+                        }
+                        let dst = ((b * cfg.n_q + h) * cfg.seq_len + s) * cfg.d_head;
+                        for d in 0..half {
+                            let x0 = head_tmp[d];
+                            let x1 = head_tmp[d + half];
+                            let c = f64::from(cos_s[rope_row + d].to_f32_val());
+                            let sn = f64::from(sin_s[rope_row + d].to_f32_val());
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                q_buf[dst + d] = T::from_f32_val((x0 * c - x1 * sn) as f32);
+                                q_buf[dst + d + half] = T::from_f32_val((x1 * c + x0 * sn) as f32);
+                            }
+                        }
+                    }
+
+                    // K heads
+                    for h in 0..cfg.n_kv {
+                        let src = tok_base + (cfg.n_q + h) * cfg.d_head;
+                        let mut sum_sq = 0.0_f64;
+                        for d in 0..cfg.d_head {
+                            let v = f64::from(qkv_s[src + d].to_f32_val());
+                            head_tmp[d] = v;
+                            sum_sq += v * v;
+                        }
+                        if cfg.apply_qk_norm {
+                            let scale = 1.0_f64 / (sum_sq * inv_d + f64::from(cfg.eps)).sqrt();
+                            for d in 0..cfg.d_head {
+                                head_tmp[d] *= scale * f64::from(kw_s[d].to_f32_val());
+                            }
+                        }
+                        let dst = ((b * cfg.n_kv + h) * cfg.kv_stride + (cfg.kv_write_offset + s))
+                            * cfg.d_head;
+                        for d in 0..half {
+                            let x0 = head_tmp[d];
+                            let x1 = head_tmp[d + half];
+                            let c = f64::from(cos_s[rope_row + d].to_f32_val());
+                            let sn = f64::from(sin_s[rope_row + d].to_f32_val());
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                k_buf[dst + d] = T::from_f32_val((x0 * c - x1 * sn) as f32);
+                                k_buf[dst + d + half] = T::from_f32_val((x1 * c + x0 * sn) as f32);
+                            }
+                        }
+                    }
+
+                    // V heads
+                    for h in 0..cfg.n_kv {
+                        let src = tok_base + (cfg.n_q + cfg.n_kv + h) * cfg.d_head;
+                        let dst = ((b * cfg.n_kv + h) * cfg.kv_stride + (cfg.kv_write_offset + s))
+                            * cfg.d_head;
+                        v_buf[dst..dst + cfg.d_head].copy_from_slice(&qkv_s[src..src + cfg.d_head]);
+                    }
+                }
+            }
+        });
+    });
 
     Ok(())
 }

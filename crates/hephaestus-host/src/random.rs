@@ -6,7 +6,7 @@
 //! oracle is the same computation.
 
 use eunomia::Pod;
-use hephaestus_core::{ComputeDevice, RandomInitOps, Result};
+use hephaestus_core::{RandomInitOps, Result};
 use leto_ops::RealScalar;
 
 use crate::{HostBuffer, HostDevice, map_leto_error};
@@ -21,7 +21,7 @@ where
 {
     fn uniform_with_seed<const N: usize>(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         shape: [usize; N],
         low: T,
         high: T,
@@ -29,12 +29,12 @@ where
     ) -> Result<HostBuffer<T>> {
         let samples =
             leto_ops::uniform_with_seed(shape, low, high, seed).map_err(map_leto_error)?;
-        device.upload(leto::Storage::as_slice(samples.storage()))
+        Ok(crate::operands::upload_array_owned(samples))
     }
 
     fn normal_with_seed<const N: usize>(
         &self,
-        device: &HostDevice,
+        _device: &HostDevice,
         shape: [usize; N],
         mean: T,
         std_dev: T,
@@ -42,6 +42,6 @@ where
     ) -> Result<HostBuffer<T>> {
         let samples =
             leto_ops::normal_with_seed(shape, mean, std_dev, seed).map_err(map_leto_error)?;
-        device.upload(leto::Storage::as_slice(samples.storage()))
+        Ok(crate::operands::upload_array_owned(samples))
     }
 }

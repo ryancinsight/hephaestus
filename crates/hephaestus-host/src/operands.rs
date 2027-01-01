@@ -8,7 +8,8 @@ use std::sync::RwLockReadGuard;
 
 use eunomia::Pod;
 use hephaestus_core::{ComputeDevice, HephaestusError, Result, StridedView};
-use leto::{Array2, ArrayView};
+use leto::{Array, Array2, ArrayView, VecStorage};
+use smallvec::SmallVec;
 
 use crate::{HostBuffer, HostDevice, map_leto_error};
 
@@ -66,8 +67,9 @@ pub(crate) fn with_operand_reads<T, R>(
     buffers: &[&HostBuffer<T>],
     body: impl FnOnce(&[&[T]]) -> R,
 ) -> R {
-    let mut guards: Vec<RwLockReadGuard<'_, Vec<T>>> = Vec::with_capacity(buffers.len());
-    let mut owners: Vec<usize> = Vec::with_capacity(buffers.len());
+    let mut guards: SmallVec<[RwLockReadGuard<'_, Vec<T>>; 8]> =
+        SmallVec::with_capacity(buffers.len());
+    let mut owners: SmallVec<[usize; 8]> = SmallVec::with_capacity(buffers.len());
     for (index, buffer) in buffers.iter().enumerate() {
         let owner = buffers[..index]
             .iter()
@@ -81,7 +83,7 @@ pub(crate) fn with_operand_reads<T, R>(
             );
         owners.push(owner);
     }
-    let slices: Vec<&[T]> = owners
+    let slices: SmallVec<[&[T]; 8]> = owners
         .iter()
         .map(|&owner| guards[owner].as_slice())
         .collect();
@@ -107,4 +109,11 @@ pub(crate) fn upload_array<T: Pod>(
     array: &Array2<T>,
 ) -> Result<HostBuffer<T>> {
     device.upload(leto::Storage::as_slice(array.storage()))
+}
+
+/// Move an owned Leto array into a host buffer without copying its storage.
+pub(crate) fn upload_array_owned<T: Pod, const N: usize>(
+    array: Array<T, VecStorage<T>, N>,
+) -> HostBuffer<T> {
+    HostBuffer::from_vec(array.into_vec())
 }

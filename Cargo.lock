@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.52.0"
+version = "0.52.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.51.2"
+version = "0.51.3"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -621,6 +621,8 @@ dependencies = [
  "hephaestus-core",
  "leto",
  "leto-ops",
+ "mnemosyne-arena 0.13.0",
+ "smallvec",
  "themis-topology",
 ]
 
@@ -668,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.52.0"
+version = "0.52.1"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -677,6 +679,7 @@ dependencies = [
  "leto",
  "leto-ops",
  "libloading 0.9.1",
+ "moirai-sync",
  "smallvec",
  "themis-topology",
  "tracing",
@@ -696,6 +699,7 @@ dependencies = [
  "leto",
  "leto-ops",
  "loom",
+ "mnemosyne-arena 0.13.0",
  "moirai-executor",
  "moirai-sync",
  "naga",

@@ -208,40 +208,44 @@ fn compile_pipeline_with_layout(
     bind_group_layout: Option<&wgpu::BindGroupLayout>,
     source: impl FnOnce() -> String,
 ) -> Result<wgpu::ComputePipeline> {
-    let error_scope = device
-        .inner()
-        .push_error_scope(wgpu::ErrorFilter::Validation);
-    let pipeline_layout = bind_group_layout.map(|layout| {
-        device
-            .inner()
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            })
-    });
-    let module = device
-        .inner()
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(source().into()),
-        });
-    let pipeline = device
-        .inner()
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: pipeline_layout.as_ref(),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-    if let Some(error) = moirai_executor::block_on(error_scope.pop()) {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!("{label} compilation failed: {error}"),
-        });
-    }
-    Ok(pipeline)
+    device
+        .scoped_operation(label, || {
+            let pipeline_layout = bind_group_layout.map(|layout| {
+                device
+                    .inner()
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(label),
+                        bind_group_layouts: &[Some(layout)],
+                        immediate_size: 0,
+                    })
+            });
+            let module = device
+                .inner()
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source().into()),
+                });
+            Ok(device
+                .inner()
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: pipeline_layout.as_ref(),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                }))
+        })
+        .map_err(|error| match error {
+            HephaestusError::DispatchFailed { message } => HephaestusError::DispatchFailed {
+                message: message
+                    .strip_prefix(&format!("{label}: "))
+                    .map_or(message.clone(), |rest| {
+                        format!("{label} compilation failed: {rest}")
+                    }),
+            },
+            other => other,
+        })
 }
 
 fn cached_compilation<T, F>(

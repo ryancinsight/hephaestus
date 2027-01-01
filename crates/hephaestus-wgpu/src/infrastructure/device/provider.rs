@@ -60,9 +60,9 @@ impl ComputeDevice for WgpuDevice {
         validate_slice_alignment(host)?;
         let padded_len = self.storage_size::<T>(host.len())?;
         let tier = Self::device_tier(hint)?;
-        let payload = Self::padded_host_bytes(host)?;
-        let buffer =
-            self.allocate_storage("hephaestus-upload", padded_len, Some(payload.as_ref()))?;
+        let buffer = Self::with_padded_host_bytes(host, |payload| {
+            self.allocate_storage("hephaestus-upload", padded_len, Some(payload))
+        })?;
         Ok(WgpuBuffer {
             buffer,
             len: host.len(),
@@ -90,8 +90,7 @@ impl ComputeDevice for WgpuDevice {
                 device_len: buffer.len,
             });
         }
-        let payload = Self::padded_host_bytes(host)?;
-        self.write_bytes(buffer, 0, payload.as_ref())
+        Self::with_padded_host_bytes(host, |payload| self.write_bytes(buffer, 0, payload))
     }
 
     #[inline]
