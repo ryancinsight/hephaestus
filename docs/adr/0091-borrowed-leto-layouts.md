@@ -6,12 +6,17 @@
 
 ## Decision requested
 
-For [#703](https://github.com/ryancinsight/hephaestus/issues/703), move the
-public Core layout boundary to Leto 0.59.2 with Leto Ops 0.65.1 for operations.
-Target Core 0.54.0 and coordinate incompatible backend releases as in
-[ADR 0089](0089-published-provider-boundary.md). Keep Leto responsible for
-layout validation and Hephaestus responsible for device buffers and dispatch.
+Adopt one Leto package identity wherever callers exchange layouts with
+Core. [#713](https://github.com/ryancinsight/hephaestus/pull/713) landed
+the Core 0.54.0 source migration at `54d0006e` with Leto 0.59.2 and
+Leto Ops 0.65.1. The provider decision and downstream registry checks
+remain open under [#703](https://github.com/ryancinsight/hephaestus/issues/703).
+Coordinate incompatible backend releases as in [ADR 0089](0089-published-provider-boundary.md).
+
+Leto validates layouts. Hephaestus owns device buffers and dispatch.
 Keep rank generic and borrow the original layout for the lifetime of the view.
+Mnemosyne owns reusable host storage. Matching layout types alone cannot
+establish that all callers share an allocator.
 
 Crate identity participates in Rust type identity. A 0.58 layout and a 0.59
 layout remain distinct even with identical fields. A conversion would create
@@ -52,30 +57,30 @@ the view retains both objects, including the noncontiguous row traversal.
 | --- | --- | --- |
 | Registry 0.53.5 | 0.58.0 | Both pointers match |
 | Registry 0.53.5 | 0.59.0 and 0.59.2 separately | E0308 at the constructor |
-| Local trial | 0.59.2 | Both pointers match |
+| Source 0.54.0 at `54d0006e` | Registry 0.59.2 | Both pointers match |
+| Source 0.54.0 with local providers | Local 0.59.3 | Both pointers match |
 
-The trial starts at `f4f49c84`. Change only the workspace Leto and Leto Ops
-requirements to the proposed versions, resolve the lock and replace the
-consumer's Core version with a path to that trial's Core. Only those two
-packages change in the provider lock. Core passes 403 tests including
-doctests with all features. Core, WGPU and Metal pass a locked all-feature
-compile check on macOS. Neither check establishes physical device execution.
+For the first row, the [installation example](../../README.md#install-a-backend)
+also checks the published WGPU dependency. For the source row, replace the
+Core version in the failing case with a path to `crates/hephaestus-core`
+at the indicated revision. Keep the same caller and Leto requirement.
+For the final row, point both Core and the caller at the same Leto source
+from the [coordinated trial](../../gap_audit.md#borrowed-layouts).
 
 [Athena #287](https://github.com/ryancinsight/athena/issues/287) records
 the downstream experiment and its additional resolution changes.
 
 ## Migration and acceptance
 
-After approval, update callers that exchange layouts or window parameters
-together. Compare the public API of each affected crate to its published
-baseline and record the breaking migration in the release notes. Publish
-Core before dependent backends and update Athena after registry verification.
+Move layout and window parameter callers together. Compare public APIs
+against their published baselines. Publish Core before dependent backends
+and update Athena after registry verification.
 
-The QR decomposition source in Leto Ops 0.63.2 and 0.65.1 has the same
-SHA-256 digest recorded in `scripts/check_qr_provider.py`. The guard also
-checks exact package versions, edges and features. Requalify these before
-changing its expectations. Run the native backend gates in #703 and inspect
-the broader memory and runtime provider graph separately.
+The QR gate in `scripts/check_qr_provider.py` requires exact provider
+versions, edges, features and source digests. Requalify those requirements
+before changing the lock. The local trial uses different provider sources
+and cannot qualify a release. Run native Vulkan and Metal gates on the
+exact publishing revision as specified in [GPU release qualification](../../scripts/GPU_RELEASE.md).
 
 Require one registry Leto package ID in the combined Athena CPU and
 accelerator graph, including development dependencies. Repeat the pointer

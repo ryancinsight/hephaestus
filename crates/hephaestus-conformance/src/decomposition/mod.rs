@@ -24,3 +24,4 @@ mod symmetric;
 mod tolerance;
 
 pub use contract::assert_decomposition_contract;
+pub use lu::assert_delegated_lu_singular_rejection;

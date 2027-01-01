@@ -62,18 +62,15 @@ fn cpu_matmul_2d_f64(
     let [m, k] = a_layout.shape();
     let [_, n] = b_layout.shape();
     let mut expected = Vec::with_capacity(m * n);
-    for r in 0..m {
-        for c in 0..n {
-            let mut sum = 0.0_f64;
-            for kk in 0..k {
-                let ao = a_layout.offset_of([r, kk]).expect("a off");
-                let bo = b_layout.offset_of([kk, c]).expect("b off");
-                sum += f64::from(a[ao]) * f64::from(b[bo]);
-            }
+    super::contract_matmul::product::<f64>(
+        [m, k, n],
+        |r, t| a[a_layout.offset_of([r, t]).expect("a off")],
+        |t, c| b[b_layout.offset_of([t, c]).expect("b off")],
+        |r, c, sum| {
             let co = out_layout.offset_of([r, c]).expect("c off");
             expected.push((co, sum));
-        }
-    }
+        },
+    );
     expected
 }
 
@@ -92,18 +89,15 @@ fn cpu_batched_matmul_3d_f64(
     for bi in 0..batch {
         let abi = if a_b1 { 0 } else { bi };
         let bbi = if b_b1 { 0 } else { bi };
-        for r in 0..m {
-            for c in 0..n {
-                let mut sum = 0.0_f64;
-                for kk in 0..k {
-                    let ao = a_layout.offset_of([abi, r, kk]).expect("a off");
-                    let bo = b_layout.offset_of([bbi, kk, c]).expect("b off");
-                    sum += f64::from(a[ao]) * f64::from(b[bo]);
-                }
+        super::contract_matmul::product::<f64>(
+            [m, k, n],
+            |r, t| a[a_layout.offset_of([abi, r, t]).expect("a off")],
+            |t, c| b[b_layout.offset_of([bbi, t, c]).expect("b off")],
+            |r, c, sum| {
                 let co = out_layout.offset_of([bi, r, c]).expect("c off");
                 expected.push((co, sum));
-            }
-        }
+            },
+        );
     }
     expected
 }

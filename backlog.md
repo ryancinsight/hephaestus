@@ -4,7 +4,7 @@
 
 ## HEPH-LETO-BORROW [major] — proposed
 
-Review [ADR 0091](docs/adr/0091-borrowed-leto-layouts.md) for [#703](https://github.com/ryancinsight/hephaestus/issues/703) before opening the Core 0.54.0 migration. Coordinate [Athena #287](https://github.com/ryancinsight/athena/issues/287) after provider qualification.
+Review [ADR 0091](docs/adr/0091-borrowed-leto-layouts.md) for [#703](https://github.com/ryancinsight/hephaestus/issues/703) against the landed Core 0.54.0 source. Verify a single registry Leto and Mnemosyne identity after provider publication. Coordinate [Athena #287](https://github.com/ryancinsight/athena/issues/287) after provider qualification.
 
 <a id="hephaestus-stable-qualification"></a>
 ## HEPHAESTUS-STABLE-QUALIFICATION — hephaestus stable-release qualification [patch] — todo

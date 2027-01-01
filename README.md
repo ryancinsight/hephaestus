@@ -9,9 +9,10 @@ dependency edge.
 
 Conceptually, **Hephaestus is to the GPU what [`leto`](../leto) is to the CPU**. Much like `leto` serves as the non-differentiable CPU array vocabulary, `hephaestus` serves as the shared GPU buffer and compute substrate. It decouples high-level packages (such as `apollo` spectral transforms and `coeus` tensor backends) so they can share device contexts and memory allocations without direct dependencies, mirroring the role of **CuPy** in the Python (NumPy/SciPy) ecosystem.
 
-Hephaestus 0.36 follows Eunomia 0.13, Aequitas 0.11, and Leto 0.53 layouts.
-Update those dependencies together when passing their values to Hephaestus.
-The registry release provides core, host, WGPU, CUDA, ROCm, and Metal.
+The source tree pairs Core 0.54.0 and WGPU 0.52.0 with Leto 0.59.2
+and Leto Ops 0.65.1. Callers that pass layouts to Hephaestus must
+resolve the same Leto package as Core. See the
+[borrowed layout check](docs/adr/0091-borrowed-leto-layouts.md).
 
 ## Naming
 
@@ -20,9 +21,13 @@ kernels are forged for accelerator hardware.
 
 ## Install a backend
 
+For the published Core 0.53 and WGPU 0.51 lines, this registry-only
+combination accepts a borrowed Leto 0.58 layout.
+
 ```toml
-hephaestus-core = "0.39.0"
-hephaestus-wgpu = "0.37.0"
+hephaestus-core = "=0.53.5"
+hephaestus-wgpu = "=0.51.18"
+leto = { version = "=0.58.0", default-features = false, features = ["std"] }
 ```
 
 Use `hephaestus-core` by itself for device contracts. Choose
@@ -258,8 +263,8 @@ selects the native Metal adapter through `hephaestus-wgpu` while retaining
 Metal-owned buffer and dispatch wrapper types.
 
 Hermes integration is intentionally indirect for host-delegated Leto parity
-wrappers: Hephaestus depends on `leto-ops` with its `simd` feature enabled, and
-Leto routes CPU hot loops through Hermes SIMD before Hephaestus uploads the
+wrappers: `leto-ops` uses Hermes SIMD internally, and Leto routes CPU hot loops
+through that provider before Hephaestus uploads the
 results to device buffers. Native WGPU/CUDA kernels do not call Hermes because
 Hermes is the Atlas CPU SIMD substrate over host slices, while Hephaestus owns
 GPU resource lifetimes and device-resident shader/PTX kernels. See

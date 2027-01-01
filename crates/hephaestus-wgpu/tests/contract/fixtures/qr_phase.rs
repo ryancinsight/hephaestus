@@ -55,18 +55,20 @@ pub(crate) fn qr_accumulated_q_contract_at_shape(
     let start = qr_phase_begin(m, n, "submit-q");
     let q_buffer = decomp.accumulate_q(device).unwrap();
     qr_phase_end(m, n, "submit-q", start);
-    let mut q_gpu = vec![0.0f32; m * m];
-    // Asynchronous submission: this download includes outstanding device
-    // work and transfer. Do not insert a new synchronization.
-    let start = qr_phase_begin(m, n, "wait-and-download-q");
-    device.download(&q_buffer, &mut q_gpu).unwrap();
-    qr_phase_end(m, n, "wait-and-download-q", start);
-
+    // Compute the independent host reference while the submitted GPU work
+    // is in flight. No extra thread, queue submission or device wait.
     let start = qr_phase_begin(m, n, "host-q");
     let q_host_array = decomp.inner().q();
     qr_phase_end(m, n, "host-q", start);
     assert_eq!(q_host_array.shape(), [m, m]);
     let q_host = leto::Storage::as_slice(q_host_array.storage());
+
+    let mut q_gpu = vec![0.0f32; m * m];
+    // This measures only the remaining queue wait and readback. The host
+    // phase above can overlap device execution, especially on hardware.
+    let start = qr_phase_begin(m, n, "wait-and-download-q");
+    device.download(&q_buffer, &mut q_gpu).unwrap();
+    qr_phase_end(m, n, "wait-and-download-q", start);
 
     // Both apply the same min(m, n) reflectors to the same identity and differ
     // only in how each dot product vᵀ·q is summed — the host sequentially, the

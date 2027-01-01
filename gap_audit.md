@@ -2,7 +2,29 @@
 
 ## Borrowed layouts
 
-[ADR 0091](docs/adr/0091-borrowed-leto-layouts.md) reproduces a constructor type error with published Core 0.53.5 and Leto 0.59.2. The isolated trial retains both references. Approval, release qualification and a registry-only downstream rerun remain open.
+[ADR 0091](docs/adr/0091-borrowed-leto-layouts.md) reproduces E0308 with
+published Core 0.53.5 and Leto 0.59.2. Core 0.54.0 at `54d0006e` retains
+both pointers. Its locked WGPU all-feature normal tree still includes
+Mnemosyne Memory 0.11.0 and 0.16.0.
+
+In isolated source exports, connect Apollo `94be4b3b`, Hephaestus `54d0006e`,
+Leto `8e39a7f9`, Hermes `230ca0cf`, Moirai `e1803bc6` and Mnemosyne `e2690378`
+using workspace path dependencies for the following edges. Keep the other
+features unchanged.
+
+- Apollo → Hephaestus Core/WGPU/CUDA, Leto and Leto Ops, Hermes SIMD, Moirai Runtime and Mnemosyne Memory.
+- Hephaestus → Leto and Leto Ops, Moirai Executor and Sync, Mnemosyne Arena.
+- Leto → Hermes SIMD, Moirai Runtime and Mnemosyne Memory. Replace the retired Moirai `local` feature with `mnemosyne`.
+- Hermes → Mnemosyne Memory. Moirai → Mnemosyne Memory and Memory Core.
+
+On Rust 1.97.0 for aarch64-apple-darwin, the locked Apollo Wavelet
+all-feature normal tree resolves one Leto 0.59.3, Memory 0.17.1 and
+Arena 0.14.2. Wavelet passes 54 tests. Hephaestus Core and IR pass 421.
+Requiring Metal on Apple M4 Max, the WGPU all-feature contracts pass 34
+tests including 241 cases in the shared harness. The separately invoked
+QR diagnostic passes both shapes. These results cover a local graph.
+Registry-only resolution, exact-revision GPU release evidence and the
+Athena handoff remain open under [#703](https://github.com/ryancinsight/hephaestus/issues/703).
 
 ## Incremental release baseline
 

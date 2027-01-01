@@ -69,16 +69,19 @@ fn forward_arithmetic_status(
     plan: AttentionPlan,
     scale: f32,
 ) -> u32 {
-    let mut status = u32::MAX;
+    let nonfinite_code = AttentionSemanticStatus::NonFiniteWeightsArithmetic.code();
+    // Reuse one scratch buffer across all `(batch, query_index)` lanes so pass 2
+    // consumes the exact kept scores computed in pass 1 without recomputing the
+    // O(key_feature) dot products.
+    let mut kept_scores = Vec::with_capacity(plan.key_sequence);
     for batch in 0..plan.batch {
         for query_index in 0..plan.query_sequence {
             let mut maximum = f32::MIN;
-            let mut kept_count = 0usize;
+            kept_scores.clear();
             for key_index in 0..plan.key_sequence {
                 if !is_kept(grouped, causal, batch, query_index, key_index) {
                     continue;
                 }
-                kept_count += 1;
                 let (score, nonfinite) = attention_score(
                     query,
                     key,
@@ -89,35 +92,24 @@ fn forward_arithmetic_status(
                     scale,
                 );
                 if nonfinite {
-                    status = status.min(AttentionSemanticStatus::NonFiniteWeightsArithmetic.code());
+                    return nonfinite_code;
                 }
                 if score > maximum {
                     maximum = score;
                 }
+                kept_scores.push(score);
             }
-            if kept_count == 0 {
+            if kept_scores.is_empty() {
                 continue;
             }
             let mut denominator = 0.0_f32;
-            for key_index in 0..plan.key_sequence {
-                if !is_kept(grouped, causal, batch, query_index, key_index) {
-                    continue;
-                }
-                let (score, _) = attention_score(
-                    query,
-                    key,
-                    batch,
-                    query_index,
-                    key_index,
-                    plan.key_feature,
-                    scale,
-                );
+            for &score in &kept_scores {
                 denominator += (score - maximum).exp();
                 if !denominator.is_finite() {
-                    status = status.min(AttentionSemanticStatus::NonFiniteWeightsArithmetic.code());
+                    return nonfinite_code;
                 }
             }
         }
     }
-    status
+    u32::MAX
 }

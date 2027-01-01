@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-core"
-version = "0.53.5"
+version = "0.54.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-cuda"
-version = "0.51.8"
+version = "0.52.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-host"
-version = "0.50.8"
+version = "0.51.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-ir"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "eunomia",
  "hephaestus-core",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-metal"
-version = "0.51.16"
+version = "0.52.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-rocm"
-version = "0.51.8"
+version = "0.52.0"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "hephaestus-wgpu"
-version = "0.51.16"
+version = "0.52.0"
 dependencies = [
  "aequitas",
  "criterion",
@@ -828,9 +828,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leto"
-version = "0.58.0"
+version = "0.59.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b181fd01433c33cf01676654d2a3a36bac70f4527ceba1f1ca76004a4e694e2"
+checksum = "b307c785aaef3c0d8f0aa511c3f661bb60013702b210acc13c8288ababb5408c"
 dependencies = [
  "aequitas",
  "eunomia",
@@ -841,9 +841,9 @@ dependencies = [
 
 [[package]]
 name = "leto-ops"
-version = "0.63.2"
+version = "0.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b0b1e7bb1a7881cfd88510e9bee32af77f61bdc8f0dcea5303e10b0edaf2893"
+checksum = "24665a668487523b9d8541c81823f8f201160f2957ed6e2a011d5feb5bd8937c"
 dependencies = [
  "aequitas",
  "eunomia",

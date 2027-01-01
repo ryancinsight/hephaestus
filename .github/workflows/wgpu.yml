@@ -3,9 +3,9 @@ name: WGPU Backend
 on:
   push:
     branches: [master]
-    paths: ["crates/hephaestus-wgpu/**", "crates/hephaestus-core/**", "crates/hephaestus-ir/**", ".config/nextest.toml", "scripts/verify_wgpu_contract_progress.py", "scripts/fixtures/wgpu-contract-progress.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/wgpu.yml"]
+    # Every master SHA needs its own evidence, including scheduled publication.
   pull_request:
-    paths: ["crates/hephaestus-wgpu/**", "crates/hephaestus-core/**", "crates/hephaestus-ir/**", ".config/nextest.toml", "scripts/verify_wgpu_contract_progress.py", "scripts/fixtures/wgpu-contract-progress.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/wgpu.yml"]
+    paths: ["crates/hephaestus-conformance/**", "rust-toolchain.toml", "scripts/gpu_evidence.py", "scripts/check_qr_provider.py", ".github/workflows/rust-release.yml", "crates/hephaestus-wgpu/**", "crates/hephaestus-core/**", "crates/hephaestus-ir/**", ".config/nextest.toml", "scripts/verify_wgpu_contract_progress.py", "scripts/fixtures/wgpu-contract-progress.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/wgpu.yml"]
   workflow_dispatch:
 
 permissions:
@@ -88,17 +88,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 scripts/check_qr_provider.py
+          trace="$RUNNER_TEMP/contracts.log"
+          : > "$trace"
           cargo "+$RUST_TOOLCHAIN" clippy --package hephaestus-wgpu \
             --all-targets --no-deps --locked -- -D warnings
-          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked
+          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked 2>&1 | tee -a "$trace"
           cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked \
             --run-ignored only --no-tests fail --success-output immediate \
-            -E 'binary(=contracts) & test(=contract::qr::isolated_qr_accumulated_q)'
+            -E 'binary(=contracts) & test(=contract::qr::isolated_qr_accumulated_q)' 2>&1 | tee -a "$trace"
+          # Second sample in a fresh process, unconditionally required after
+          # the first aggregate and the isolated run both pass. No retries.
+          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked \
+            --no-tests fail --success-output immediate \
+            -E 'binary(=contracts) & test(=integration_contract_cases_share_process_devices)' \
+            2>&1 | tee -a "$trace"
           cargo "+$RUST_TOOLCHAIN" run --package hephaestus-wgpu \
             --no-default-features --example prepared_map_reduction --locked
           cargo "+$RUST_TOOLCHAIN" test --package hephaestus-wgpu --doc --locked
           cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-wgpu --no-deps --locked
+
+      - name: Verify complete mandatory GPU evidence
+        working-directory: hephaestus
+        run: python3 scripts/gpu_evidence.py Vulkan "$RUNNER_TEMP/contracts.log"
 
       - name: sccache stats
         if: always()
