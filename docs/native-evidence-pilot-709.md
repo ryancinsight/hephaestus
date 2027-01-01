@@ -79,6 +79,18 @@ inner cases, strict software/native adapter, every selected outer test
 and expected skip count, original numerical QR case and phases, exact
 isolated ignored selection. It rejects malformed trace pairs, duplicate
 markers, wrong adapter, substituted or skipped names and deadline failure.
+Nextest Starting binary and skip counts and the selected libtest filtered
+count must match the reviewed full listing. Decimal consistency checks bound
+serial durations, device acquisition and cases to enclosing libtest/wrapper
+time, and QR phases to their exact named case. Integer millisecond truncation
+and printed two-/three-decimal rounding are accounted for explicitly, not
+inferred from top-ten diagnostic values. The one canonical UUIDv4/default-
+profile header precedes the exact Starting row; Summary is the final event.
+Dynamic 30-second SLOW rows must correspond to the next serial passing
+identity, its reported duration within print precision, and summary count.
+Unknown status, retry, abort or trailing events fail closed. The three
+source-owned optional-F64 capability notices are accepted only inside their
+respective cases; this does not turn a mandatory-adapter skip into a pass.
 Require actual process success and full exact source/lock/binary validation
 before and after each mode; parser success is no substitute for that.
 
@@ -117,5 +129,8 @@ job-log data, but never a synthetic/native label switch into production. A
 separate local replay mutated fifteen actual archived Vulkan mode/isolated
 traces (wrong wrapper/summary/start counts and order, malformed/extra markers,
 misplaced QR, oversized device/case/phase intervals, and wrong filtered count);
-all rejected. All five original archived mode traces still replay, diagnostic
+all rejected. Seventeen further actual-log mutations (missing/duplicate or
+malformed UUID, wrong profile, false/missing/duplicate/late warning, wrong
+threshold, unpaired status, retry/abort/trailing events and misplaced capability
+notice) also reject. All five original archived mode traces still replay, diagnostic
 only. The parser is not a completed/native production qualification.

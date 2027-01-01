@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 from decimal import Decimal
+from bisect import bisect_right
 from collections.abc import Sequence
 from .adapter import check, verify_adapter
 
@@ -18,6 +19,11 @@ CFG = {
     '#[cfg(any(feature = "decomposition", feature = "sparse"))]',
 }
 MAX_TRACE_BYTES = 16 * 1024 * 1024
+F64_CAPABILITY = {
+    "dense_vector_contracts::wgpu_satisfies_the_dense_vector_contract_f64": "skipping WGPU f64 dense-vector conformance: ShaderF64 unavailable",
+    "dot_contracts::wgpu_satisfies_the_dot_contract_f64": "skipping WGPU f64 dot conformance: ShaderF64 unavailable",
+    "retained_reduction_contracts::wgpu_satisfies_the_retained_reduction_contract_f64": "skipping WGPU f64 retained-reduction conformance: ShaderF64 unavailable",
+}
 
 def parse_inventory(source: str, *, default_features: bool) -> tuple[str, ...]:
     """Read this exact Rust registration macro, failing on new unsupported syntax."""
@@ -59,6 +65,24 @@ def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: boo
     check(0 < len(raw) <= MAX_TRACE_BYTES, "invalid trace size")
     check(len(expected) == len(set(expected)) and bool(expected), "invalid inventory")
     lines = [line.strip() for line in ANSI.sub("", raw.decode("utf-8")).splitlines()]
+    # Before the final top-10 diagnostic, the only reviewed non-protocol
+    # output is a source-owned optional-F64 capability notice within its own
+    # case. Unknown stderr events (including retry/failure lines) fail closed.
+    owner_positions = [i for i,line in enumerate(lines) if line.startswith("[contract summary")]
+    check(len(owner_positions) == 1, "missing or ambiguous owner summary")
+    active = None
+    notices = set()
+    for line in lines[:owner_positions[0]]:
+        if not line:
+            continue
+        if begin := BEGIN.fullmatch(line):
+            active = begin[3]
+        elif END.fullmatch(line):
+            active = None
+        elif not reserved(line):
+            check(active in F64_CAPABILITY and F64_CAPABILITY[active] == line
+                  and active not in notices, "unknown inner stderr event")
+            notices.add(active)
     markers = [line for line in lines if reserved(line)]
     check(len(markers) > 2 and markers[0] == "wgpu-contract device begin", "missing device acquisition")
     adapter = ADAPTER.fullmatch(markers[1])
@@ -121,7 +145,9 @@ MODES = {
     "metal-default": ("Metal", True, 241, 310, 5),
 }
 PASS = re.compile(r"PASS\s+\[\s*(\d+\.\d{3})s\]\s+\(\s*(\d+)/(\d+)\)\s+(\S+)\s+(\S+)")
-SUMMARY = re.compile(r"Summary\s+\[\s*(\d+\.\d{3})s\]\s+(\d+) tests? run: (\d+) passed(?: \(\d+ slow\))?, (\d+) skipped")
+SUMMARY = re.compile(r"Summary\s+\[\s*(\d+\.\d{3})s\]\s+(\d+) tests? run: (\d+) passed(?: \(([1-9][0-9]*) slow\))?, (\d+) skipped")
+HEADER = re.compile(r"Nextest run ID [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} with nextest profile: default")
+SLOW = re.compile(r"SLOW\s+\[> 30\.000s\] \(─+\) (\S+) (\S+)")
 MILLI_HALF = Decimal("0.0005")
 CENTI_HALF = Decimal("0.005")
 
@@ -169,13 +195,18 @@ def invocation(raw: bytes, *, total: int, skipped: int, listed: int, skipped_bin
     """
     check(isinstance(raw, bytes) and 0 < len(raw) <= MAX_TRACE_BYTES, "invalid mode trace size")
     lines = [line.strip() for line in ANSI.sub("", raw.decode("utf-8", errors="strict")).splitlines()]
+    populated = [i for i,line in enumerate(lines) if line]
+    headers = [i for i,line in enumerate(lines) if line.startswith("Nextest run ID")]
+    check(len(populated) >= 3 and headers == populated[:1]
+          and HEADER.fullmatch(lines[headers[0]]) is not None,
+          "missing, duplicate or noncanonical nextest default-profile run header")
     starts = [i for i,line in enumerate(lines) if re.match(r"Starting\b", line)]
     summary_at = [i for i,line in enumerate(lines) if re.match(r"Summary\b", line)]
-    check(len(starts) == len(summary_at) == 1
+    check(starts == populated[1:2] and summary_at == populated[-1:]
           and lines[starts[0]] == start_line(total, listed, skipped, skipped_binaries),
           "missing or ambiguous invocation identity/counts")
     summary = SUMMARY.fullmatch(lines[summary_at[0]])
-    check(summary is not None and tuple(map(int, summary.groups()[1:])) == (total, total, skipped),
+    check(summary is not None and (int(summary[2]), int(summary[3]), int(summary[5])) == (total, total, skipped),
           "outer nextest result/count mismatch")
     check(not any(re.match(r"(FAIL|TIMEOUT|TERMINATING|ABORT|CANCEL)\b", line) for line in lines),
           "failed or interrupted native invocation")
@@ -204,18 +235,52 @@ def invocation(raw: bytes, *, total: int, skipped: int, listed: int, skipped_bin
     # may expose further test stdout, but trace markers must be in this frame.
     at = next(i for i,line in enumerate(lines) if PASS.fullmatch(line) and
               (PASS.fullmatch(line)[4], PASS.fullmatch(line)[5]) == test)
-    next_pass = next((i for i in range(at+1, len(lines)) if PASS.fullmatch(lines[i])), len(lines))
-    frame = lines[at+1:next_pass]
+    # The next selected test may itself be slow. Its SLOW row belongs to
+    # that test, not to the preceding successful output frame.
+    next_event = next((i for i in range(at+1, len(lines)) if PASS.fullmatch(lines[i])
+                       or SLOW.fullmatch(lines[i]) or i == summary_at[0]), len(lines))
+    frame = lines[at+1:next_event]
     stderr = [i for i,line in enumerate(frame) if re.fullmatch(r"stderr ─+", line)]
     check(len(stderr) == 1, "missing or ambiguous test stderr frame")
     stop = next((i for i in range(stderr[0]+1,len(frame)) if re.fullmatch(r"─+", frame[i])), None)
     # Successful pinned nextest frames may end at the next PASS row with
     # one blank line, without a separator. The final frame has the separator.
     if stop is None:
-        check(next_pass < len(lines) and bool(frame) and frame[-1] == "",
+        check(next_event < summary_at[0] and bool(frame) and frame[-1] == "",
               "unterminated native stderr frame")
         stop = len(frame)
     check(at + 1 + stop <= summary_at[0], "selected output frame crosses outer summary")
+    # Outside the one selected result frame, only exact ordered nextest
+    # protocol events are authorized. Retries/failures/unknown/trailing prose
+    # are never silently ignored, and terminal Summary was checked above.
+    end_frame = at + 1 + stop
+    warned = {}
+    for i,line in enumerate(lines):
+        if at < i < end_frame or i in (headers[0], starts[0], summary_at[0]):
+            continue
+        if not line or re.fullmatch(r"─+", line) or PASS.fullmatch(line):
+            continue
+        slow = SLOW.fullmatch(line)
+        check(slow is not None and starts[0] < i < summary_at[0], "unexpected outer nextest event")
+        identity = (slow[1], slow[2])
+        check(identity not in warned, "duplicate slow warning")
+        # All selected tests share the serial device group. The next
+        # completed PASS must be this slow test, not an unrelated identity.
+        next_index = bisect_right(pass_indices, i)
+        check(next_index < len(passed) and identity == (passed[next_index][4], passed[next_index][5]),
+              "slow warning is not paired with the next serial test result")
+        warned[identity] = i
+    check(len(warned) == int(summary[4] or 0), "slow warning count does not match summary")
+    for i,hit in zip(pass_indices, passed, strict=True):
+        identity = (hit[4], hit[5])
+        duration = Decimal(hit[1])
+        if identity in warned:
+            check(warned.pop(identity) < i and duration >= 30,
+                  "slow warning inconsistent with exact test pass order/duration")
+        else:
+            # 30.000 is ambiguous within 0.5ms of the reporting boundary.
+            check(duration <= 30, "missing slow warning for test exceeding 30 seconds")
+    check(not warned, "slow warning without exact passing test")
     contents = frame[stderr[0]+1:stop]
     stdout = frame[:stderr[0]]
     stdout = [line for line in stdout if line]

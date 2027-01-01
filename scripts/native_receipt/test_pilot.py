@@ -19,6 +19,7 @@ METAL = ('AdapterInfo { name: "Apple Paravirtual device", vendor: 0, device: 0, 
          'transient_saves_memory: Some(true), limit_bucket: None }')
 PKG = "hephaestus-wgpu"
 METAL_PKG = "hephaestus-metal"
+HEADER = "Nextest run ID 12345678-1234-4abc-8def-123456789abc with nextest profile: default"
 PACKAGE_IDS = {p: f"path+file:///synthetic/{p}#0.0.0" for p in (PKG,METAL_PKG)}
 
 
@@ -61,7 +62,7 @@ def fixture(mode):
     cases = [(*test, False, "") for test in outer] + [(*test, True, "ignored") for test in skipped_names]
     packages = {p:PACKAGE_IDS[p] for p in {PKG,other_owner}}
     listing, policy = fixture_listing(cases,packages)
-    lines = ["Nextest run ID synthetic", f"Starting {total} tests across {len(policy.binaries)} binaries ({skipped} tests skipped)"]
+    lines = [HEADER, f"Starting {total} tests across {len(policy.binaries)} binaries ({skipped} tests skipped)"]
     for i,(binary,test) in enumerate(outer,1):
         duration = "1.000" if i == 1 else "0.001"
         lines.append(f"PASS [  {duration}s] ({i}/{total}) {binary} {test}")
@@ -107,6 +108,15 @@ class Pilot(unittest.TestCase):
             (b"synthetic_case_final",b"substituted_case_final"),
             (b"\nSummary ",b"\nTIMEOUT [60s]\nSummary "),
             (b"\nSummary ",b"\nSummary malformed\nSummary "),
+            (HEADER.encode(), b""),
+            (HEADER.encode(), HEADER.encode()+b"\n"+HEADER.encode()),
+            (b"nextest profile: default",b"nextest profile: unbounded"),
+            (b"203 passed, 5 skipped",b"203 passed (999 slow), 5 skipped"),
+            (b"PASS [  0.001s] (2/203)",b"TRY 1 FAIL invented\nPASS [  0.001s] (2/203)"),
+            (b"203 passed, 5 skipped",b"203 passed, 5 skipped\nABORTED unexpectedly"),
+            (b"wgpu-contract device begin",b"wgpu-contract device begin\nTRY 1 FAIL fabricated"),
+            (b"wgpu-contract device begin",b"wgpu-contract device begin\nABORTED unexpectedly"),
+            (b"wgpu-contract device begin",b"wgpu-contract device begin\nskipping WGPU f64 dot conformance: ShaderF64 unavailable"),
             (b"finished in 0.99s", b"finished in 600.00s"),
             (b"5 filtered out", b"999 filtered out"),
             (b"Summary [  5.000s]", b"Summary [  0.001s]"),
@@ -143,6 +153,27 @@ class Pilot(unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot_mode(b"\n".join(changed),encode(listing),"wgpu-default",REGISTRATION,policy,packages)
 
+    def test_slow_consistency(self):
+        raw,listing,policy,packages=fixture("wgpu-default")
+        outer=b"hephaestus-wgpu synthetic_case_0"
+        ordinary=b"PASS [  0.001s] (2/203) "+outer
+        slow=b"SLOW [> 30.000s] ("+"────".encode()+b") "+outer
+        long=b"PASS [  30.100s] (2/203) "+outer
+        valid=raw.replace(ordinary,slow+b"\n"+long).replace(b"Summary [  5.000s]",b"Summary [ 35.100s]").replace(
+            b"203 passed, 5 skipped", b"203 passed (1 slow), 5 skipped")
+        self.assertEqual(pilot_mode(valid,encode(listing),"wgpu-default",REGISTRATION,policy,packages)["case_count"],241)
+        for invalid in (
+            valid.replace(slow+b"\n",b""), valid.replace(long,ordinary),
+            valid.replace(slow,slow+b"\n"+slow),
+            valid.replace(slow+b"\n"+long,long+b"\n"+slow),
+            valid.replace(slow+b"\n",b"").replace(b"PASS [  1.000s] (1/203)",slow+b"\nPASS [  1.000s] (1/203)"),
+            valid.replace(slow,slow.replace(outer,b"hephaestus-wgpu nonexistent")),
+            valid.replace(b"(1 slow)",b"(999 slow)"),
+            valid.replace(b"> 30.000s",b"> 29.000s"),
+        ):
+            with self.assertRaises(ValueError):
+                pilot_mode(invalid,encode(listing),"wgpu-default",REGISTRATION,policy,packages)
+
     def test_wrong_list(self):
         raw,obj,policy,packages = fixture("wgpu-default")
         def wrong_case(change):
@@ -167,7 +198,7 @@ class Pilot(unittest.TestCase):
         packages={PKG:PACKAGE_IDS[PKG]}
         cases=[(*ISOLATED,True,"")]+[(ISOLATED[0],f"synthetic_{i}",False,"ignored") for i in range(33)]
         obj,policy=fixture_listing(cases,packages)
-        lines=["Starting 1 test across 1 binary (33 tests skipped)",
+        lines=[HEADER,"Starting 1 test across 1 binary (33 tests skipped)",
                f"PASS [  1.000s] (1/1) {ISOLATED[0]} {ISOLATED[1]}",
                "stdout ───","running 1 test",f"test {ISOLATED[1]} ... ok",
                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.99s",
