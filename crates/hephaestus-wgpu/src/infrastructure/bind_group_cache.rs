@@ -373,6 +373,14 @@ impl CacheEntry {
 
 struct BindGroupShard {
     sets: Vec<[Option<CacheEntry>; NUM_WAYS]>,
+    /// 128-bit bitmask of sets currently holding at least one entry, letting
+    /// `clear` and `evict_buffer_refs` skip empty sets in O(1).
+    occupied_sets: [u64; SETS_PER_SHARD / 64],
+    /// Per-set 8-bit occupancy mask (bit `way` is 1 iff `sets[set_idx][way]` is `Some`).
+    way_occupied: [u8; SETS_PER_SHARD],
+    /// Compact 16-bit hash fingerprints per way so lookups reject non-matching
+    /// ways without loading 300-byte `CacheEntry` cache lines.
+    way_tags: [[u16; NUM_WAYS]; SETS_PER_SHARD],
     cursors: [u8; SETS_PER_SHARD],
     ref_bits: [u8; SETS_PER_SHARD],
     generation: u64,
@@ -386,6 +394,9 @@ impl Default for BindGroupShard {
     fn default() -> Self {
         Self {
             sets: Vec::new(),
+            occupied_sets: [0; SETS_PER_SHARD / 64],
+            way_occupied: [0; SETS_PER_SHARD],
+            way_tags: [[0; NUM_WAYS]; SETS_PER_SHARD],
             cursors: [0; SETS_PER_SHARD],
             ref_bits: [0; SETS_PER_SHARD],
             generation: 0,
@@ -398,6 +409,12 @@ impl Default for BindGroupShard {
 }
 
 impl BindGroupShard {
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn tag_of(key_hash: u64) -> u16 {
+        (key_hash >> 48) as u16
+    }
+
     /// Lazily allocate the shard's set table on first insertion so cold devices
     /// do not pay ~2 MiB up front before any cached bind group is created.
     fn ensure_sets(&mut self) {
@@ -409,6 +426,42 @@ impl BindGroupShard {
             self.sets = sets;
         }
     }
+
+    #[inline]
+    fn mark_way_occupied(&mut self, set_idx: usize, way: usize, tag: u16) {
+        self.way_occupied[set_idx] |= 1_u8 << way;
+        self.way_tags[set_idx][way] = tag;
+        self.occupied_sets[set_idx >> 6] |= 1_u64 << (set_idx & 63);
+    }
+
+    #[inline]
+    fn find_matching_way(
+        &self,
+        set_idx: usize,
+        key_hash: u64,
+        canonical: CanonicalLayoutKind,
+        key: &[(&wgpu::Buffer, u64)],
+    ) -> Option<(usize, wgpu::BindGroup)> {
+        let mut occ = self.way_occupied[set_idx];
+        if occ == 0 {
+            return None;
+        }
+        let tag = Self::tag_of(key_hash);
+        let tags = &self.way_tags[set_idx];
+        let set = &self.sets[set_idx];
+        while occ != 0 {
+            let way = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
+            if tags[way] == tag
+                && let Some(entry) = set[way].as_ref()
+                && entry.matches(key_hash, canonical, key)
+            {
+                return Some((way, entry.bind_group.clone()));
+            }
+        }
+        None
+    }
+
     /// Select a victim way in `set_idx` using 8-way second-chance CLOCK.
     ///
     /// Guaranteed to terminate in at most `NUM_WAYS + 1` (= 9) checks because
@@ -638,12 +691,23 @@ impl BindGroupCache {
                     Vec::new()
                 } else {
                     let mut local = Vec::with_capacity(inner.entries);
-                    for set in &mut inner.sets {
-                        for slot in set {
-                            if let Some(entry) = slot.take() {
-                                local.push(entry);
+                    for word_idx in 0..inner.occupied_sets.len() {
+                        let mut word = inner.occupied_sets[word_idx];
+                        while word != 0 {
+                            let bit = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let set_idx = (word_idx << 6) + bit;
+                            let mut ways = inner.way_occupied[set_idx];
+                            inner.way_occupied[set_idx] = 0;
+                            while ways != 0 {
+                                let way = ways.trailing_zeros() as usize;
+                                ways &= ways - 1;
+                                if let Some(entry) = inner.sets[set_idx][way].take() {
+                                    local.push(entry);
+                                }
                             }
                         }
+                        inner.occupied_sets[word_idx] = 0;
                     }
                     inner.cursors = [0; SETS_PER_SHARD];
                     inner.ref_bits = [0; SETS_PER_SHARD];
@@ -685,23 +749,42 @@ impl BindGroupCache {
                 } else {
                     let BindGroupShard {
                         sets,
+                        occupied_sets,
+                        way_occupied,
                         ref_bits,
                         entries,
                         ..
                     } = &mut *inner;
                     let mut local = Vec::new();
-                    for (set_idx, set) in sets.iter_mut().enumerate() {
-                        for (way, slot) in set.iter_mut().enumerate() {
-                            let matches_victim = slot.as_ref().is_some_and(|entry| {
-                                entry.slots[..usize::from(entry.len)]
-                                    .iter()
-                                    .flatten()
-                                    .any(|(buf, _)| victims.contains(&buf))
-                            });
-                            if matches_victim && let Some(entry) = slot.take() {
-                                ref_bits[set_idx] &= !(1_u8 << way);
-                                *entries = entries.saturating_sub(1);
-                                local.push(entry);
+                    for (word_idx, occupied_word) in occupied_sets.iter_mut().enumerate() {
+                        let mut word = *occupied_word;
+                        while word != 0 {
+                            let bit = word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let set_idx = (word_idx << 6) + bit;
+                            let mut ways = way_occupied[set_idx];
+                            while ways != 0 {
+                                let way = ways.trailing_zeros() as usize;
+                                ways &= ways - 1;
+                                let slot = &mut sets[set_idx][way];
+                                let matches_victim = slot.as_ref().is_some_and(|entry| {
+                                    entry.slots[..usize::from(entry.len)]
+                                        .iter()
+                                        .flatten()
+                                        .any(|(buf, _)| victims.contains(&buf))
+                                });
+                                if matches_victim && let Some(entry) = slot.take() {
+                                    ref_bits[set_idx] &= !(1_u8 << way);
+                                    way_occupied[set_idx] &= !(1_u8 << way);
+                                    *entries = entries.saturating_sub(1);
+                                    local.push(entry);
+                                }
+                            }
+                            if way_occupied[set_idx] == 0 {
+                                *occupied_word &= !(1_u64 << bit);
+                            }
+                            if *entries == 0 {
+                                break;
                             }
                         }
                         if *entries == 0 {
@@ -746,18 +829,7 @@ impl BindGroupCache {
             let mut inner = shard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !inner.sets.is_empty()
-                && let Some((way, bg)) =
-                    inner.sets[set_idx]
-                        .iter()
-                        .enumerate()
-                        .find_map(|(way, slot)| {
-                            let entry = slot.as_ref()?;
-                            entry
-                                .matches(key_hash, canonical, key)
-                                .then(|| (way, entry.bind_group.clone()))
-                        })
-            {
+            if let Some((way, bg)) = inner.find_matching_way(set_idx, key_hash, canonical, key) {
                 inner.ref_bits[set_idx] |= 1_u8 << way;
                 inner.hits = inner.hits.saturating_add(1);
                 return bg;
@@ -785,29 +857,27 @@ impl BindGroupCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inner.generation == observed_gen {
                 inner.ensure_sets();
-                let mut existing = None;
-                for (way, entry) in inner.sets[set_idx].iter().enumerate() {
-                    if let Some(e) = entry
-                        && e.matches(key_hash, canonical, key)
-                    {
-                        existing = Some((way, e.bind_group.clone()));
-                        break;
-                    }
-                }
-                if let Some((way, bg)) = existing {
+                if let Some((way, bg)) = inner.find_matching_way(set_idx, key_hash, canonical, key)
+                {
                     inner.ref_bits[set_idx] |= 1_u8 << way;
                     (bg, Some(candidate))
-                } else if let Some(empty_idx) = inner.sets[set_idx].iter().position(Option::is_none)
-                {
-                    inner.sets[set_idx][empty_idx] = Some(candidate);
-                    inner.ref_bits[set_idx] |= 1_u8 << empty_idx;
-                    inner.entries = inner.entries.saturating_add(1);
-                    (bind_group, None)
                 } else {
-                    let victim = inner.clock_select_victim(set_idx);
-                    inner.evictions = inner.evictions.saturating_add(1);
-                    let evicted = inner.sets[set_idx][victim].replace(candidate);
-                    (bind_group, evicted)
+                    let occ = inner.way_occupied[set_idx];
+                    let tag = BindGroupShard::tag_of(key_hash);
+                    if occ == u8::MAX {
+                        let victim = inner.clock_select_victim(set_idx);
+                        inner.evictions = inner.evictions.saturating_add(1);
+                        inner.way_tags[set_idx][victim] = tag;
+                        let evicted = inner.sets[set_idx][victim].replace(candidate);
+                        (bind_group, evicted)
+                    } else {
+                        let empty_idx = (!occ).trailing_zeros() as usize;
+                        inner.sets[set_idx][empty_idx] = Some(candidate);
+                        inner.mark_way_occupied(set_idx, empty_idx, tag);
+                        inner.ref_bits[set_idx] |= 1_u8 << empty_idx;
+                        inner.entries = inner.entries.saturating_add(1);
+                        (bind_group, None)
+                    }
                 }
             } else {
                 // If `clear()` ran while we were building the bind group outside
@@ -1285,6 +1355,133 @@ mod tests {
                 "clear on cold shard must stay unallocated"
             );
             assert_eq!(guard.generation, 1);
+            assert_eq!(guard.occupied_sets, [0; 2]);
+            assert!(guard.way_occupied.iter().all(|&w| w == 0));
         }
+    }
+
+    #[test]
+    fn occupancy_masks_and_tags_stay_exact_across_selective_eviction_and_clear() {
+        let Ok(device) = WgpuDevice::try_default_with_limits(
+            "hephaestus-bgcache-occupancy-test",
+            wgpu::Limits::default(),
+        ) else {
+            return;
+        };
+        let assert_shard_invariants = |cache: &BindGroupCache| {
+            for shard in &cache.shards {
+                let guard = shard.lock().expect("lock");
+                let mut total_entries = 0_usize;
+                for set_idx in 0..SETS_PER_SHARD {
+                    let expected_set_bit =
+                        (guard.occupied_sets[set_idx >> 6] & (1_u64 << (set_idx & 63))) != 0;
+                    let way_mask = guard.way_occupied[set_idx];
+                    assert_eq!(expected_set_bit, way_mask != 0);
+                    if guard.sets.is_empty() {
+                        assert_eq!(way_mask, 0);
+                        continue;
+                    }
+                    for way in 0..NUM_WAYS {
+                        let bit_set = (way_mask & (1_u8 << way)) != 0;
+                        match guard.sets[set_idx][way].as_ref() {
+                            Some(entry) => {
+                                assert!(bit_set, "occupied way missing mask bit");
+                                assert_eq!(
+                                    guard.way_tags[set_idx][way],
+                                    BindGroupShard::tag_of(entry.key_hash)
+                                );
+                                total_entries += 1;
+                            }
+                            None => assert!(!bit_set, "empty way has stale mask bit"),
+                        }
+                    }
+                }
+                assert_eq!(guard.entries, total_entries);
+            }
+        };
+
+        let cache = BindGroupCache::new();
+        let uniform = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("u"),
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let ro_a = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ro-a"),
+            size: 1024,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let ro_b = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ro-b"),
+            size: 1024,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let rw = device.inner().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rw"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let u_size = NonZeroU64::new(256);
+
+        for sz in [16_u64, 32, 64, 128] {
+            let _ = cache.get_or_create(
+                device.inner(),
+                DynamicLayoutKind::ElemUnary,
+                "a",
+                &[
+                    (&uniform, u_size),
+                    (&ro_a, NonZeroU64::new(sz)),
+                    (&rw, None),
+                ],
+                true,
+            );
+            let _ = cache.get_or_create(
+                device.inner(),
+                DynamicLayoutKind::ElemUnary,
+                "b",
+                &[
+                    (&uniform, u_size),
+                    (&ro_b, NonZeroU64::new(sz)),
+                    (&rw, None),
+                ],
+                true,
+            );
+        }
+        assert_eq!(cache.stats().entries, 8);
+        assert_shard_invariants(&cache);
+
+        // Evict only ro_a entries; ro_b entries must remain live and hittable.
+        cache.evict_buffer_refs(&[&ro_a]);
+        assert_eq!(cache.stats().entries, 4);
+        assert_shard_invariants(&cache);
+
+        let before_hits = cache.stats().hits;
+        for sz in [16_u64, 32, 64, 128] {
+            let _ = cache.get_or_create(
+                device.inner(),
+                DynamicLayoutKind::ElemUnary,
+                "b-hit",
+                &[
+                    (&uniform, u_size),
+                    (&ro_b, NonZeroU64::new(sz)),
+                    (&rw, None),
+                ],
+                true,
+            );
+        }
+        assert_eq!(cache.stats().hits, before_hits + 4);
+        assert_shard_invariants(&cache);
+
+        // Evict ro_b; all occupancy masks must return to zero.
+        cache.evict_buffer_refs(&[&ro_b]);
+        assert_eq!(cache.stats().entries, 0);
+        assert_shard_invariants(&cache);
+
+        cache.clear();
+        assert_shard_invariants(&cache);
     }
 }

@@ -1,6 +1,6 @@
 //! Transient buffer and readback-completion pooling.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -154,6 +154,9 @@ impl Drop for MapCompletion {
             // The release prevents a later acquirer from resetting the slot
             // before both the reader and callback have finished with it.
             slot.retained_claimed.store(false, Ordering::Release);
+            if *index < u64::BITS as usize {
+                pool.free_mask.fetch_or(1_u64 << *index, Ordering::Release);
+            }
         }
     }
 }
@@ -168,17 +171,26 @@ impl Drop for MapCompletion {
 #[derive(Debug)]
 pub(crate) struct MapCompletionPool {
     slots: Box<[MapCompletionSlot]>,
+    /// Bit `i` (for `i < min(slots.len(), 64)`) is 1 while `slots[i]` is free,
+    /// enabling O(1) slot acquisition without scanning claimed slots' cache lines.
+    free_mask: AtomicU64,
     #[cfg(test)]
     overflow_allocations: std::sync::atomic::AtomicU64,
 }
 
 impl MapCompletionPool {
     pub(crate) fn new(retained_capacity: usize) -> Self {
-        let slots = (0..retained_capacity)
+        let slots: Box<[MapCompletionSlot]> = (0..retained_capacity)
             .map(|_| MapCompletionSlot::new())
             .collect();
+        let initial_mask = match retained_capacity {
+            0 => 0,
+            n if n >= u64::BITS as usize => u64::MAX,
+            n => (1_u64 << n) - 1,
+        };
         Self {
             slots,
+            free_mask: AtomicU64::new(initial_mask),
             #[cfg(test)]
             overflow_allocations: std::sync::atomic::AtomicU64::new(0),
         }
@@ -189,7 +201,31 @@ impl MapCompletionPool {
     /// This must run before queue submission so capacity overflow cannot make
     /// an already-dispatched transfer fallible due to a host allocation.
     pub(crate) fn acquire(self: &Arc<Self>) -> (MapCompletion, MapCompletion) {
-        for (index, slot) in self.slots.iter().enumerate() {
+        let mut mask = self.free_mask.load(Ordering::Acquire);
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            let bit = 1_u64 << index;
+            match self.free_mask.compare_exchange_weak(
+                mask,
+                mask & !bit,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let slot = &self.slots[index];
+                    slot.retained_claimed.store(true, Ordering::Release);
+                    slot.state.store(MAP_PENDING, Ordering::Relaxed);
+                    slot.retained_users.store(2, Ordering::Relaxed);
+                    return (
+                        MapCompletion::retained(Arc::clone(self), index),
+                        MapCompletion::retained(Arc::clone(self), index),
+                    );
+                }
+                Err(actual) => mask = actual,
+            }
+        }
+
+        for (offset, slot) in self.slots.iter().skip(u64::BITS as usize).enumerate() {
             // Read-only pre-check avoids taking exclusive cache-line ownership
             // (RFO) on slots already claimed by concurrent readbacks.
             if slot.retained_claimed.load(Ordering::Relaxed) {
@@ -202,6 +238,7 @@ impl MapCompletionPool {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                let index = u64::BITS as usize + offset;
                 slot.state.store(MAP_PENDING, Ordering::Relaxed);
                 slot.retained_users.store(2, Ordering::Relaxed);
                 return (
@@ -481,5 +518,48 @@ mod completion_tests {
         assert_eq!(pool.retained_in_flight_count(), 1);
         drop(cancelled_callback);
         assert_eq!(pool.retained_in_flight_count(), 0);
+    }
+
+    #[test]
+    fn free_mask_handles_zero_and_beyond_64_retained_slots() {
+        let empty = Arc::new(MapCompletionPool::new(0));
+        assert_eq!(empty.free_mask.load(Ordering::Relaxed), 0);
+        let (r0, c0) = empty.acquire();
+        assert_eq!(empty.overflow_allocation_count(), 1);
+        drop(r0);
+        drop(c0);
+
+        let large = Arc::new(MapCompletionPool::new(66));
+        assert_eq!(large.free_mask.load(Ordering::Relaxed), u64::MAX);
+        let mut held: Vec<(MapCompletion, MapCompletion)> =
+            (0..66).map(|_| large.acquire()).collect();
+        assert_eq!(large.retained_in_flight_count(), 66);
+        assert_eq!(large.overflow_allocation_count(), 0);
+        assert_eq!(large.free_mask.load(Ordering::Relaxed), 0);
+
+        // 67th concurrent acquisition overflows.
+        let (ov_r, ov_c) = large.acquire();
+        assert_eq!(large.overflow_allocation_count(), 1);
+        drop(ov_r);
+        drop(ov_c);
+
+        // Release one slot in the 0..64 bitmask range and one slot in the >= 64 tail.
+        drop(held.swap_remove(65));
+        drop(held.swap_remove(3));
+        assert_eq!(large.retained_in_flight_count(), 64);
+        assert_eq!(large.free_mask.load(Ordering::Relaxed), 1_u64 << 3);
+
+        // Re-acquiring 2 slots reuses both the bitmask slot and the tail slot with zero overflow.
+        let reuse_a = large.acquire();
+        let reuse_b = large.acquire();
+        assert_eq!(large.retained_in_flight_count(), 66);
+        assert_eq!(large.overflow_allocation_count(), 1);
+        assert_eq!(large.free_mask.load(Ordering::Relaxed), 0);
+
+        drop(reuse_a);
+        drop(reuse_b);
+        drop(held);
+        assert_eq!(large.retained_in_flight_count(), 0);
+        assert_eq!(large.free_mask.load(Ordering::Relaxed), u64::MAX);
     }
 }
