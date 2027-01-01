@@ -31,7 +31,11 @@ impl WgpuDevice {
     ) -> Result<wgpu::Buffer> {
         let label = descriptor.label.unwrap_or("WGPU buffer");
         self.validate_buffer_size(descriptor.size, label)?;
-        match self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor))) {
+        match self.scoped_operation(label, || {
+            #[cfg(all(test, feature = "decomposition"))]
+            super::qualification_allocations::record(descriptor.size);
+            Ok(self.device.create_buffer(descriptor))
+        }) {
             Ok(buffer) => Ok(buffer),
             Err(HephaestusError::AllocationFailed { .. }) => {
                 // Reclaim idle slab (and scratch via drain_storage_pool), staging,
@@ -40,7 +44,11 @@ impl WgpuDevice {
                 self.clear_staging_pool();
                 self.uniform_pool.clear();
                 self.clear_uniform_arena_pool();
-                self.scoped_operation(label, || Ok(self.device.create_buffer(descriptor)))
+                self.scoped_operation(label, || {
+                    #[cfg(all(test, feature = "decomposition"))]
+                    super::qualification_allocations::record(descriptor.size);
+                    Ok(self.device.create_buffer(descriptor))
+                })
             }
             Err(error) => Err(error),
         }
