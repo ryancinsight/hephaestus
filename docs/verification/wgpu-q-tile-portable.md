@@ -15,6 +15,9 @@ selects the original one-column shader for m ≤ 256 and the four-column shader
 otherwise. That row-span boundary is the original workgroup width, not a
 device/profile/timing decision. Both use one fixed marker per shader and
 1 KiB scratch, with one cache lookup and no new per-dispatch allocation.
+A mixed-shape cold run can compile and retain two pipeline entries per device
+instead of one; warm calls reuse their respective entry. Retained compiled
+pipeline bytes are not inferred from unchanged buffer descriptor requests.
 
 ## Qualification on the current provider line
 
