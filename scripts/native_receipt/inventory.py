@@ -42,9 +42,9 @@ class ReviewedListing:
     cases: tuple[tuple[str, str, bool, str], ...]
 
 
-def parse_listing(raw: bytes, policy: ReviewedListing, package_ids: dict[str, str]):
+def observe_listing(raw: bytes, package_ids: dict[str, str]) -> ReviewedListing:
+    """Diagnostic candidate projection only, never independently reviewed policy."""
     check(isinstance(raw, bytes) and 0 < len(raw) <= MAX_LIST, "invalid nextest listing bytes")
-    check(type(policy) is ReviewedListing, "independent listing contract required")
     doc = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_number, parse_float=reject_number)
     check(type(doc) is dict and set(doc) == {"rust-build-meta", "test-count", "rust-suites"},
           "invalid full nextest listing schema")
@@ -83,8 +83,14 @@ def parse_listing(raw: bytes, policy: ReviewedListing, package_ids: dict[str, st
     check(seen_packages == set(package_ids), "missing selected package in nextest list")
     check(type(doc["test-count"]) is int and doc["test-count"] == len(cases),
           "inexact nextest listed case count")
-    check(tuple(sorted(binaries)) == policy.binaries and tuple(sorted(cases)) == policy.cases,
+    return ReviewedListing(tuple(sorted(binaries)),tuple(sorted(cases)))
+
+
+def parse_listing(raw: bytes, policy: ReviewedListing, package_ids: dict[str, str]):
+    check(type(policy) is ReviewedListing, "independent listing contract required")
+    observed = observe_listing(raw,package_ids)
+    check(observed == policy,
           "missing, substituted, skipped or unreviewed nextest inventory")
-    passed = tuple((binary, name) for binary, name, _, reason in cases if not reason)
-    skipped = tuple((binary, name) for binary, name, _, reason in cases if reason)
+    passed = tuple((binary, name) for binary, name, _, reason in observed.cases if not reason)
+    skipped = tuple((binary, name) for binary, name, _, reason in observed.cases if reason)
     return passed, skipped, hashlib.sha256(raw).hexdigest()

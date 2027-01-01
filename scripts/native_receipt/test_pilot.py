@@ -51,7 +51,7 @@ def phases(adapter):
     return lines
 
 
-def fixture(mode):
+def fixture(mode, *, typed=False):
     backend, default, count, total, skipped = MODES[mode]
     adapter = CPU if backend == "Vulkan" else METAL
     names = parse_inventory(REGISTRATION, default_features=default)
@@ -75,8 +75,14 @@ def fixture(mode):
             lines.append(f"wgpu-contract {j}/{count} begin {name}")
             if default and name == "contract::qr_accumulated_q_matches_host_reference":
                 lines.extend(phases(adapter))
-            if backend == "Metal" and name in F64_CAPABILITY:
-                lines.append(F64_CAPABILITY[name])
+            if name in F64_CAPABILITY:
+                if typed:
+                    supported = backend == "Vulkan"
+                    lines.append(f"wgpu-contract f64 {name} acquired supported={str(supported).lower()} adapter={adapter}")
+                    result = "numeric_complete" if supported else "feature_unavailable"
+                    lines.append(f"wgpu-contract f64 {name} {result}")
+                elif backend == "Metal":
+                    lines.append(F64_CAPABILITY[name])
             elapsed = 20 if default and name == "contract::qr_accumulated_q_matches_host_reference" else 1
             lines.append(f"wgpu-contract {j}/{count} end {name} elapsed_ms={elapsed} failed=false")
         lines.append(f"[contract summary] {count} cases in 0.75 s; top 10 slowest:")
@@ -125,6 +131,37 @@ class Pilot(unittest.TestCase):
         self.assertEqual(observations["no_unavailable_notice_cases"],[name])
         self.assertIs(observations["numeric_execution_verified_by_trace"],False)
         self.assertEqual(both["raw_trace_sha256"],hashlib.sha256(without).hexdigest())
+
+    def test_typed_capability_evidence(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                raw,listing,policy,packages=fixture(mode,typed=True)
+                result=pilot_mode(raw,encode(listing),mode,REGISTRATION,policy,packages,typed_f64=True)
+                cap=result["optional_f64_capability"]
+                expected=list(F64_CAPABILITY)
+                self.assertEqual(cap["numeric_completion_cases"],expected if mode=="wgpu-default" else [])
+                self.assertEqual(cap["reported_unavailable_cases"],[] if mode=="wgpu-default" else expected)
+                self.assertEqual(result["raw_trace_sha256"],hashlib.sha256(raw).hexdigest())
+                name=next(iter(F64_CAPABILITY))
+                prefix=f"wgpu-contract f64 {name} ".encode()
+                lines=raw.splitlines()
+                pos=next(i for i,line in enumerate(lines) if line.startswith(prefix+b"acquired"))
+                for mutation in (
+                    lines[:pos]+lines[pos+2:],
+                    lines[:pos]+[prefix+b"acquisition_error kind=DeviceUnavailable"]+lines[pos+2:],
+                    lines[:pos]+[lines[pos].replace(b"supported=true",b"supported=false").replace(
+                        b"supported=false",b"supported=unknown")]+lines[pos+1:],
+                    lines[:pos]+[lines[pos],prefix+b"feature_unavailable" if mode=="wgpu-default" else prefix+b"numeric_complete"]+lines[pos+2:],
+                    lines[:pos]+[lines[pos],lines[pos+1],lines[pos+1]]+lines[pos+2:],
+                    lines[:pos]+[lines[pos].replace(b'vendor: 65541',b'vendor: 1').replace(b'vendor: 0',b'vendor: 1')]+lines[pos+1:],
+                ):
+                    with self.assertRaises(ValueError):
+                        pilot_mode(b"\n".join(mutation),encode(listing),mode,REGISTRATION,policy,packages,typed_f64=True)
+                legacy,*_=fixture(mode)
+                with self.assertRaises(ValueError):
+                    pilot_mode(legacy,encode(listing),mode,REGISTRATION,policy,packages,typed_f64=True)
+                with self.assertRaises(ValueError):
+                    pilot_mode(raw,encode(listing),mode,REGISTRATION,policy,packages)
 
     def test_trace_mutations(self):
         raw, listing, policy, packages = fixture("wgpu-default")

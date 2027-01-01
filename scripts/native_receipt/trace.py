@@ -19,11 +19,7 @@ CFG = {
     '#[cfg(any(feature = "decomposition", feature = "sparse"))]',
 }
 MAX_TRACE_BYTES = 16 * 1024 * 1024
-F64_CAPABILITY = {
-    "dense_vector_contracts::wgpu_satisfies_the_dense_vector_contract_f64": "skipping WGPU f64 dense-vector conformance: ShaderF64 unavailable",
-    "dot_contracts::wgpu_satisfies_the_dot_contract_f64": "skipping WGPU f64 dot conformance: ShaderF64 unavailable",
-    "retained_reduction_contracts::wgpu_satisfies_the_retained_reduction_contract_f64": "skipping WGPU f64 retained-reduction conformance: ShaderF64 unavailable",
-}
+from .capability import F64_CAPABILITY, legacy_observations, typed_case, typed_observations
 
 def parse_inventory(source: str, *, default_features: bool) -> tuple[str, ...]:
     """Read this exact Rust registration macro, failing on new unsupported syntax."""
@@ -59,7 +55,7 @@ def reserved(line: str) -> bool:
 
 
 def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: bool,
-                 libtest_seconds: Decimal) -> dict:
+                 libtest_seconds: Decimal, typed_f64: bool = False) -> dict:
     """Strict serial inner trace; QR evidence belongs to its named numerical case."""
     check(backend in {"Vulkan", "Metal"}, "unsupported required backend")
     check(0 < len(raw) <= MAX_TRACE_BYTES, "invalid trace size")
@@ -80,7 +76,7 @@ def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: boo
         elif END.fullmatch(line):
             active = None
         elif not reserved(line):
-            check(active in F64_CAPABILITY and F64_CAPABILITY[active] == line
+            check(not typed_f64 and active in F64_CAPABILITY and F64_CAPABILITY[active] == line
                   and active not in notices, "unknown inner stderr event")
             notices.add(active)
     markers = [line for line in lines if reserved(line)]
@@ -89,7 +85,7 @@ def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: boo
     check(adapter is not None, "required device acquisition not proven")
     adapter_fields = verify_adapter(adapter[2], backend)
     acquired_ms = int(adapter[1])
-    durations, phases = [], {}
+    durations, phases, cap_cases = [], {}, {}
     pos = 2
     for index, name in enumerate(expected, 1):
         check(pos < len(markers), "missing case start")
@@ -98,6 +94,9 @@ def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: boo
         check(begin is not None and begin.groups() == identity, "out-of-order or substituted case")
         pos += 1
         phase_ms = 0
+        if typed_f64 and name in F64_CAPABILITY:
+            cap_cases[name] = typed_case(markers, pos, name, backend, adapter_fields)
+            pos += 2
         if name == "contract::qr_accumulated_q_matches_host_reference":
             check(default and not phases and pos + 21 < len(markers), "incomplete QR case")
             phases, actual_adapter = qr_trace(markers[pos:pos + 21], backend)
@@ -129,23 +128,13 @@ def verify_trace(raw: bytes, expected: Sequence[str], backend: str, default: boo
     check(len(top) == 10 and all(h is not None and h[2] in expected for h in top)
           and len({h[2] for h in top}) == 10, "invalid exact owner top-10 diagnostic")
     # Top-10 values are display-only; they do not establish measured duration.
-    # These three optional tests can return silently on a failed acquisition
-    # (.ok()?) so absence of a notice does NOT prove numerical F64 execution.
-    # Keep the actual observed negative capability path separate from the
-    # completed registered-case count. No capability admission policy here.
-    unavailable = [name for name in expected if name in notices]
-    no_notice = [name for name in expected if name in F64_CAPABILITY and name not in notices]
     return {
         "backend": backend, "adapter": adapter_fields, "case_count": len(expected),
         "trace_sha256": hashlib.sha256(raw).hexdigest(),
         "inventory_sha256": hashlib.sha256("\n".join(expected).encode()).hexdigest(),
         "qr_phases_ms": phases,
-        "optional_f64_capability": {
-            "reported_unavailable_cases": unavailable,
-            "reported_unavailable_count": len(unavailable),
-            "no_unavailable_notice_cases": no_notice,
-            "numeric_execution_verified_by_trace": False,
-        },
+        "optional_f64_capability": (typed_observations(expected, cap_cases) if typed_f64
+                                    else legacy_observations(expected, notices)),
     }
 
 
@@ -315,7 +304,7 @@ def invocation(raw: bytes, *, total: int, skipped: int, listed: int, skipped_bin
     return contents, seconds, suite_seconds, libtest
 
 
-def mode_trace(raw: bytes, mode: str, registration: str, expected_passed, listed: int, filtered_out: int):
+def mode_trace(raw: bytes, mode: str, registration: str, expected_passed, listed: int, filtered_out: int, *, typed_f64: bool = False):
     check(mode in MODES, "unknown native mode")
     backend, default, cases, total, skipped = MODES[mode]
     expected = parse_inventory(registration, default_features=default)
@@ -323,7 +312,7 @@ def mode_trace(raw: bytes, mode: str, registration: str, expected_passed, listed
     contents, seconds, suite_seconds, libtest = invocation(
         raw, total=total, skipped=skipped, listed=listed, skipped_binaries=0,
         test=AGGREGATE, filtered_out=filtered_out, expected_passed=expected_passed)
-    result = verify_trace("\n".join(contents).encode(), expected, backend, default, libtest)
+    result = verify_trace("\n".join(contents).encode(), expected, backend, default, libtest, typed_f64)
     result["raw_trace_sha256"] = hashlib.sha256(raw).hexdigest()
     result["aggregate_seconds"] = float(seconds)
     result["outer_suite_seconds"] = float(suite_seconds)
@@ -341,7 +330,7 @@ def isolated_trace(raw: bytes, backend: str, listed: int, skipped_binaries: int)
             "raw_trace_sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def pilot_mode(raw, listing, mode, registration, reviewed, package_ids):
+def pilot_mode(raw, listing, mode, registration, reviewed, package_ids, *, typed_f64: bool = False):
     """Prospective parser only; never sufficient to issue a trusted receipt."""
     from .inventory import parse_listing
     check(mode in MODES, "unknown native mode")
@@ -355,7 +344,7 @@ def pilot_mode(raw, listing, mode, registration, reviewed, package_ids):
           and all(status == "listed" for _, _, _, status in reviewed.binaries),
           "wrong exact unfiltered native selection")
     filtered_out = sum(binary == AGGREGATE[0] for binary, _, _, _ in reviewed.cases) - 1
-    result = mode_trace(raw, mode, registration, passed, len(reviewed.binaries), filtered_out)
+    result = mode_trace(raw, mode, registration, passed, len(reviewed.binaries), filtered_out, typed_f64=typed_f64)
     result["full_nextest_listing_sha256"] = sha
     return result
 
