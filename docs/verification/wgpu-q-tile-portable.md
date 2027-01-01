@@ -21,8 +21,12 @@ pipeline bytes are not inferred from unchanged buffer descriptor requests.
 
 ## Qualification on the current provider line
 
-This candidate starts from owner master `f4f49c847de08d46895ac9887a332dce8be64c0c`
-and keeps its original registry lock and all #718 behavior. It does not
+This refreshed candidate starts from owner master `20a9baf3e0a7f41852c913151daa162f55910b3c`
+(#728, closing #725) and keeps its exact lock and all #718/#728 behavior.
+The owner advanced local WGPU to 0.51.17 and Host to 0.50.9 without changing
+external provider identities. Its cache, batch, readback and storage-pool
+changes affect measured submission/wait paths; previous timings cannot
+qualify this refreshed source. It does not
 merge the separate #713 dependency migration, change the owner provider
 guard, bump versions, modify release policy, or carry experimental
 artifact, paired-performance or allocation instrumentation into production.
@@ -96,6 +100,21 @@ pair or default allocation run followed the failed test. Metal release
 failure or a reason to relax the checks. The new deterministic row-span
 selection retains the original shorter reduction for small matrices;
 actual paired current-lock native requalification is still required.
+
+## Row-span repair on the earlier owner graph, #727 (held)
+
+The next current-lock experiment (run 53091582379) at overlay
+cd0cdbff7f3bc63a2154c1bd67c97f8a34f99544 used the original one-column
+shader for rows ≤256. On that prior graph, all numerical and warm
+descriptor checks passed, but Vulkan default 70×35 wait/total ratios
+1.0614/1.0629 exceeded 1.05. Metal release 70×35 likewise exceeded the
+unchanged gate (1.0550/1.0530), and some short boundary 255×9 and 256×9
+ratios also failed. This does not establish a causal explanation for
+runtime variation of the identical-source short route. The failed
+receipts remain binding historical evidence; #728 genuinely changes
+underlying timing paths and mandates a fresh same-owner-graph comparison,
+not a rerun or claim of qualified publication. The unchanged paired
+repetitions and limits, including all six boundary shapes, remain required.
 
 Before any merge or release: review the exact source and new case inventory,
 run both actual native jobs on the exact candidate including the old full
