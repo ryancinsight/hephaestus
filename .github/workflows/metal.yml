@@ -81,11 +81,13 @@ jobs:
         env:
           WGPU_BACKEND: metal
           HEPHAESTUS_WGPU_REQUIRE_DEVICE: "1"
+          HEPHAESTUS_CONTRACT_TIMING: "1"
           HEPHAESTUS_METAL_REQUIRE_DEVICE: "1"
           RUSTDOCFLAGS: "-D warnings"
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/check_qr_provider.py
           cargo "+$RUST_TOOLCHAIN" clippy --package hephaestus-wgpu --package hephaestus-metal \
             --all-targets --no-deps --locked -- -D warnings
           cargo "+$RUST_TOOLCHAIN" clippy --package hephaestus-wgpu \
@@ -96,6 +98,9 @@ jobs:
             --no-default-features --locked
           cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu \
             --package hephaestus-metal --locked
+          cargo "+$RUST_TOOLCHAIN" nextest run --package hephaestus-wgpu --locked \
+            --run-ignored only --no-tests fail --success-output immediate \
+            -E 'binary(=contracts) & test(=contract::qr::isolated_qr_accumulated_q)'
           cargo "+$RUST_TOOLCHAIN" test --package hephaestus-wgpu --package hephaestus-metal \
             --doc --locked
           cargo "+$RUST_TOOLCHAIN" doc --package hephaestus-wgpu --package hephaestus-metal \
