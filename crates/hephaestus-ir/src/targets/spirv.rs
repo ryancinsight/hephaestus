@@ -2,6 +2,8 @@
 //! writing directly into `mnemosyne-arena` [`EmitWorkspace`] word buffers
 //! with zero `naga` dependency.
 
+mod control;
+use control::{SpvControl, SpvControlStack};
 mod intern;
 use intern::WordKind;
 mod verify;
@@ -13,9 +15,9 @@ use crate::arena::{EmitWorkspace, spirv::Rows};
 use crate::error::{IrError, Result};
 use crate::ir::{
     BinaryOp, BindingId, BindingKind, BufferAccess, BuiltinId, CompareOp, ComputeModule, Inst,
-    LogicalOp, UnaryOp, VarId,
+    LogicalOp, UnaryOp,
 };
-use crate::scalar::{IrType, ScalarType, ValueId};
+use crate::scalar::{IrType, ScalarType};
 use crate::targets::UsedBuiltins;
 
 /// SPIR-V 1.3 magic number (`0x0723_0203`).
@@ -282,87 +284,6 @@ impl<'a> SpirvEmitter<'a> {
         let id = self.next_id;
         self.next_id += 1;
         id
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SpvControl {
-    If {
-        else_label: u32,
-        merge_label: u32,
-        in_else: bool,
-    },
-    For {
-        var: VarId,
-        step: ValueId,
-        header_label: u32,
-        cont_label: u32,
-        merge_label: u32,
-    },
-    Loop {
-        header_label: u32,
-        cont_label: u32,
-        merge_label: u32,
-    },
-}
-
-struct SpvControlStack {
-    inline: [Option<SpvControl>; 16],
-    inline_len: usize,
-    overflow: Vec<SpvControl>,
-}
-
-impl SpvControlStack {
-    const fn new() -> Self {
-        Self {
-            inline: [None; 16],
-            inline_len: 0,
-            overflow: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, frame: SpvControl) {
-        if self.inline_len < self.inline.len() {
-            self.inline[self.inline_len] = Some(frame);
-            self.inline_len += 1;
-        } else {
-            self.overflow.push(frame);
-        }
-    }
-
-    fn pop(&mut self) -> Option<SpvControl> {
-        if let Some(frame) = self.overflow.pop() {
-            return Some(frame);
-        }
-        if self.inline_len > 0 {
-            self.inline_len -= 1;
-            return self.inline[self.inline_len].take();
-        }
-        None
-    }
-
-    fn last_mut(&mut self) -> Option<&mut SpvControl> {
-        if !self.overflow.is_empty() {
-            return self.overflow.last_mut();
-        }
-        if self.inline_len > 0 {
-            return self.inline[self.inline_len - 1].as_mut();
-        }
-        None
-    }
-
-    fn find_loop_merge(&self) -> Option<u32> {
-        for f in self.overflow.iter().rev() {
-            if let SpvControl::Loop { merge_label, .. } = f {
-                return Some(*merge_label);
-            }
-        }
-        for slot in self.inline[..self.inline_len].iter().rev() {
-            if let Some(SpvControl::Loop { merge_label, .. }) = slot {
-                return Some(*merge_label);
-            }
-        }
-        None
     }
 }
 
@@ -699,7 +620,7 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
     // Map IR ValueId -> SPIR-V <id>
     let val_ids = &mut ws.spv_val_ids;
     val_ids.resize(module.value_count(), 0);
-    let mut cf_stack = SpvControlStack::new();
+    let mut cf_stack = SpvControlStack::new(&mut ws.spv_control);
     let mut block_terminated = false;
     let mut dead_depth: usize = 0;
 
@@ -1284,17 +1205,11 @@ pub fn emit_spirv<'a>(module: &ComputeModule, ws: &'a mut EmitWorkspace) -> Resu
                 block_terminated = false;
             }
             Inst::Else => {
-                if let Some(SpvControl::If {
-                    else_label,
-                    merge_label,
-                    in_else,
-                }) = cf_stack.last_mut()
-                {
+                if let Some((else_label, merge_label)) = cf_stack.enter_else() {
                     if !block_terminated {
-                        encode_op(em.sec_body, OP_BRANCH, &[*merge_label]);
+                        encode_op(em.sec_body, OP_BRANCH, &[merge_label]);
                     }
-                    encode_op(em.sec_body, OP_LABEL, &[*else_label]);
-                    *in_else = true;
+                    encode_op(em.sec_body, OP_LABEL, &[else_label]);
                     block_terminated = false;
                 }
             }

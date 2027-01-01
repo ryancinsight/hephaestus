@@ -1,5 +1,11 @@
 # Changelog
 
+## hephaestus-ir 0.2.2 — Unreleased
+
+### Changed
+
+- Reuse Mnemosyne storage for control frames beyond sixteen levels during SPIR-V emission (#733).
+
 ## hephaestus-ir 0.2.1 — Unreleased
 
 ### Fixed

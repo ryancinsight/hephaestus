@@ -36,6 +36,13 @@ impl<const N: usize> Rows<N> {
     }
 
     #[inline]
+    pub(crate) fn pop(&mut self) -> Option<[u32; N]> {
+        let row = *self.rows().last()?;
+        self.0.truncate(self.0.len() - N);
+        Some(row)
+    }
+
+    #[inline]
     pub(crate) fn rows(&self) -> &[[u32; N]] {
         self.0.as_slice().as_chunks::<N>().0
     }

@@ -1,5 +1,21 @@
 # Gap Audit - hephaestus
 
+## IR 0.2.2 [patch] — Control storage (#733)
+
+At 65e4d153 each invocation allocated a new overflow vector above depth 16.
+Keep shallow frames inline and store deeper frames in five-word Mnemosyne
+rows. The tag encodes the counted variable without truncating any label.
+Each pop removes one whole row. Reset drops the logical length before reuse
+even when a double-precision transcendental interrupts a nested branch.
+The workspace retains peak capacity until dropped.
+
+A release-mode System allocator counter around public emission of nested
+loops and selections at depths 15, 16, 17, 18, 19 and 33 measured warm calls
+of 0, 0, 1, 1, 1 and 4 on the base and zero throughout on the candidate.
+Cold counts and bytes match. All six outputs match byte for byte and pass
+spirv-val for SPIR-V 1.3. The public regression checks actual merge operands
+including a spilled counted loop. Hosted and published verification remain open.
+
 ## IR 0.2.1 [patch] — SPIR-V workspace (#732)
 
 At 54d0006e, the public verifier accepted an otherwise valid SAXPY module
