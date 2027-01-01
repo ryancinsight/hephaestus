@@ -27,7 +27,9 @@ use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::pool::PooledBuffer;
 use eunomia::Pod;
 use hephaestus_core::{HephaestusError, Result};
+use smallvec::SmallVec;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Capacity in bytes of each pooled batch uniform arena buffer (512 KiB =
@@ -175,11 +177,16 @@ pub(super) struct BatchInner {
 
 #[inline]
 fn checked_round_up(value: usize, align: usize) -> Option<usize> {
-    let rem = value % align;
-    if rem == 0 {
-        Some(value)
+    if align.is_power_of_two() {
+        let mask = align - 1;
+        value.checked_add(mask).map(|v| v & !mask)
     } else {
-        value.checked_add(align - rem)
+        let rem = value % align;
+        if rem == 0 {
+            Some(value)
+        } else {
+            value.checked_add(align - rem)
+        }
     }
 }
 
@@ -202,6 +209,12 @@ fn nonzero_uniform_size(padded_len: usize) -> Result<NonZeroU64> {
 /// Shared deferred command-encoder batching state for a [`WgpuDevice`].
 #[derive(Debug, Default)]
 pub(super) struct BatchState {
+    /// Mirror of `inner.depth`, updated under `inner` with `Release` so
+    /// unbatched dispatches can skip locking `inner` via an `Acquire` load.
+    pub(super) active_depth: AtomicUsize,
+    /// Mirror of `inner.encoder.is_some()`, updated under `inner` with
+    /// `Release` so `flush_batch()` can return lock-free when idle.
+    pub(super) has_encoder: AtomicBool,
     pub(super) inner: Mutex<BatchInner>,
 }
 
@@ -253,6 +266,9 @@ impl WgpuDevice {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.depth = state.depth.saturating_add(1);
+        self.batch_state
+            .active_depth
+            .store(state.depth, Ordering::Release);
         BatchGuard {
             device: self,
             closed: false,
@@ -269,13 +285,16 @@ impl WgpuDevice {
     /// Returns any WGPU validation or submission error reported when flushing
     /// the accumulated encoder.
     pub fn flush_batch(&self) -> Result<()> {
+        if !self.batch_state.has_encoder.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let payload = {
             let mut state = self
                 .batch_state
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Self::take_flush_payload(&mut state)
+            self.take_flush_payload(&mut state)
         };
         if let Some(payload) = payload {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
@@ -425,6 +444,16 @@ impl WgpuDevice {
                     "batch scratch request ({min_bytes} bytes) exceeds device storage limit ({max_scratch} bytes)"
                 ),
             });
+        }
+        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+            let unbatched_bytes = Self::aligned_size(min_bytes.max(16), 4)?.min(max_scratch);
+            let buf = self.allocate_buffer(&wgpu::BufferDescriptor {
+                label: Some("hephaestus-ephemeral-scratch"),
+                size: unbatched_bytes.max(min_bytes),
+                usage: SCRATCH_USAGES,
+                mapped_at_creation: false,
+            })?;
+            return Ok((buf, false));
         }
         let rounded = min_bytes
             .max(SCRATCH_MIN_BYTES)
@@ -625,6 +654,9 @@ impl WgpuDevice {
         &self,
         slices: [&[u8]; N],
     ) -> Result<Option<StagedUniformGroup<N>>> {
+        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
         let mut padded = [0_usize; N];
         let mut sizes = [NonZeroU64::MIN; N];
         for i in 0..N {
@@ -684,7 +716,7 @@ impl WgpuDevice {
                         cursor = end;
                     }
                     if overflow {
-                        let payload = Self::take_flush_payload(&mut state);
+                        let payload = self.take_flush_payload(&mut state);
                         let (orphan_arena, orphan_staging) = if payload.is_none() {
                             (
                                 state.uniform_arena_buf.take(),
@@ -772,10 +804,11 @@ impl WgpuDevice {
         }
     }
 
-    fn take_flush_payload(state: &mut BatchInner) -> Option<BatchFlushPayload> {
+    fn take_flush_payload(&self, state: &mut BatchInner) -> Option<BatchFlushPayload> {
         state.encoder.as_ref()?;
         drop(state.compute_pass.take());
         let encoder = state.encoder.take()?;
+        self.batch_state.has_encoder.store(false, Ordering::Release);
         let uniforms = std::mem::take(&mut state.uniforms);
         let (arena_buf, staging) = if state.uniform_staging.is_empty() {
             // Keep an unused arena buffer attached to the batch if nothing was
@@ -807,10 +840,13 @@ impl WgpuDevice {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.depth = state.depth.saturating_sub(1);
+            self.batch_state
+                .active_depth
+                .store(state.depth, Ordering::Release);
             if state.depth > 0 {
                 return Ok(());
             }
-            let payload = Self::take_flush_payload(&mut state);
+            let payload = self.take_flush_payload(&mut state);
             let orphan_arena = state.uniform_arena_buf.take();
             let orphan_scratch = state.batch_scratch.take();
             let orphan_retired = std::mem::take(&mut state.retired_scratch);
@@ -885,7 +921,7 @@ impl WgpuDevice {
         &self,
         label: &'static str,
         encoder: wgpu::CommandEncoder,
-        uniforms: Vec<RetainedUniform>,
+        uniforms: SmallVec<[RetainedUniform; 4]>,
     ) -> Result<()> {
         let submit_result = self.scoped_operation(label, || {
             let _index = self.queue.submit(Some(encoder.finish()));
@@ -1018,6 +1054,20 @@ impl WgpuDevice {
         uniforms: impl IntoIterator<Item = RetainedUniform>,
         encode: impl FnOnce(&mut wgpu::ComputePass<'_>),
     ) -> Result<()> {
+        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                encode(&mut pass);
+            }
+            let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
+            return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
+        }
         let flush_payload = {
             let mut state = self
                 .batch_state
@@ -1036,8 +1086,8 @@ impl WgpuDevice {
                     });
                     encode(&mut pass);
                 }
-                let uniforms_vec: Vec<RetainedUniform> = uniforms.into_iter().collect();
-                return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);
+                let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
+                return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
             }
             // Move encoder then pass out so an unwind drops `pass` before
             // `encoder` without leaving a half-recorded pass in `BatchState`.
@@ -1061,10 +1111,11 @@ impl WgpuDevice {
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
                 drop(pass);
                 state.encoder = Some(encoder);
-                Self::take_flush_payload(&mut state)
+                self.take_flush_payload(&mut state)
             } else {
                 state.compute_pass = Some(pass);
                 state.encoder = Some(encoder);
+                self.batch_state.has_encoder.store(true, Ordering::Release);
                 None
             }
         };
@@ -1088,6 +1139,14 @@ impl WgpuDevice {
         uniforms: impl IntoIterator<Item = RetainedUniform>,
         encode: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> Result<()> {
+        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            encode(&mut encoder);
+            let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
+            return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
+        }
         let flush_payload = {
             let mut state = self
                 .batch_state
@@ -1100,8 +1159,8 @@ impl WgpuDevice {
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
                 encode(&mut encoder);
-                let uniforms_vec: Vec<RetainedUniform> = uniforms.into_iter().collect();
-                return self.submit_encoder_with_uniforms(label, encoder, uniforms_vec);
+                let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
+                return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
             }
             // Strictly end any open coalesced compute pass before raw encoder
             // commands (`clear_buffer`, `copy_buffer_to_buffer`, nested passes).
@@ -1119,9 +1178,10 @@ impl WgpuDevice {
             state.uniforms.extend(uniforms);
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
                 state.encoder = Some(encoder);
-                Self::take_flush_payload(&mut state)
+                self.take_flush_payload(&mut state)
             } else {
                 state.encoder = Some(encoder);
+                self.batch_state.has_encoder.store(true, Ordering::Release);
                 None
             }
         };

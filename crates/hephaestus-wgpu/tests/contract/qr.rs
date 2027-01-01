@@ -106,10 +106,20 @@ pub(crate) fn qr_accumulated_q_matches_host_reference() {
     let Some(device) = device_or_skip() else {
         return;
     };
+    eprintln!("accumulated Q adapter={:?}", device.adapter_info());
     // (m, n, exercises the device schedule)
     for (m, n, blocked_route) in [(70usize, 35usize, false), (2048usize, 129usize, true)] {
         qr_accumulated_q_contract_at_shape(&device, m, n, blocked_route);
     }
+}
+
+// Extra diagnostic run. The aggregate still invokes the same two shapes.
+#[cfg(feature = "decomposition")]
+#[test]
+#[ignore = "separate mandatory-adapter run in backend CI"]
+fn isolated_qr_accumulated_q() {
+    assert!(std::env::var_os("HEPHAESTUS_WGPU_REQUIRE_DEVICE").is_some());
+    qr_accumulated_q_matches_host_reference();
 }
 
 #[cfg(feature = "decomposition")]

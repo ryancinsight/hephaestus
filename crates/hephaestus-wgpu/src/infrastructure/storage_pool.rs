@@ -4,6 +4,7 @@
 //! capping internal fragmentation at 25% while keeping every slab 16-byte
 //! aligned (a multiple of `wgpu::COPY_BUFFER_ALIGNMENT`).
 
+use smallvec::{SmallVec, smallvec};
 use std::sync::Mutex;
 
 /// Minimum pooled storage slab size in bytes.
@@ -56,7 +57,46 @@ pub(crate) fn size_class_bytes(bytes: u64) -> Option<(usize, u64)> {
 struct StorageSlabPoolInner {
     max_bytes: u64,
     buckets: Vec<Vec<wgpu::Buffer>>,
+    /// Bitmask of non-empty buckets for `class_index < 128` (covers up to 128 GiB
+    /// slabs), enabling O(1) largest-slab eviction via `leading_zeros`.
+    occupied_mask: u128,
     stats: StoragePoolStats,
+}
+
+impl StorageSlabPoolInner {
+    #[inline]
+    fn set_occupied(&mut self, class_index: usize) {
+        if class_index < 128 {
+            self.occupied_mask |= 1_u128 << class_index;
+        }
+    }
+
+    #[inline]
+    fn clear_occupied(&mut self, class_index: usize) {
+        if class_index < 128 {
+            self.occupied_mask &= !(1_u128 << class_index);
+        }
+    }
+
+    fn pop_largest(&mut self) -> Option<wgpu::Buffer> {
+        if self.buckets.len() > 128 {
+            for bucket in self.buckets[128..].iter_mut().rev() {
+                if let Some(buf) = bucket.pop() {
+                    return Some(buf);
+                }
+            }
+        }
+        if self.occupied_mask == 0 {
+            return None;
+        }
+        let idx = 127 - (self.occupied_mask.leading_zeros() as usize);
+        let bucket = &mut self.buckets[idx];
+        let buf = bucket.pop();
+        if bucket.is_empty() {
+            self.clear_occupied(idx);
+        }
+        buf
+    }
 }
 
 /// Thread-safe size-class storage buffer slab pool.
@@ -79,6 +119,7 @@ impl StorageSlabPool {
             inner: Mutex::new(StorageSlabPoolInner {
                 max_bytes,
                 buckets: Vec::new(),
+                occupied_mask: 0,
                 stats: StoragePoolStats::default(),
             }),
         }
@@ -90,8 +131,17 @@ impl StorageSlabPool {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let buffer = inner.buckets.get_mut(class_index).and_then(Vec::pop);
+        let (buffer, became_empty) = match inner.buckets.get_mut(class_index) {
+            Some(bucket) => {
+                let buf = bucket.pop();
+                (buf, bucket.is_empty())
+            }
+            None => (None, false),
+        };
         if let Some(ref buf) = buffer {
+            if became_empty {
+                inner.clear_occupied(class_index);
+            }
             inner.stats.hits = inner.stats.hits.saturating_add(1);
             inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_sub(buf.size());
         } else {
@@ -109,10 +159,10 @@ impl StorageSlabPool {
     /// Returns any previously pooled idle slabs evicted to enforce `max_bytes`
     /// so callers can selectively invalidate secondary caches that might still
     /// retain strong handles to those slabs before dropping them.
-    pub(crate) fn recycle(&self, buffer: wgpu::Buffer) -> Vec<wgpu::Buffer> {
+    pub(crate) fn recycle(&self, buffer: wgpu::Buffer) -> SmallVec<[wgpu::Buffer; 4]> {
         let size = buffer.size();
         let Some((class_index, class_bytes)) = size_class_bytes(size) else {
-            return vec![buffer];
+            return smallvec![buffer];
         };
         if size != class_bytes {
             let mut inner = self
@@ -120,7 +170,7 @@ impl StorageSlabPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-            return vec![buffer];
+            return smallvec![buffer];
         }
 
         let mut inner = self
@@ -129,7 +179,7 @@ impl StorageSlabPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if size > inner.max_bytes {
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
-            return vec![buffer];
+            return smallvec![buffer];
         }
         // Guard against double-recycle on cloneable `WgpuBuffer` handles so
         // the same GPU allocation can never be handed out twice and alias.
@@ -138,11 +188,11 @@ impl StorageSlabPool {
             .get(class_index)
             .is_some_and(|bucket| bucket.iter().any(|existing| existing == &buffer))
         {
-            return Vec::new();
+            return SmallVec::new();
         }
-        let mut evicted = Vec::new();
+        let mut evicted = SmallVec::new();
         while inner.stats.pooled_bytes.saturating_add(size) > inner.max_bytes {
-            let Some(victim) = inner.buckets.iter_mut().rev().find_map(Vec::pop) else {
+            let Some(victim) = inner.pop_largest() else {
                 break;
             };
             inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_sub(victim.size());
@@ -153,6 +203,7 @@ impl StorageSlabPool {
             inner.buckets.resize_with(class_index + 1, Vec::new);
         }
         inner.buckets[class_index].push(buffer);
+        inner.set_occupied(class_index);
         inner.stats.pooled_bytes = inner.stats.pooled_bytes.saturating_add(size);
         if inner.stats.pooled_bytes > inner.stats.peak_bytes {
             inner.stats.peak_bytes = inner.stats.pooled_bytes;
@@ -181,6 +232,7 @@ impl StorageSlabPool {
             for bucket in &mut inner.buckets {
                 drained.append(bucket);
             }
+            inner.occupied_mask = 0;
             if !drained.is_empty() {
                 inner.stats.evictions = inner
                     .stats
@@ -249,5 +301,26 @@ mod tests {
             prev_idx = idx;
             prev_bytes = class_bytes;
         }
+    }
+
+    #[test]
+    fn occupied_mask_tracks_largest_occupied_bucket() {
+        let mut inner = StorageSlabPoolInner {
+            max_bytes: 1024,
+            buckets: Vec::new(),
+            occupied_mask: 0,
+            stats: StoragePoolStats::default(),
+        };
+        assert_eq!(inner.occupied_mask, 0);
+        inner.set_occupied(3);
+        inner.set_occupied(42);
+        inner.set_occupied(127);
+        assert_eq!(127 - inner.occupied_mask.leading_zeros() as usize, 127);
+        inner.clear_occupied(127);
+        assert_eq!(127 - inner.occupied_mask.leading_zeros() as usize, 42);
+        inner.clear_occupied(42);
+        assert_eq!(127 - inner.occupied_mask.leading_zeros() as usize, 3);
+        inner.clear_occupied(3);
+        assert_eq!(inner.occupied_mask, 0);
     }
 }

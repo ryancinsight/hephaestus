@@ -40,7 +40,7 @@ use hephaestus_core::{
 };
 use leto::{ArrayView, Layout};
 
-use crate::combine::{axis_len, axis3_len, combine_fn, offset_2d, offset_3d, unsupported_operator};
+use crate::combine::{axis_len, axis3_len, combine_fn, unsupported_operator};
 use crate::{HostBuffer, HostDevice, element_count, map_leto_error};
 
 /// Whole-operand reductions for the host reference device.
@@ -157,6 +157,38 @@ fn is_extremum_op<Op: 'static>() -> bool {
     TypeId::of::<Op>() == TypeId::of::<MinOp>() || TypeId::of::<Op>() == TypeId::of::<MaxOp>()
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fold_lane<T: Copy>(
+    input: &[T],
+    lane_base: i64,
+    axis_stride: i64,
+    axis_len: usize,
+    combine: fn(T, T) -> Option<T>,
+    identity: T,
+    op_name: &str,
+    preserve_extremes: bool,
+) -> Result<T> {
+    if axis_len == 0 {
+        return Ok(identity);
+    }
+    let mut off = lane_base;
+    let (mut acc, start_idx) = if preserve_extremes {
+        let first_idx =
+            usize::try_from(off).expect("invariant: validated layout offset stays in-bounds");
+        off += axis_stride;
+        (input[first_idx], 1)
+    } else {
+        (identity, 0)
+    };
+    for _ in start_idx..axis_len {
+        let idx = usize::try_from(off).expect("invariant: validated layout offset stays in-bounds");
+        acc = combine(acc, input[idx]).ok_or_else(|| unsupported_operator(op_name))?;
+        off += axis_stride;
+    }
+    Ok(acc)
+}
+
 /// Fold each output position's lane under `combine`, in the sequential
 /// left-fold order this module documents, applying `finalize` to the
 /// accumulated value before it is written — identity for a plain reduction,
@@ -175,28 +207,37 @@ fn fold_axis_reduction<T: Copy>(
     let axis = meta.offsets[2] as usize;
     let output_len = meta.offsets[3] as usize;
     let axis_len = meta.input_shape[axis] as usize;
+    let in_base = i64::from(meta.offsets[0]);
+    let out_base = i64::from(meta.offsets[1]);
+    let (in_axis_stride, in_outer_stride, out_outer_stride) = if axis == 0 {
+        (
+            i64::from(meta.input_strides[0]),
+            i64::from(meta.input_strides[1]),
+            i64::from(meta.output_strides[1]),
+        )
+    } else {
+        (
+            i64::from(meta.input_strides[1]),
+            i64::from(meta.input_strides[0]),
+            i64::from(meta.output_strides[0]),
+        )
+    };
     for i in 0..output_len {
-        let (out_row, out_col) = if axis == 0 { (0, i) } else { (i, 0) };
-        let mut acc = if preserve_extremes {
-            None
-        } else {
-            Some(identity)
-        };
-        for idx in 0..axis_len {
-            let (in_row, in_col) = if axis == 0 {
-                (idx, out_col)
-            } else {
-                (out_row, idx)
-            };
-            let in_off = offset_2d(meta.offsets[0], meta.input_strides, in_row, in_col);
-            let value = input[in_off];
-            acc = Some(match acc {
-                None => value,
-                Some(prev) => combine(prev, value).ok_or_else(|| unsupported_operator(op_name))?,
-            });
-        }
-        let out_off = offset_2d(meta.offsets[1], meta.output_strides, out_row, out_col);
-        output[out_off] = finalize(acc.unwrap_or(identity));
+        let i_i64 = i64::try_from(i).expect("invariant: axis index fits i64");
+        let lane_base = in_base + i_i64 * in_outer_stride;
+        let acc = fold_lane(
+            input,
+            lane_base,
+            in_axis_stride,
+            axis_len,
+            combine,
+            identity,
+            op_name,
+            preserve_extremes,
+        )?;
+        let out_off = usize::try_from(out_base + i_i64 * out_outer_stride)
+            .expect("invariant: validated layout offset stays in-bounds");
+        output[out_off] = finalize(acc);
     }
     Ok(())
 }
@@ -217,32 +258,61 @@ fn fold_axis3_reduction<T: Copy>(
     let d0 = meta.input_shape[0] as usize;
     let d1 = meta.input_shape[1] as usize;
     let d2 = meta.input_shape[2] as usize;
-    for i in 0..output_len {
-        let (out_d0, out_d1, out_d2, axis_len) = match axis {
-            0 => (0, i / d2, i % d2, d0),
-            1 => (i / d2, 0, i % d2, d1),
-            _ => (i / d1, i % d1, 0, d2),
-        };
-        let mut acc = if preserve_extremes {
-            None
-        } else {
-            Some(identity)
-        };
-        for idx in 0..axis_len {
-            let (in_d0, in_d1, in_d2) = match axis {
-                0 => (idx, out_d1, out_d2),
-                1 => (out_d0, idx, out_d2),
-                _ => (out_d0, out_d1, idx),
-            };
-            let in_off = offset_3d(meta.offsets[0], meta.input_strides, in_d0, in_d1, in_d2);
-            let value = input[in_off];
-            acc = Some(match acc {
-                None => value,
-                Some(prev) => combine(prev, value).ok_or_else(|| unsupported_operator(op_name))?,
-            });
+    let in_base = i64::from(meta.offsets[0]);
+    let out_base = i64::from(meta.offsets[1]);
+    let (axis_len, in_axis_stride, outer_dim1, in_s0, in_s1, out_s0, out_s1) = match axis {
+        0 => (
+            d0,
+            i64::from(meta.input_strides[0]),
+            d2,
+            i64::from(meta.input_strides[1]),
+            i64::from(meta.input_strides[2]),
+            i64::from(meta.output_strides[1]),
+            i64::from(meta.output_strides[2]),
+        ),
+        1 => (
+            d1,
+            i64::from(meta.input_strides[1]),
+            d2,
+            i64::from(meta.input_strides[0]),
+            i64::from(meta.input_strides[2]),
+            i64::from(meta.output_strides[0]),
+            i64::from(meta.output_strides[2]),
+        ),
+        _ => (
+            d2,
+            i64::from(meta.input_strides[2]),
+            d1,
+            i64::from(meta.input_strides[0]),
+            i64::from(meta.input_strides[1]),
+            i64::from(meta.output_strides[0]),
+            i64::from(meta.output_strides[1]),
+        ),
+    };
+    let mut o0: usize = 0;
+    let mut o1: usize = 0;
+    for _ in 0..output_len {
+        let o0_i64 = i64::try_from(o0).expect("invariant: axis index fits i64");
+        let o1_i64 = i64::try_from(o1).expect("invariant: axis index fits i64");
+        let lane_base = in_base + o0_i64 * in_s0 + o1_i64 * in_s1;
+        let acc = fold_lane(
+            input,
+            lane_base,
+            in_axis_stride,
+            axis_len,
+            combine,
+            identity,
+            op_name,
+            preserve_extremes,
+        )?;
+        let out_off = usize::try_from(out_base + o0_i64 * out_s0 + o1_i64 * out_s1)
+            .expect("invariant: validated layout offset stays in-bounds");
+        output[out_off] = finalize(acc);
+        o1 += 1;
+        if o1 == outer_dim1 {
+            o1 = 0;
+            o0 += 1;
         }
-        let out_off = offset_3d(meta.offsets[1], meta.output_strides, out_d0, out_d1, out_d2);
-        output[out_off] = finalize(acc.unwrap_or(identity));
     }
     Ok(())
 }
