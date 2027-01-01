@@ -229,8 +229,18 @@ impl StorageSlabPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut drained = Vec::new();
-            for bucket in &mut inner.buckets {
-                drained.append(bucket);
+            let mut mask = inner.occupied_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(bucket) = inner.buckets.get_mut(idx) {
+                    drained.append(bucket);
+                }
+            }
+            if inner.buckets.len() > 128 {
+                for bucket in &mut inner.buckets[128..] {
+                    drained.append(bucket);
+                }
             }
             inner.occupied_mask = 0;
             if !drained.is_empty() {

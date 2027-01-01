@@ -18,15 +18,35 @@ pub(super) fn finalize_status(status: u32) -> u32 {
 }
 
 pub(super) fn all_finite<const N: usize>(view: &ArrayView<'_, f32, N>) -> bool {
-    view.iter().all(|value| value.is_finite())
+    if let Some(slice) = view.as_slice() {
+        slice.iter().all(|value| value.is_finite())
+    } else {
+        view.iter().all(|value| value.is_finite())
+    }
 }
 
+/// Extract a contiguous `[cols]` row slice for `(batch, row)` when `view` is
+/// C-contiguous, avoiding per-element 3D stride arithmetic and bounds checks.
+#[inline]
+pub(super) fn contiguous_row3(
+    slice: &[f32],
+    rows: usize,
+    cols: usize,
+    batch: usize,
+    row: usize,
+) -> &[f32] {
+    let start = (batch * rows + row) * cols;
+    &slice[start..start + cols]
+}
+
+#[inline]
 pub(super) fn read3(view: &ArrayView<'_, f32, 3>, batch: usize, row: usize, col: usize) -> f32 {
     *view
         .get([batch, row, col])
         .expect("invariant: plan-validated attention index is in bounds")
 }
 
+#[inline]
 pub(super) fn read2(view: &ArrayView<'_, f32, 2>, row: usize, col: usize) -> f32 {
     *view
         .get([row, col])
@@ -35,6 +55,7 @@ pub(super) fn read2(view: &ArrayView<'_, f32, 2>, row: usize, col: usize) -> f32
 
 /// Whether `(batch, query_index, key_index)` survives causal and keep-mask
 /// gating, mirroring `hephaestus-wgpu`'s `shader/preflight.rs::kept`.
+#[inline]
 pub(super) fn is_kept(
     grouped: Option<(ArrayView<'_, f32, 2>, NonZeroUsize)>,
     causal: bool,
@@ -52,6 +73,21 @@ pub(super) fn is_kept(
             read2(&view, mask_batch, key_index) != 0.0
         }
     }
+}
+
+/// Score and dot-product accumulation, checked for finiteness at every step
+/// exactly as `hephaestus-wgpu`'s `attention_score` does.
+#[inline]
+pub(super) fn attention_score_slices(q_row: &[f32], k_row: &[f32], scale: f32) -> (f32, bool) {
+    let mut dot = 0.0_f32;
+    let mut nonfinite = false;
+    for (&q, &k) in q_row.iter().zip(k_row.iter()) {
+        dot += q * k;
+        nonfinite |= !dot.is_finite();
+    }
+    let scaled = dot * scale;
+    nonfinite |= !scaled.is_finite();
+    (scaled, nonfinite)
 }
 
 /// Score and dot-product accumulation, checked for finiteness at every step
