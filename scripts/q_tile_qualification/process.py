@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -148,11 +149,14 @@ class Runner:
         if len(host) != 1 or not host[0]:
             raise ValueError("missing rustc native target")
         self.host = host[0]
+        expected_host = {"vulkan": "x86_64-unknown-linux-gnu", "metal": "aarch64-apple-darwin"}
+        if self.host != expected_host[self.env["WGPU_BACKEND"]]:
+            raise ValueError("wrong hosted native Rust target")
         metadata = strict_json(self.cargo("metadata", ["metadata", "--no-deps", "--format-version", "1",
                                                      "--locked"], timeout=60))
-        if Path(metadata["target_directory"]).resolve() != self.target:
+        if Path(metadata["target_directory"]) != self.target:
             raise ValueError("foreign Cargo target root")
-        if Path(metadata["build_directory"]).resolve() != self.build:
+        if Path(metadata["build_directory"]) != self.build:
             raise ValueError("foreign Cargo build root")
         packages = [pkg for pkg in metadata["packages"] if pkg["name"] == "hephaestus-wgpu"
                     and pkg["id"] in metadata["workspace_members"]]
@@ -204,9 +208,36 @@ class Runner:
     def cargo(self, label: str, args: Sequence[str], *, timeout: int) -> bytes:
         return self.command(label, ["cargo", f"+{RUST}", *args], timeout=timeout)
 
-    def artifact(self, path: Path) -> dict:
-        require_path(path, "file")
-        if not path.is_relative_to(self.target / self.host):
-            raise ValueError("executable outside the private native role target root")
-        return {"path": str(path), "sha256": digest(path), "device": path.stat().st_dev,
-                "inode": path.stat().st_ino}
+    def artifact(self, path: Path, profile: str, binary: str) -> dict:
+        return native_artifact(path, self.target, self.build, self.host, profile, binary)
+
+
+def native_artifact_location(path: Path, target: Path, build: Path, host: str,
+                             profile: str, binary: str) -> None:
+    # Pinned Cargo 1.95's separate build-directory places test binaries
+    # under build/<target>/<profile>/deps, not the final-artifact target
+    # directory. Both are verified distinct owned roots; never accept an
+    # arbitrary descendant or a different role, target, profile, or binary.
+    if not (path.is_absolute() and target.is_absolute() and build.is_absolute()):
+        raise ValueError("nonabsolute native role paths")
+    if target == build or target.is_relative_to(build) or build.is_relative_to(target):
+        raise ValueError("overlapping role build and target roots")
+    if host not in {"x86_64-unknown-linux-gnu", "aarch64-apple-darwin"}:
+        raise ValueError("unexpected native target")
+    if profile not in {"debug", "release"} or binary not in {"contracts", "hephaestus_wgpu"}:
+        raise ValueError("unexpected executable profile or identity")
+    expected = build / host / profile / "deps"
+    if path.parent != expected or not re.fullmatch(rf"{re.escape(binary)}-[0-9a-f]{{16}}", path.name):
+        raise ValueError("executable outside exact private native role build/profile/deps identity")
+
+
+def native_artifact(path: Path, target: Path, build: Path, host: str,
+                    profile: str, binary: str) -> dict:
+    native_artifact_location(path, target, build, host, profile, binary)
+    require_path(target, "dir")
+    require_path(build, "dir")
+    require_path(path, "file")
+    if not os.access(path, os.X_OK):
+        raise ValueError("native role file is not executable")
+    return {"path": str(path), "sha256": digest(path), "device": path.stat().st_dev,
+            "inode": path.stat().st_ino}

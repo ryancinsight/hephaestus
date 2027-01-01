@@ -52,8 +52,8 @@ fn factor(device: &WgpuDevice, m: usize, n: usize) -> (Vec<f32>, GpuQrDecomposit
             }
         })
         .collect::<Vec<_>>();
-    let matrix = device.upload(&a).unwrap();
-    let layout = leto::Layout::c_contiguous([m, n]).unwrap();
+    let matrix = device.upload(&a).expect("upload QR fixture matrix");
+    let layout = leto::Layout::c_contiguous([m, n]).expect("valid QR fixture layout");
     let start = Instant::now();
     let decomp = qr_decompose_blocked(
         device,
@@ -62,7 +62,7 @@ fn factor(device: &WgpuDevice, m: usize, n: usize) -> (Vec<f32>, GpuQrDecomposit
             layout: &layout,
         },
     )
-    .unwrap();
+    .expect("factor QR fixture on mandatory adapter");
     eprintln!(
         "qr-tile shape={m}x{n} phase=factor ns={}",
         start.elapsed().as_nanos()
@@ -81,13 +81,19 @@ fn run_q(
     let before = device.storage_pool_stats();
     let start = Instant::now();
     let q = if historical {
-        decomp.accumulate_q_with::<HistoricalQ>(device).unwrap()
+        decomp
+            .accumulate_q_with::<HistoricalQ>(device)
+            .expect("accumulate historical Q on device")
     } else {
-        decomp.accumulate_q(device).unwrap()
+        decomp
+            .accumulate_q(device)
+            .expect("accumulate tiled Q on device")
     };
     let submit = start.elapsed().as_nanos();
     let start = Instant::now();
-    device.download(&q, &mut out).unwrap();
+    device
+        .download(&q, &mut out)
+        .expect("read back accumulated Q");
     let wait = start.elapsed().as_nanos();
     let after = device.storage_pool_stats();
     // Slab requests are observable, not full backend allocator accounting.
@@ -240,7 +246,9 @@ fn q_tile_same_adapter_bytes_and_reconstruction() {
             m,
             n,
         ),
-        r: device.alloc_zeroed::<f32>(m * n).unwrap(),
+        r: device
+            .alloc_zeroed::<f32>(m * n)
+            .expect("allocate synthetic triangular storage"),
         rows: m,
         cols: n,
     };
@@ -317,7 +325,7 @@ fn q_tile_same_adapter_paired_phases() {
 #[test]
 #[ignore = "explicit native WGPU buffer request accounting, outside timed pairs"]
 fn q_tile_same_adapter_buffer_requests() {
-    use crate::infrastructure::device::qualification_allocations::measure;
+    use crate::infrastructure::device::qualification_allocations::{BufferRequests, measure};
     for (m, n) in [(70, 35), (2048, 129)] {
         let device = device();
         let (_, decomp) = factor(&device, m, n);
@@ -326,11 +334,12 @@ fn q_tile_same_adapter_buffer_requests() {
         let ((new, _, _, _), new_cold) = measure(|| run_q(&device, &decomp, false));
         equal_bits(&old, &new);
         eprintln!("qr-tile shape={m}x{n} cold-buffer-requests A={old_cold:?} B={new_cold:?}");
-        let lower_bound = u64::try_from(4 * m * m + 4 * m * n + 8 * n).unwrap();
+        let lower_bound = u64::try_from(4 * m * m + 4 * m * n + 8 * n)
+            .expect("fixture allocation bound fits u64");
         // Identity output, packed factor, and reflector buffer cannot vanish
         // from this allocation instrument; staging/uniform cache reuse varies.
         for order in [[true, false], [false, true]] {
-            let mut requests = [Default::default(); 2];
+            let mut requests = [BufferRequests::default(); 2];
             for historical in order {
                 let ((q, _, _, _), counts) = measure(|| run_q(&device, &decomp, historical));
                 equal_bits(&old, &q);

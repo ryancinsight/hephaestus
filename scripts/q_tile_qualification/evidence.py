@@ -149,8 +149,10 @@ def aggregate(stdout: bytes, stderr: bytes, count: int, mode: str, backend: str)
             "aggregate_seconds": passed[0], "phases": phases}
 
 
-def nextest_binary(data: bytes, package_id: str) -> Path:
+def nextest_binary(data: bytes, package_id: str, target: Path) -> Path:
     obj = strict_json(data)
+    if Path(obj["rust-build-meta"]["target-directory"]) != target:
+        raise ValueError("nextest target directory identity differs")
     binaries = obj["rust-binaries"]
     matches = [item for key, item in binaries.items() if key == "hephaestus-wgpu::contracts"]
     if (len(matches) != 1 or matches[0]["binary-name"] != "contracts"
@@ -179,6 +181,7 @@ def libtest_binary(data: bytes, release: bool, package_id: str, lib_source: Path
             debug_info = profile["debuginfo"]
             if (profile["opt_level"] != ("3" if release else "0")
                     or profile["debug_assertions"] is not (not release)
+                    or profile["overflow_checks"] is not (not release)
                     or not (debug_info is None or type(debug_info) is int and debug_info == 0)):
                 raise ValueError("wrong test compiler profile")
             matches.append(Path(obj["executable"]))

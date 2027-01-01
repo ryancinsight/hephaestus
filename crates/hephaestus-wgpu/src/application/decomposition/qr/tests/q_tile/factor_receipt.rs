@@ -28,17 +28,23 @@ pub(super) fn record(decomp: &GpuQrDecomposition) {
             .open(&path)
             .expect("exclusive factor receipt"),
     );
-    file.write_all(b"HEPHQF01").unwrap();
+    file.write_all(b"HEPHQF01")
+        .expect("write factor receipt magic");
     for count in [m, n, arrays[0].len(), arrays[1].len(), arrays[2].len()] {
-        file.write_all(&u64::try_from(count).unwrap().to_le_bytes())
-            .unwrap();
+        file.write_all(
+            &u64::try_from(count)
+                .expect("factor dimension fits u64")
+                .to_le_bytes(),
+        )
+        .expect("write factor receipt dimension");
     }
     for array in arrays {
         for &x in array {
-            file.write_all(&x.to_bits().to_le_bytes()).unwrap();
+            file.write_all(&x.to_bits().to_le_bytes())
+                .expect("write exact factor bits");
         }
     }
-    file.flush().unwrap();
+    file.flush().expect("flush factor receipt");
     drop(file);
 
     // Standard Python SHA-256 is available on both hosted qualification
@@ -54,9 +60,9 @@ pub(super) fn record(decomp: &GpuQrDecomposition) {
         .expect("hash exact factor receipt");
     assert!(digest.status.success(), "factor receipt SHA-256 failed");
     let digest = std::str::from_utf8(&digest.stdout)
-        .unwrap()
+        .expect("SHA-256 output is UTF-8")
         .strip_suffix('\n')
-        .unwrap();
+        .expect("SHA-256 output terminator");
     assert_eq!(digest.len(), 64);
     assert!(
         digest
@@ -64,6 +70,9 @@ pub(super) fn record(decomp: &GpuQrDecomposition) {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     );
     let byte_len = 48 + 4 * (m * n + 2 * m.min(n));
-    assert_eq!(path.metadata().unwrap().len(), byte_len as u64);
+    assert_eq!(
+        path.metadata().expect("read factor receipt metadata").len(),
+        byte_len as u64
+    );
     eprintln!("qr-tile shape={m}x{n} factor_sha256={digest} factor_bytes={byte_len}");
 }

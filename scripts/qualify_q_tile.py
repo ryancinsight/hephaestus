@@ -55,11 +55,11 @@ def aggregate(runner: Runner, mode: str, flags: list[str], count: int) -> dict:
     # List the same pinned nextest binary inventory before and after the actual
     # default-profile gate; don't replace the gate by selecting a shorter case.
     listing = ["nextest", "list", *common, "--list-type", "binaries-only", "--message-format", "json"]
-    path = e.nextest_binary(runner.cargo("nextest-list-before", listing, timeout=1200), runner.package_id)
-    original = runner.artifact(path)
+    path = e.nextest_binary(runner.cargo("nextest-list-before", listing, timeout=1200), runner.package_id, runner.target)
+    original = runner.artifact(path, "debug", "contracts")
     runner.cargo("nextest-run", ["nextest", "run", *common], timeout=900)
-    again = e.nextest_binary(runner.cargo("nextest-list-after", listing, timeout=120), runner.package_id)
-    if again != path or runner.artifact(again) != original:
+    again = e.nextest_binary(runner.cargo("nextest-list-after", listing, timeout=120), runner.package_id, runner.target)
+    if again != path or runner.artifact(again, "debug", "contracts") != original:
         raise ValueError("original contract binary changed during qualification")
     stdout, stderr = logs(runner, "nextest-run")
     result = e.aggregate(stdout, stderr, count, mode, runner.env["WGPU_BACKEND"].capitalize())
@@ -74,7 +74,8 @@ def explicit(runner: Runner, release: bool) -> dict:
         "--locked", "--lib", "--no-run", "--message-format=json", "--target", runner.host,
         *flags], timeout=1200)
     path = e.libtest_binary(artifact, release, runner.package_id, runner.lib_source)
-    identity = runner.artifact(path)
+    profile = "release" if release else "debug"
+    identity = runner.artifact(path, profile, "hephaestus_wgpu")
     output = {"binary": identity, "profile": "release" if release else "test", "tests": {}}
     for name in e.TESTS:
         factors = fresh(runner.artifact_dir / f"factors-{name}")
@@ -95,7 +96,7 @@ def explicit(runner: Runner, release: bool) -> dict:
             result["paired"] = e.samples(stderr)
         elif name == "buffer_requests":
             result["memory"] = e.buffer_requests(stderr)
-        if runner.artifact(path) != identity:
+        if runner.artifact(path, profile, "hephaestus_wgpu") != identity:
             raise ValueError("exact libtest executable changed")
         output["tests"][name] = result
     save(runner.artifact_dir / "explicit.json", output)

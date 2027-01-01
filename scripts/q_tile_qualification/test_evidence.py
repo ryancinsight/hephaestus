@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from . import evidence as e
-from .process import fresh, require_path, strict_json
+from .process import fresh, native_artifact, require_path, strict_json
 
 
 class EvidenceTests(unittest.TestCase):
@@ -73,6 +73,54 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 strict_json(bad)
         self.assertEqual(strict_json(b'{"x":1e200,"y":-1e200}'), {"x": 1e200, "y": -1e200})
+
+    def test_exact_role_native_build_artifact(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, build = fresh(root / "target"), fresh(root / "build")
+            host = "aarch64-apple-darwin"
+            deps = build / host / "debug" / "deps"
+            deps.mkdir(parents=True)
+            exe = deps / "contracts-0123456789abcdef"
+            exe.write_bytes(b"synthetic native artifact")
+            exe.chmod(0o700)
+            result = native_artifact(exe, target, build, host, "debug", "contracts")
+            self.assertEqual(result["sha256"], hashlib.sha256(exe.read_bytes()).hexdigest())
+            self.assertEqual(native_artifact(exe, target, build, host, "debug", "contracts"), result)
+            for args in (
+                (exe,target,build,"x86_64-unknown-linux-gnu","debug","contracts"),
+                (exe,target,build,host,"release","contracts"),
+                (exe,target,build,host,"debug","hephaestus_wgpu"),
+                (exe,target,target,host,"debug","contracts"),
+                (exe,target,fresh(root/"foreign-build"),host,"debug","contracts"),
+            ):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    native_artifact(*args)
+            wrong = target / host / "debug" / "deps" / exe.name
+            wrong.parent.mkdir(parents=True)
+            wrong.write_bytes(exe.read_bytes())
+            wrong.chmod(0o700)
+            with self.assertRaises(ValueError):
+                native_artifact(wrong,target,build,host,"debug","contracts")
+            nested = deps / "nested" / exe.name
+            nested.parent.mkdir()
+            nested.write_bytes(exe.read_bytes())
+            nested.chmod(0o700)
+            with self.assertRaises(ValueError):
+                native_artifact(nested,target,build,host,"debug","contracts")
+            alias = deps / "contracts-1111111111111111"
+            alias.symlink_to(exe)
+            with self.assertRaises(ValueError):
+                native_artifact(alias,target,build,host,"debug","contracts")
+            alias.unlink()
+            os.link(exe,alias)
+            with self.assertRaises(ValueError):
+                native_artifact(alias,target,build,host,"debug","contracts")
+            alias.unlink()
+            exe.chmod(0o600)
+            with self.assertRaises(ValueError):
+                native_artifact(exe,target,build,host,"debug","contracts")
 
     def test_exact_libtest(self):
         name = "bytes_and_reconstruction"
@@ -141,18 +189,22 @@ class EvidenceTests(unittest.TestCase):
 
     def test_nextest_and_libtest_binary_identity(self):
         package_id = "path+file:///private/source/crates/hephaestus-wgpu#0.52.0"
-        binary = {"rust-binaries": {"hephaestus-wgpu::contracts": {
+        target = Path("/private/target")
+        binary = {"rust-build-meta":{"target-directory":str(target)},"rust-binaries": {"hephaestus-wgpu::contracts": {
             "binary-id": "hephaestus-wgpu::contracts","binary-name":"contracts","kind":"test",
             "build-platform":"target","package-id":package_id,"binary-path":"/private/target/contracts"}}}
-        self.assertEqual(e.nextest_binary(json.dumps(binary).encode(), package_id), Path("/private/target/contracts"))
+        self.assertEqual(e.nextest_binary(json.dumps(binary).encode(), package_id, target), Path("/private/target/contracts"))
         with self.assertRaises(ValueError):
-            e.nextest_binary(json.dumps(binary).encode(), "foreign")
+            e.nextest_binary(json.dumps(binary).encode(), "foreign", target)
         lib_source = Path("/private/source/crates/hephaestus-wgpu/src/lib.rs")
-        record = {"reason":"compiler-artifact","package_id":package_id,"features":["decomposition","default","mnemosyne-memory","parallel","sparse"],"target":{"name":"hephaestus_wgpu","kind":["lib"],"src_path":str(lib_source)},"profile":{"test":True,"opt_level":"3","debug_assertions":False,"debuginfo":0},"fresh":False,"executable":"/private/target/libtest"}
+        with self.assertRaises(ValueError):
+            e.nextest_binary(json.dumps(binary).encode(), package_id, Path("/foreign/target"))
+        record = {"reason":"compiler-artifact","package_id":package_id,"features":["decomposition","default","mnemosyne-memory","parallel","sparse"],"target":{"name":"hephaestus_wgpu","kind":["lib"],"src_path":str(lib_source)},"profile":{"test":True,"opt_level":"3","debug_assertions":False,"overflow_checks":False,"debuginfo":0},"fresh":False,"executable":"/private/target/libtest"}
         self.assertEqual(e.libtest_binary(json.dumps(record).encode(), True, package_id, lib_source), Path("/private/target/libtest"))
         for changed in ({**record,"fresh":True}, {**record,"package_id":"foreign"},
                         {**record,"profile":{**record["profile"],"debuginfo":False}},
                         {**record,"profile":{**record["profile"],"debug_assertions":True}},
+                        {**record,"profile":{**record["profile"],"overflow_checks":True}},
                         {**record,"features":["default"]},
                         {**record,"target":{**record["target"],"src_path":"/foreign/lib.rs"}}):
             with self.assertRaises(ValueError):

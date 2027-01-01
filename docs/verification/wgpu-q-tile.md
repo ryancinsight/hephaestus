@@ -135,7 +135,12 @@ reviewed quote-aware schema, requiring actual Mesa llvmpipe CPU Vulkan or
 Metal GPU; original/explicit role identities must match. Cargo metadata
 and compiler artifacts must name the exact committed workspace library,
 native host target, default feature set, and requested test/release
-profiles. Duplicate and nonfinite JSON is rejected. The
+profiles. Cargo 1.95 reports test executables within the distinct role-owned
+build directory (`build/<host>/<debug|release>/deps/<binary>-<hash>`),
+not its final-artifact target directory. Require that exact executable
+location, canonical roots, regular single-link file, and hash/inode before
+and after running; the nextest inventory must still name the exact separate
+target directory. Duplicate and nonfinite JSON is rejected. The
 original full aggregate is separately run in both baseline and candidate;
 on Metal both no-default and default scopes run unchanged. Nextest's actual
 binary inventory and SHA-256, source/tree/lock, toolchain and raw logs are
