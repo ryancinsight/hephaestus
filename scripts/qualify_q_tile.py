@@ -13,7 +13,7 @@ from q_tile_qualification.process import Runner, digest, fresh, git, load_provid
 BASELINE = "4699218c4671be6bd30d17131bdba392a120f01c"
 BASE_TREE = "76ea5666eadb8f47bdec6c42835369ad5f08a903"
 QR = Path("crates/hephaestus-wgpu/src/application/decomposition/qr")
-TILE_SHA = "1d59cc025abbf816e25a70bb202867d51d2ba7b28565a1b6bea92dead513d00b"
+TILE_SHA = "927e8d29206d79e861564a3c2d6ded05776ceb7e76ddcb867d5fc4d223b2f622"
 OLD_SHA = "5e716957710c28572fd0287e76e3cef3cf8bee9b06e5b978f817bb452f8e6893"
 
 

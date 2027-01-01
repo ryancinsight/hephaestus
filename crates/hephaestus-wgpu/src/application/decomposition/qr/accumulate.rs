@@ -93,20 +93,45 @@ fn main(
         let beta = reflectors[k].beta;
         let span = m - k;
 
-        // Each physical lane computes four original logical lane streams.
-        // Preserve the r, r+256, ... accumulation and the old first two
-        // tree levels (128, then 64) before the shared 64-way tree.
-        var p0 = f32(0.0);
-        var p1 = f32(0.0);
-        var p2 = f32(0.0);
-        var p3 = f32(0.0);
-        if (active_col) {
-            p0 = partial_dot(k, col, span, row_lane, head);
-            p1 = partial_dot(k, col, span, row_lane + 64u, head);
-            p2 = partial_dot(k, col, span, row_lane + 128u, head);
-            p3 = partial_dot(k, col, span, row_lane + 192u, head);
+        // Materialize both original reduction levels across invocations.
+        // A private four-term fold permits reassociation under Metal fast
+        // math. Process 32 logical row lanes at a time: the lower/upper
+        // physical halves supply the two operands to each shared pair.
+        let slot = row_lane % 32u;
+        let upper = row_lane / 32u;
+        let next_slot = (slot + 1u) % 32u;
+        let prev_slot = (slot + 31u) % 32u;
+        let prev_index = 4u * prev_slot + col_lane;
+        let next_index = 4u * next_slot + col_lane;
+        var combined = f32(0.0);
+        for (var row_half = 0u; row_half < 2u; row_half = row_half + 1u) {
+            var pair = f32(0.0);
+            // pair_index 0: p0+p2; pair_index 1: p1+p3.
+            for (var pair_index = 0u; pair_index < 2u; pair_index = pair_index + 1u) {
+                let lane = 32u * row_half + next_slot + 64u * pair_index + 128u * upper;
+                var partial = f32(0.0);
+                if (active_col) {
+                    partial = partial_dot(k, col, span, lane, head);
+                }
+                sdata[tid] = partial;
+                workgroupBarrier();
+                if (upper == pair_index) {
+                    // Both operands come from distinct other invocations.
+                    pair = sdata[prev_index] + sdata[prev_index + 128u];
+                }
+                workgroupBarrier();
+            }
+            sdata[tid] = pair;
+            workgroupBarrier();
+            if (upper == row_half) {
+                // Read the rounded first-level pair sums across invocations,
+                // preserving the original width-64 fold before scratch reuse.
+                combined = sdata[next_index] + sdata[next_index + 128u];
+            }
+            workgroupBarrier();
         }
-        sdata[tid] = (p0 + p2) + (p1 + p3);
+        // The rotated ownership is a bijection onto the 64 remaining rows.
+        sdata[4u * (32u * upper + next_slot) + col_lane] = combined;
         workgroupBarrier();
         for (var s = 32u; s > 0u; s = s >> 1u) {
             if (row_lane < s) { sdata[tid] = sdata[tid] + sdata[tid + s * 4u]; }

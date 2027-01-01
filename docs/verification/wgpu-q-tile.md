@@ -152,3 +152,44 @@ test identities, artifacts, factor digests, adapter, paired samples and
 request counts. The main release remains held even if all these draft-only
 checks pass: host allocation measurements and exact landed cutoff receipts
 are separate mandatory requirements.
+
+## Metal register-fold correction
+
+Run 53077943662 attempt 1, Metal job 164360629482, reproduced the same
+one-ULP mismatch in test and release profiles at 255×9 Q[3]: historical
+973281388, register-fold tiled 973281387 (as binary32 bits). All four
+original Metal aggregate invocations passed. The explicit byte gate did not,
+so there was no paired or allocation claim for that Metal candidate.
+The exact synthetic captured factor (SHA-256
+`5571a1ffd05aa7d351078426f6e3c98154ec373defa54a1eaa88a940c425a720`)
+is retained as an additive test-only witness, independent of refactorings
+to the factorization. All original cases and exact bit comparison remain.
+
+Independent binary32 models with the captured factor reproduce historical
+bits under the correctly grouped fused-update model and the observed
+tiled bits under either reassociation of the four-term first fold. This
+supports, but does not prove, fast-math register reassociation in Metal.
+The locked wgpu-hal 30.0.2 [Metal compiler setup](https://github.com/gfx-rs/wgpu/blob/v30.0.2/wgpu-hal/src/metal/device.rs)
+sets language version and preserveInvariance, not a restrictive math
+mode. Apple's [fastMathEnabled](https://developer.apple.com/documentation/metal/mtlcompileoptions/fastmathenabled)
+defaults to true; preserveInvariance concerns vertex position.
+
+The correction keeps 256 threads, four adjacent columns, 1024 bytes shared
+scratch and the same global buffers. For each half of 64 logical row lanes,
+the physical lower/upper halves produce the two old width-128 operands in
+parallel. A rotated logical slot forces both operands of each sum to be read
+from distinct other invocations after a shared barrier, and another barrier
+prevents reuse before all reads. The two width-128 pair results are separately
+stored in shared memory; a different rotated reader loads both and performs
+the old width-64 sum. Each final logical row has exactly one owner and writes
+its combined value to its own permuted slot. The remaining shared reduction
+widths 32 through 1, reverse reflector order, per-lane multiply-add and
+per-cell update expressions remain unchanged. No divergent branch contains
+a barrier, including inactive tail columns. There are 22 group barriers per
+reflector rather than the old 12 (or the rejected register-fold candidate's
+10); the number of groups remains quarter-scale. This is a structural
+rounding boundary, not a native bitwise or performance guarantee. The
+symbolic mapping test compares exact ordered reduction trees and covers
+ragged tails; the frozen factor repeats the full old/new bit and independent
+f64 witness on actual adapters. Fresh native byte, numerical, performance and
+allocation gates must still pass without relaxed tolerance or timeout.

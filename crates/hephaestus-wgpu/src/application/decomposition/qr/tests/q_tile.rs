@@ -8,6 +8,7 @@ use hephaestus_core::ComputeDevice;
 use std::time::Instant;
 
 mod factor_receipt;
+mod frozen_factor;
 
 struct HistoricalQ;
 
@@ -231,6 +232,8 @@ fn q_tile_same_adapter_bytes_and_reconstruction() {
         assert_eq!(old_requests, new_requests, "shape={m}x{n}");
         numerical(&a, &decomp, &new);
     }
+
+    frozen_factor::verify(&device);
 
     // Raw packed reflector contract: wide shape and zero-beta signed-zero
     // update are not accepted by the public tall-matrix factorization entry.

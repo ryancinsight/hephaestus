@@ -84,7 +84,7 @@ jobs:
         working-directory: candidate
         run: |
           set -euo pipefail
-          PYTHONPATH=scripts python3 -B -m unittest q_tile_qualification.test_evidence
+          PYTHONPATH=scripts python3 -B -m unittest q_tile_qualification.test_evidence q_tile_qualification.test_pair_mapping
           Q_TILE_ATLAS_TEST_ROOT="$(cd "$GITHUB_WORKSPACE/atlas-tooling" && pwd -P)" \
             PYTHONPATH=scripts python3 -B -m unittest q_tile_qualification.test_provider
       - name: Qualify exact old and tiled device Q
