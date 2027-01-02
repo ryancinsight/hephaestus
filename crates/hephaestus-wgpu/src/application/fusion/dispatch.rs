@@ -6,8 +6,8 @@ use std::sync::Arc;
 use eunomia::Pod;
 use hephaestus_core::{
     ComputeDevice, DeviceBuffer, DynamicStridedView, FusedElementwiseOps, FusedExpression,
-    FusedReduction, FusedReductionOps, FusionScalar, HephaestusError, MAX_FUSION_RANK, Result,
-    Wgsl,
+    FusedReduction, FusedReductionOps, FusionPipelineKey, FusionScalar, HephaestusError,
+    MAX_FUSION_RANK, Result, Wgsl,
 };
 use smallvec::SmallVec;
 
@@ -19,7 +19,7 @@ use crate::application::fusion::source::{
 use crate::application::pipeline::{try_cached_fusion_pipeline, workgroups};
 use crate::application::prepared::{checked_bind_group, validate_buffer_owner};
 use crate::infrastructure::buffer::WgpuBuffer;
-use crate::infrastructure::device::{FusionPipelineKey, WgpuDevice};
+use crate::infrastructure::device::WgpuDevice;
 
 struct FusedElementwiseKernel;
 struct FusedReductionKernel;
@@ -27,6 +27,7 @@ struct FusedReductionKernel;
 struct FusionKernelSpec<'a> {
     expression: &'a str,
     family: TypeId,
+    reduction: Option<FusedReduction>,
     label: &'static str,
 }
 
@@ -285,6 +286,7 @@ where
                 message: "fusion input count exceeds u32 range".to_string(),
             }
         })?,
+        reduction: spec.reduction,
         expression: Arc::<str>::from(spec.expression),
     };
     let pipeline = try_cached_fusion_pipeline(device, key, spec.label, source)?;
@@ -353,6 +355,7 @@ where
         FusionKernelSpec {
             expression: expr_ref,
             family: TypeId::of::<FusedElementwiseKernel>(),
+            reduction: None,
             label: "hephaestus-fused-elementwise",
         },
         || Ok(elementwise_source::<T>(input_count, expr_ref)),
@@ -385,7 +388,6 @@ where
         });
     }
     canary::require_template_safe::<T>(device, &expression_source, "fused reduction")?;
-    let pipeline_expression = format!("{reduction:?}:{expression_source}");
     let input_count = inputs.len();
     let mut empty_input_buffers: SmallVec<[Option<WgpuBuffer<T>>; 8]> =
         SmallVec::with_capacity(input_count);
@@ -408,8 +410,9 @@ where
         output,
         &metadata,
         FusionKernelSpec {
-            expression: &pipeline_expression,
+            expression: expr_ref,
             family: TypeId::of::<FusedReductionKernel>(),
+            reduction: Some(reduction),
             label: "hephaestus-fused-reduction",
         },
         || reduction_source::<T>(input_count, expr_ref, reduction),

@@ -1,19 +1,18 @@
 //! Validation and dispatch for the ROCm runtime-rank fusion seam.
 
-use core::hash::{Hash, Hasher};
 use std::any::TypeId;
+use std::sync::Arc;
 
 use eunomia::Pod;
 use hephaestus_core::{
     BlockWidth, ComputeDevice, DeviceBuffer, DynamicStridedView, FusedElementwiseOps,
-    FusedExpression, FusedReduction, FusedReductionOps, FusionLayoutInfo, FusionScalar,
-    HephaestusError, HipC, MAX_FUSION_RANK, Result, elementwise_source, fusion_expression_shape,
-    reduction_source, validate_c_expression_source,
+    FusedExpression, FusedReduction, FusedReductionOps, FusionLayoutInfo, FusionPipelineKey,
+    FusionScalar, HephaestusError, HipC, MAX_FUSION_RANK, Result, elementwise_source,
+    fusion_expression_shape, reduction_source, validate_c_expression_source,
 };
+use smallvec::SmallVec;
 
-use crate::application::pipeline::{
-    LaunchConfig, PipelineKey, cached_kernel, grid_size, launch_kernel,
-};
+use crate::application::pipeline::{LaunchConfig, cached_fusion_kernel, grid_size, launch_kernel};
 use crate::infrastructure::DevicePtr;
 use crate::{RocmBuffer, RocmDevice};
 
@@ -23,7 +22,7 @@ struct FusedReductionKernel;
 struct FusionKernelSpec {
     family: TypeId,
     reduction: Option<FusedReduction>,
-    expression: String,
+    expression: Arc<str>,
     entry: &'static str,
 }
 
@@ -98,8 +97,8 @@ fn validate_common<T: Pod>(
 fn metadata_for_elementwise<T: Pod>(
     inputs: &[DynamicStridedView<'_, RocmBuffer<T>>],
     output: DynamicStridedView<'_, RocmBuffer<T>>,
-) -> Result<smallvec::SmallVec<[FusionLayoutInfo; 8]>> {
-    let mut metadata = smallvec::SmallVec::with_capacity(inputs.len() + 1);
+) -> Result<SmallVec<[FusionLayoutInfo; 8]>> {
+    let mut metadata = SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted = input
             .layout
@@ -122,7 +121,7 @@ fn reduction_metadata<T: Pod>(
     inputs: &[DynamicStridedView<'_, RocmBuffer<T>>],
     output: DynamicStridedView<'_, RocmBuffer<T>>,
     axis: usize,
-) -> Result<(Vec<FusionLayoutInfo>, usize)> {
+) -> Result<(SmallVec<[FusionLayoutInfo; 8]>, usize)> {
     let shape = fusion_expression_shape(inputs)?;
     if axis >= shape.len() {
         return Err(HephaestusError::InvalidConfiguration {
@@ -160,7 +159,7 @@ fn reduction_metadata<T: Pod>(
         }
     }
     let axis_length = shape[axis];
-    let mut metadata = Vec::with_capacity(inputs.len() + 1);
+    let mut metadata = SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted =
             input
@@ -184,31 +183,6 @@ fn reduction_metadata<T: Pod>(
         Some((axis, axis_length)),
     )?);
     Ok((metadata, axis_length))
-}
-
-/// Hash the fusion parameters into the `Copy` pipeline-cache key.
-///
-/// The expression, scalar, rank, input count, family, and reduction select
-/// the generated source, so their hash identifies the compiled kernel exactly
-/// like the CUDA backend's structured key.
-fn fusion_key<T: 'static>(
-    family: TypeId,
-    rank: u32,
-    input_count: u32,
-    reduction: Option<FusedReduction>,
-    expression: &str,
-) -> PipelineKey {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    family.hash(&mut hasher);
-    TypeId::of::<T>().hash(&mut hasher);
-    rank.hash(&mut hasher);
-    input_count.hash(&mut hasher);
-    reduction
-        .as_ref()
-        .map(core::mem::discriminant)
-        .hash(&mut hasher);
-    expression.hash(&mut hasher);
-    PipelineKey::Fusion(hasher.finish())
 }
 
 fn submit<T>(
@@ -240,23 +214,24 @@ where
         u32::try_from(input_buffers.len()).map_err(|_| HephaestusError::InvalidConfiguration {
             message: "ROCm fusion input count exceeds u32 range".to_string(),
         })?;
-    let key = fusion_key::<T>(
-        spec.family,
+    let key = FusionPipelineKey {
+        family: spec.family,
+        scalar: TypeId::of::<T>(),
         rank,
         input_count,
-        spec.reduction,
-        &spec.expression,
-    );
-    let kernel = cached_kernel(device, key, spec.entry, move || {
+        reduction: spec.reduction,
+        expression: spec.expression,
+    };
+    let kernel = cached_fusion_kernel(device, key, spec.entry, move || {
         source().expect("ROCm fusion source validated before cache lookup")
     })?;
     let metadata_buffer = device.upload(metadata)?;
     let grid = grid_size(output_len, BlockWidth::DEFAULT)?;
-    let mut device_ptrs: smallvec::SmallVec<[DevicePtr; 8]> =
+    let mut device_ptrs: SmallVec<[DevicePtr; 8]> =
         input_buffers.iter().map(|buffer| buffer.raw()).collect();
     let mut output_value: DevicePtr = output.buffer.raw();
     let mut metadata_value: DevicePtr = metadata_buffer.raw();
-    let mut args: smallvec::SmallVec<[*mut core::ffi::c_void; 10]> = device_ptrs
+    let mut args: SmallVec<[*mut core::ffi::c_void; 10]> = device_ptrs
         .iter_mut()
         .map(|ptr| ptr as *mut DevicePtr as *mut core::ffi::c_void)
         .collect();
@@ -284,8 +259,11 @@ where
     validate_c_expression_source(&expression_source)?;
     validate_common(device, inputs, output)?;
     let metadata = metadata_for_elementwise(inputs, output)?;
-    let source_expression = expression_source.into_owned();
-    let input_buffers = inputs.iter().map(|input| input.buffer).collect::<Vec<_>>();
+    let input_count = inputs.len();
+    let expression_arc: Arc<str> = Arc::from(expression_source.as_ref());
+    let expression_key = Arc::clone(&expression_arc);
+    let input_buffers: SmallVec<[&RocmBuffer<T>; 8]> =
+        inputs.iter().map(|input| input.buffer).collect();
     submit(
         device,
         &input_buffers,
@@ -294,15 +272,10 @@ where
         FusionKernelSpec {
             family: TypeId::of::<FusedElementwiseKernel>(),
             reduction: None,
-            expression: source_expression.clone(),
+            expression: expression_key,
             entry: "fused_elementwise_kernel",
         },
-        move || {
-            Ok(elementwise_source::<HipC, T>(
-                inputs.len(),
-                &source_expression,
-            ))
-        },
+        move || Ok(elementwise_source::<HipC, T>(input_count, &expression_arc)),
     )
 }
 
@@ -331,8 +304,11 @@ where
             message: format!("ROCm fused {reduction:?} reduction does not define an empty axis"),
         });
     }
-    let source_expression = expression_source.into_owned();
-    let mut empty_input_buffers = Vec::with_capacity(inputs.len());
+    let input_count = inputs.len();
+    let expression_arc: Arc<str> = Arc::from(expression_source.as_ref());
+    let expression_key = Arc::clone(&expression_arc);
+    let mut empty_input_buffers: SmallVec<[Option<RocmBuffer<T>>; 8]> =
+        SmallVec::with_capacity(input_count);
     for input in inputs {
         empty_input_buffers.push(
             (input.buffer.len() == 0)
@@ -340,11 +316,11 @@ where
                 .transpose()?,
         );
     }
-    let input_buffers = inputs
+    let input_buffers: SmallVec<[&RocmBuffer<T>; 8]> = inputs
         .iter()
         .zip(&empty_input_buffers)
         .map(|(input, replacement)| replacement.as_ref().map_or(input.buffer, |buffer| buffer))
-        .collect::<Vec<_>>();
+        .collect();
     submit(
         device,
         &input_buffers,
@@ -353,13 +329,13 @@ where
         FusionKernelSpec {
             family: TypeId::of::<FusedReductionKernel>(),
             reduction: Some(reduction),
-            expression: format!("{reduction:?}:{source_expression}"),
+            expression: expression_key,
             entry: "fused_reduction_kernel",
         },
         move || {
             Ok(reduction_source::<HipC, T>(
-                inputs.len(),
-                &source_expression,
+                input_count,
+                &expression_arc,
                 reduction,
             ))
         },

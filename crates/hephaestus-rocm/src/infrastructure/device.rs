@@ -112,6 +112,11 @@ pub struct RocmDevice {
     topology: Arc<themis::GpuTopology>,
     device_info: Arc<DeviceInfo>,
     pub(crate) pipeline_cache: std::sync::Arc<crate::application::pipeline::PipelineCache>,
+    pub(crate) fusion_pipeline_cache: std::sync::Arc<
+        crate::application::pipeline::BoundedRocmFusionCache<
+            crate::application::pipeline::RocmKernel,
+        >,
+    >,
 }
 
 impl core::fmt::Debug for RocmDevice {
@@ -214,6 +219,7 @@ impl RocmDevice {
             topology,
             device_info,
             pipeline_cache: crate::application::pipeline::new_cache(),
+            fusion_pipeline_cache: crate::application::pipeline::new_fusion_cache(),
         };
 
         let buffer =

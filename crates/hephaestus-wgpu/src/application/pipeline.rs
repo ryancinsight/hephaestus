@@ -2,8 +2,8 @@
 
 use std::{hash::Hash, sync::Arc};
 
-use crate::infrastructure::device::{FusionPipelineKey, PipelineKey, WgpuDevice};
-use hephaestus_core::{BlockWidth, HephaestusError, Result};
+use crate::infrastructure::device::{PipelineKey, WgpuDevice};
+use hephaestus_core::{BlockWidth, FusionPipelineKey, HephaestusError, Result};
 
 /// Encode one bind-and-dispatch compute pass into a caller-owned command stream.
 pub(crate) fn encode_compute_pass(
