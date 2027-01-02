@@ -349,8 +349,9 @@ impl Drop for PooledBuffer {
         if let Some(buffer) = self.buffer.take() {
             match &self.origin {
                 BufferOrigin::Staging { pool, accounting } => {
-                    accounting.record_recycle(buffer.size());
+                    let size = buffer.size();
                     pool.recycle(PoolBuffer(buffer));
+                    accounting.record_recycle(size);
                 }
                 BufferOrigin::Uniform { pool } => pool.recycle(PoolBuffer(buffer)),
             }

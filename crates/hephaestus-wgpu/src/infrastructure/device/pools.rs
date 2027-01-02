@@ -8,7 +8,6 @@ use core::marker::PhantomData;
 use eunomia::Pod;
 use hephaestus_core::{Result, validate_buffer_size};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const STORAGE_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
@@ -54,12 +53,9 @@ impl WgpuDevice {
     /// decay needs no timer infrastructure; when warm it costs one clock read
     /// and two relaxed loads.
     fn maybe_decay_staging(&self) {
-        let accounting = &self.staging_accounting;
-        if accounting.idle_beyond(accounting.decay_deadline())
-            && accounting.retained_bytes.load(Ordering::Relaxed) > 0
-        {
+        if let Some(snapshot) = self.staging_accounting.try_claim_idle_decay() {
             self.staging_pool.clear();
-            accounting.reset_retained();
+            self.staging_accounting.clear_retained_up_to(snapshot);
         }
     }
 
@@ -126,19 +122,22 @@ impl WgpuDevice {
         // Release cached bind groups before dropping pooled uniform/arena buffers
         // so secondary references do not keep evicted allocations alive.
         self.bind_group_cache.clear();
+        let staging_snapshot = self.staging_accounting.retained_bytes_snapshot();
         self.staging_pool.clear();
         self.uniform_pool.clear();
         self.clear_uniform_arena_pool();
         self.clear_scratch_pool();
-        // The shadow retained bound must follow the release, or a later decay
-        // check would see stale parking (harmless over-clear of an empty
-        // pool, but avoidable).
-        self.staging_accounting.reset_retained();
+        // Subtract only the pre-clear snapshot so buffers recycled while
+        // clearing remain accounted for.
+        self.staging_accounting
+            .clear_retained_up_to(staging_snapshot);
     }
 
     pub(super) fn clear_staging_pool(&self) {
+        let staging_snapshot = self.staging_accounting.retained_bytes_snapshot();
         self.staging_pool.clear();
-        self.staging_accounting.reset_retained();
+        self.staging_accounting
+            .clear_retained_up_to(staging_snapshot);
     }
 
     /// Allocate an uninitialized storage buffer backed by the 16-byte-aligned

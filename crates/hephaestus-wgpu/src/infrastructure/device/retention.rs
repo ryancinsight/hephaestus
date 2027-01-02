@@ -101,17 +101,18 @@ impl StagingPoolAccounting {
     /// Record staging traffic, keeping pool retention warm.
     #[inline]
     pub(super) fn touch(&self) {
-        self.last_use_ms.store(self.now_ms(), Ordering::Relaxed);
+        self.last_use_ms.fetch_max(self.now_ms(), Ordering::Release);
     }
 
     /// True when no staging traffic happened within `deadline`.
+    #[cfg(test)]
     #[inline]
     pub(super) fn idle_beyond(&self, deadline: Duration) -> bool {
         // Compare in Duration's integer unit without narrowing the deadline.
         // Widening an integer tick count is exact and changes no clock precision.
         u128::from(
             self.now_ms()
-                .saturating_sub(self.last_use_ms.load(Ordering::Relaxed)),
+                .saturating_sub(self.last_use_ms.load(Ordering::Acquire)),
         ) > deadline.as_millis()
     }
 
@@ -129,13 +130,13 @@ impl StagingPoolAccounting {
     }
 
     pub(in crate::infrastructure) fn record_recycle(&self, bytes: u64) {
-        self.retained_bytes.fetch_add(bytes, Ordering::Relaxed);
+        saturating_add_u64(&self.retained_bytes, bytes, Ordering::Release);
         self.touch();
     }
 
     pub(super) fn record_hit(&self, bytes: u64) {
         self.hits.fetch_add(1, Ordering::Relaxed);
-        self.retained_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        saturating_sub_u64(&self.retained_bytes, bytes, Ordering::AcqRel);
         self.touch();
     }
 
@@ -144,8 +145,38 @@ impl StagingPoolAccounting {
         self.touch();
     }
 
-    pub(super) fn reset_retained(&self) {
-        self.retained_bytes.store(0, Ordering::Relaxed);
+    #[inline]
+    pub(super) fn retained_bytes_snapshot(&self) -> u64 {
+        self.retained_bytes.load(Ordering::Acquire)
+    }
+
+    /// Subtracts at most `snapshot` (captured before `staging_pool.clear()`)
+    /// so buffers recycled after the clear begins remain counted.
+    #[inline]
+    pub(super) fn clear_retained_up_to(&self, snapshot: u64) {
+        saturating_sub_u64(&self.retained_bytes, snapshot, Ordering::AcqRel);
+    }
+
+    /// Atomically claims one idle-decay window if `now - last > deadline` and
+    /// `retained_bytes > 0`, returning the pre-clear retained byte snapshot.
+    ///
+    /// A concurrent `touch()` or winning decay invalidates the CAS so stale
+    /// threads never double-clear or wipe newly warmed retention.
+    pub(super) fn try_claim_idle_decay(&self) -> Option<u64> {
+        let now = self.now_ms();
+        let last = self.last_use_ms.load(Ordering::Acquire);
+        let deadline = self.decay_deadline();
+        if u128::from(now.saturating_sub(last)) <= deadline.as_millis() {
+            return None;
+        }
+        let snapshot = self.retained_bytes.load(Ordering::Acquire);
+        if snapshot == 0 {
+            return None;
+        }
+        self.last_use_ms
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        Some(snapshot)
     }
 }
 // Uniforms: metadata blocks of ≲256 B; deferred batching can retain up to
@@ -155,3 +186,77 @@ impl StagingPoolAccounting {
 // full 2048-op batch while keeping the per-shard byte budget modest (512 KiB/shard).
 pub(super) const UNIFORM_POOL_MAX_BUFFERS: usize = 8192;
 pub(super) const UNIFORM_POOL_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[inline]
+fn saturating_add_u64(atom: &AtomicU64, delta: u64, order: Ordering) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    while let Err(actual) =
+        atom.compare_exchange_weak(cur, cur.saturating_add(delta), order, Ordering::Relaxed)
+    {
+        cur = actual;
+    }
+}
+
+#[inline]
+fn saturating_sub_u64(atom: &AtomicU64, delta: u64, order: Ordering) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    while let Err(actual) =
+        atom.compare_exchange_weak(cur, cur.saturating_sub(delta), order, Ordering::Relaxed)
+    {
+        cur = actual;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn record_hit_saturates_instead_of_underflowing() {
+        let accounting = StagingPoolAccounting::new();
+        accounting.record_hit(4096);
+        assert_eq!(accounting.retained_bytes_snapshot(), 0);
+
+        accounting.record_recycle(1024);
+        accounting.record_hit(4096);
+        assert_eq!(accounting.retained_bytes_snapshot(), 0);
+    }
+
+    #[test]
+    fn try_claim_idle_decay_linearizes_across_threads() {
+        let accounting = Arc::new(StagingPoolAccounting::new());
+        accounting.test_now_ms.store(1_000, Ordering::Relaxed);
+        accounting.record_recycle(8192);
+        accounting.test_decay_ms.store(10, Ordering::Relaxed);
+        accounting.test_now_ms.store(1_050, Ordering::Relaxed);
+        assert!(accounting.idle_beyond(accounting.decay_deadline()));
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let accounting = Arc::clone(&accounting);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                accounting.try_claim_idle_decay()
+            }));
+        }
+        let winners: Vec<u64> = handles
+            .into_iter()
+            .filter_map(|h| h.join().expect("decay thread finished"))
+            .collect();
+        assert_eq!(winners, vec![8192]);
+        assert_eq!(accounting.try_claim_idle_decay(), None);
+    }
+
+    #[test]
+    fn clear_retained_up_to_preserves_post_clear_recycles() {
+        let accounting = StagingPoolAccounting::new();
+        accounting.record_recycle(4096);
+        let snapshot = accounting.retained_bytes_snapshot();
+        accounting.record_recycle(2048);
+        accounting.clear_retained_up_to(snapshot);
+        assert!(accounting.retained_bytes_snapshot() >= 2048);
+    }
+}
