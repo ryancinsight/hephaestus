@@ -1030,9 +1030,7 @@ fn qk_norm_rope_kv_write_host<T: HostLlmFloat>(
             const { mnemosyne_arena::ScratchPool::new() };
     }
     HEAD_TMP_POOL.with(|pool| {
-        pool.with_scratch(cfg.d_head, |head_scratch| {
-            let head_tmp = &mut head_scratch[..cfg.d_head];
-
+        crate::with_bounded_scratch(pool, cfg.d_head, |head_tmp| {
             for b in 0..cfg.batch {
                 for s in 0..cfg.seq_len {
                     let tok_base = (b * cfg.seq_len + s) * total_heads * cfg.d_head;

@@ -69,7 +69,6 @@ where
         ],
     };
 
-    let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
     let bgl = device.dynamic_bind_group_layout(DynamicLayoutKind::ElemScalar);
     let pipeline = cached_pipeline_with_layout(
         device,
@@ -82,17 +81,19 @@ where
         bgl,
         || scalar_shader::<Op, T>(width),
     );
-    encode_strided_scalar(
-        device,
-        &pipeline,
-        &meta,
-        &a.buffer.buffer,
-        &scalar_bytes,
-        &out.buffer.buffer,
-        len,
-        width,
-        "hephaestus-strided-scalar",
-    )
+    WgpuDevice::with_padded_host_bytes(core::slice::from_ref(&scalar), |scalar_bytes| {
+        encode_strided_scalar(
+            device,
+            &pipeline,
+            &meta,
+            &a.buffer.buffer,
+            scalar_bytes,
+            &out.buffer.buffer,
+            len,
+            width,
+            "hephaestus-strided-scalar",
+        )
+    })
 }
 
 /// Run `out = op(a, scalar)` over `output_shape`, allocating a C-contiguous output buffer.

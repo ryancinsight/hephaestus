@@ -124,12 +124,11 @@ where
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
 
-    let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
     let scalar_buffer = device.get_uniform_buffer(WgpuDevice::byte_size::<T>(1)?.max(4))?;
-
-    device
-        .queue()
-        .write_buffer(&scalar_buffer, 0, &scalar_bytes);
+    WgpuDevice::with_padded_host_bytes(core::slice::from_ref(&scalar), |scalar_bytes| {
+        device.queue().write_buffer(&scalar_buffer, 0, scalar_bytes);
+        Ok(())
+    })?;
 
     let bind_group = checked_bind_group(
         device,

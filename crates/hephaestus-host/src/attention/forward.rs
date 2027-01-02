@@ -99,8 +99,7 @@ fn forward_arithmetic_status(
             const { mnemosyne_arena::ScratchPool::new() };
     }
     SCORE_POOL.with(|pool| {
-        pool.with_scratch(plan.key_sequence, |scratch| {
-            let kept_scores = &mut scratch[..plan.key_sequence];
+        crate::with_bounded_scratch(pool, plan.key_sequence, |kept_scores| {
             for batch in 0..plan.batch {
                 for query_index in 0..plan.query_sequence {
                     let mut maximum = f32::MIN;

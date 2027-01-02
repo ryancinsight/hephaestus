@@ -168,3 +168,62 @@ pub use volume::HostRayIntegralOps;
 pub use where_cond::HostWhereOps;
 
 pub(crate) use device::{element_count, map_leto_error};
+
+/// Retention cap for per-thread `ScratchPool` workspaces (4 MiB).
+pub(crate) const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+struct ScratchCapGuard<'a, T: mnemosyne_arena::ScratchElement> {
+    pool: &'a mnemosyne_arena::ScratchPool<T>,
+    max_bytes: usize,
+}
+
+impl<T: mnemosyne_arena::ScratchElement> Drop for ScratchCapGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.pool.borrow_depth() == 0 && self.pool.total_capacity_bytes() > self.max_bytes {
+            self.pool.reset();
+        }
+    }
+}
+
+/// Borrows `len` elements from `pool` with retained capacity bounded to
+/// [`MAX_RETAINED_SCRATCH_BYTES`]; oversized spikes use a one-shot heap buffer
+/// so warm small slots stay intact and never pin multi-hundred-MiB allocations.
+pub(crate) fn with_bounded_scratch<T: mnemosyne_arena::ScratchElement + Default, R>(
+    pool: &mnemosyne_arena::ScratchPool<T>,
+    len: usize,
+    f: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    if len
+        .checked_mul(core::mem::size_of::<T>())
+        .is_none_or(|bytes| bytes > MAX_RETAINED_SCRATCH_BYTES)
+    {
+        let mut scratch = vec![T::default(); len];
+        return f(&mut scratch);
+    }
+    let _guard = ScratchCapGuard {
+        pool,
+        max_bytes: MAX_RETAINED_SCRATCH_BYTES,
+    };
+    pool.with_scratch(len, |scratch| f(&mut scratch[..len]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RETAINED_SCRATCH_BYTES, with_bounded_scratch};
+
+    #[test]
+    fn bounded_tls_scratch_caps_retained_bytes() {
+        let pool = mnemosyne_arena::ScratchPool::<f32>::new();
+        with_bounded_scratch(&pool, 64, |buf| {
+            buf.fill(1.0);
+        });
+        let warm_bytes = pool.total_capacity_bytes();
+        assert!(warm_bytes > 0 && warm_bytes <= MAX_RETAINED_SCRATCH_BYTES);
+
+        let oversized_elems = MAX_RETAINED_SCRATCH_BYTES / core::mem::size_of::<f32>() + 1024;
+        with_bounded_scratch(&pool, oversized_elems, |buf| {
+            assert_eq!(buf.len(), oversized_elems);
+        });
+        assert!(pool.total_capacity_bytes() <= MAX_RETAINED_SCRATCH_BYTES);
+    }
+}

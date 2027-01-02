@@ -805,6 +805,24 @@ impl DispatchRegulator for AdaptiveDispatchRegulator {
 pub trait DispatchExecutor: Send + Sync {
     /// Execute every task in `tasks` and block until all tasks complete.
     fn execute_all<'scope>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>);
+
+    /// Execute every task in `tasks`, returning an error if dispatch fails or
+    /// a worker task panics.
+    fn try_execute_all<'scope>(
+        &self,
+        tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>,
+    ) -> crate::Result<()> {
+        self.execute_all(tasks);
+        Ok(())
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
 /// Default [`DispatchExecutor`] using `std::thread::scope`.
@@ -814,22 +832,49 @@ pub trait DispatchExecutor: Send + Sync {
 pub struct ScopedThreadExecutor;
 
 impl DispatchExecutor for ScopedThreadExecutor {
-    fn execute_all<'scope>(&self, mut tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+    fn execute_all<'scope>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+        let _ = self.try_execute_all(tasks);
+    }
+
+    fn try_execute_all<'scope>(
+        &self,
+        mut tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>,
+    ) -> crate::Result<()> {
         match tasks.len() {
-            0 => {}
+            0 => Ok(()),
             1 => {
                 if let Some(task) = tasks.pop() {
-                    task();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).map_err(
+                        |payload| crate::HephaestusError::DispatchFailed {
+                            message: format!(
+                                "scoped shard task panicked: {}",
+                                panic_payload_message(&*payload)
+                            ),
+                        },
+                    )?;
                 }
+                Ok(())
             }
-            _ => {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = tasks.into_iter().map(|task| scope.spawn(task)).collect();
-                    for handle in handles {
-                        let _ = handle.join();
+            _ => std::thread::scope(|scope| {
+                let handles: Vec<_> = tasks.into_iter().map(|task| scope.spawn(task)).collect();
+                let mut first_error = None;
+                for handle in handles {
+                    if let Err(payload) = handle.join()
+                        && first_error.is_none()
+                    {
+                        first_error = Some(crate::HephaestusError::DispatchFailed {
+                            message: format!(
+                                "scoped shard task panicked: {}",
+                                panic_payload_message(&*payload)
+                            ),
+                        });
                     }
-                });
-            }
+                }
+                match first_error {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            }),
         }
     }
 }
@@ -1185,5 +1230,43 @@ mod tests {
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0].device_index, 0);
         assert_eq!(slices[0].range, 0..100);
+    }
+
+    #[test]
+    fn scoped_thread_executor_try_execute_all_surfaces_panics() {
+        let exec = ScopedThreadExecutor;
+        let single = exec
+            .try_execute_all(vec![Box::new(|| {
+                panic!("single boom");
+            })])
+            .expect_err("single-task panic must return Err");
+        assert!(
+            matches!(
+                &single,
+                HephaestusError::DispatchFailed { message } if message.contains("single boom")
+            ),
+            "unexpected error: {single:?}"
+        );
+
+        let completed = AtomicUsize::new(0);
+        let completed_ref = &completed;
+        let multi = exec
+            .try_execute_all(vec![
+                Box::new(move || {
+                    completed_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+                Box::new(|| {
+                    panic!("multi boom");
+                }),
+            ])
+            .expect_err("multi-task panic must return Err");
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            matches!(
+                &multi,
+                HephaestusError::DispatchFailed { message } if message.contains("multi boom")
+            ),
+            "unexpected error: {multi:?}"
+        );
     }
 }

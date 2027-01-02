@@ -387,9 +387,10 @@ where
             bgl,
             || contig_scalar_shader::<T, Op>(BlockWidth::DEFAULT),
         )?;
-        let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
         let (meta_binding, scalar_binding) =
-            device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), &scalar_bytes)?;
+            WgpuDevice::with_padded_host_bytes(core::slice::from_ref(&scalar), |scalar_bytes| {
+                device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), scalar_bytes)
+            })?;
         let (m_buf, m_size, m_off, m_cache) = meta_binding.dynamic_binding();
         let (s_buf, s_size, s_off, s_cache) = scalar_binding.dynamic_binding();
         let bind_group = device.cached_dynamic_bind_group(
@@ -451,9 +452,10 @@ where
         bgl,
         || scalar_shader::<T, Op>(BlockWidth::DEFAULT),
     )?;
-    let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
     let (meta_binding, scalar_binding) =
-        device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), &scalar_bytes)?;
+        WgpuDevice::with_padded_host_bytes(core::slice::from_ref(&scalar), |scalar_bytes| {
+            device.stage_uniform_pair(eunomia::layout::bytes_of(&meta), scalar_bytes)
+        })?;
     let (m_buf, m_size, m_off, m_cache) = meta_binding.dynamic_binding();
     let (s_buf, s_size, s_off, s_cache) = scalar_binding.dynamic_binding();
     let bind_group = device.cached_dynamic_bind_group(

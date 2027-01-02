@@ -1051,7 +1051,7 @@ impl SystemDevices {
             })
             .collect();
 
-        executor.execute_all(tasks);
+        executor.try_execute_all(tasks)?;
 
         let mut out = Vec::with_capacity(slots.len());
         for slot in slots {
