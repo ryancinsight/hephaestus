@@ -7,27 +7,64 @@ use hephaestus_core::{HephaestusError, Result, validate_slice_alignment};
 use std::time::Duration;
 
 impl WgpuDevice {
+    unsafe fn download_raw_into<T: Pod>(
+        &self,
+        buffer: &WgpuBuffer<T>,
+        dst: *mut u8,
+        dst_len: usize,
+        timeout: Duration,
+    ) -> Result<()> {
+        let byte_len =
+            dst_len
+                .checked_mul(core::mem::size_of::<T>())
+                .ok_or_else(|| HephaestusError::TransferFailed {
+                    message: format!(
+                        "Transfer byte size calculation overflows (elements: {dst_len}, element size: {})",
+                        core::mem::size_of::<T>()
+                    ),
+                })?;
+        if dst_len != buffer.len {
+            return Err(HephaestusError::LengthMismatch {
+                host_len: dst_len,
+                device_len: buffer.len,
+            });
+        }
+        if dst_len == 0 || core::mem::size_of::<T>() == 0 {
+            return Ok(());
+        }
+
+        let region = ReadbackRegion::new(0, Self::byte_size::<T>(buffer.len)?)?;
+        self.stage_and_read(buffer, region, timeout, "hephaestus-download", |bytes| {
+            assert_eq!(bytes.len(), byte_len);
+            // SAFETY: caller guarantees `dst` is valid for `byte_len` writable
+            // bytes and does not alias the mapped staging buffer slice `bytes`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            }
+        })
+    }
+
     pub(super) fn download_into<T: Pod>(
         &self,
         buffer: &WgpuBuffer<T>,
         out: &mut [T],
         timeout: Duration,
     ) -> Result<()> {
-        validate_slice_alignment(out)?;
-        if out.len() != buffer.len {
-            return Err(HephaestusError::LengthMismatch {
-                host_len: out.len(),
-                device_len: buffer.len,
-            });
-        }
-        if out.is_empty() || core::mem::size_of::<T>() == 0 {
-            return Ok(());
-        }
+        // SAFETY: `out` is a valid, exclusively borrowed writable buffer of
+        // `out.len()` elements of `T: Pod` and cannot alias the staging map.
+        unsafe { self.download_raw_into(buffer, out.as_mut_ptr().cast::<u8>(), out.len(), timeout) }
+    }
 
-        let region = ReadbackRegion::new(0, Self::byte_size::<T>(buffer.len)?)?;
-        self.stage_and_read(buffer, region, timeout, "hephaestus-download", |bytes| {
-            eunomia::layout::cast_slice_mut(out).copy_from_slice(bytes)
-        })
+    pub(super) fn download_into_uninit<T: Pod>(
+        &self,
+        buffer: &WgpuBuffer<T>,
+        out: &mut [core::mem::MaybeUninit<T>],
+        timeout: Duration,
+    ) -> Result<()> {
+        // SAFETY: `out` is a valid, exclusively borrowed writable buffer of
+        // `out.len()` elements of `MaybeUninit<T>` (`T: Pod`) and cannot alias
+        // the staging map. On `Ok(())`, every byte in `out` has been copied.
+        unsafe { self.download_raw_into(buffer, out.as_mut_ptr().cast::<u8>(), out.len(), timeout) }
     }
 
     /// Copy a device buffer into a host slice with an explicit completion deadline.

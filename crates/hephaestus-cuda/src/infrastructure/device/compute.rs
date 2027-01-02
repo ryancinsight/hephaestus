@@ -7,6 +7,49 @@ use hephaestus_core::{
     validate_slice_alignment,
 };
 
+/// SAFETY: `dst` must point to at least `dst_len * size_of::<T>()` writable bytes
+/// that do not overlap device memory. On `Ok(())`, every byte has been written.
+unsafe fn download_raw_cuda<T: Pod>(
+    device: &CudaDevice,
+    buffer: &CudaBuffer<T>,
+    dst: *mut c_void,
+    dst_len: usize,
+) -> Result<()> {
+    if !buffer.belongs_to(device) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "CUDA buffer belongs to a different device context".to_owned(),
+        });
+    }
+    let bytes = dst_len
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or_else(|| HephaestusError::TransferFailed {
+            message: format!(
+                "Transfer byte size calculation overflows (elements: {dst_len}, element size: {})",
+                core::mem::size_of::<T>()
+            ),
+        })?;
+    if dst_len != buffer.len {
+        return Err(HephaestusError::LengthMismatch {
+            host_len: dst_len,
+            device_len: buffer.len,
+        });
+    }
+    if bytes == 0 {
+        return Ok(());
+    }
+
+    device.bind()?;
+    // SAFETY: `buffer.ptr` addresses `bytes` of device memory (len matches,
+    // checked above); caller guarantees `dst` is writable for `bytes`.
+    let res = unsafe { (device.driver().memory.download)(dst, buffer.ptr, bytes) };
+    if res != 0 {
+        return Err(HephaestusError::TransferFailed {
+            message: format!("download cuMemcpyDtoH_v2({bytes} bytes) -> {res}"),
+        });
+    }
+    Ok(())
+}
+
 impl ComputeDevice for CudaDevice {
     type Buffer<T: Pod> = CudaBuffer<T>;
 
@@ -95,40 +138,15 @@ impl ComputeDevice for CudaDevice {
     }
 
     fn download<T: Pod>(&self, buffer: &Self::Buffer<T>, out: &mut [T]) -> Result<()> {
-        if !buffer.belongs_to(self) {
-            return Err(HephaestusError::DispatchFailed {
-                message: "CUDA buffer belongs to a different device context".to_owned(),
-            });
-        }
-        validate_slice_alignment(out)?;
-        if out.len() != buffer.len {
-            return Err(HephaestusError::LengthMismatch {
-                host_len: out.len(),
-                device_len: buffer.len,
-            });
-        }
-        let bytes = core::mem::size_of_val(out);
-        if bytes == 0 {
-            return Ok(());
-        }
-
-        self.bind()?;
-        // SAFETY: `buffer.ptr` addresses `bytes` of device memory (len matches,
-        // checked above); `out` is `bytes` of writable host memory (`T: Pod`).
-        let res = unsafe {
-            (self.driver().memory.download)(out.as_mut_ptr().cast::<c_void>(), buffer.ptr, bytes)
-        };
-        if res != 0 {
-            return Err(HephaestusError::TransferFailed {
-                message: format!("download cuMemcpyDtoH_v2({bytes} bytes) -> {res}"),
-            });
-        }
-        Ok(())
+        // SAFETY: `out` is a valid writable host slice of `out.len()` `T: Pod` elements.
+        unsafe { download_raw_cuda(self, buffer, out.as_mut_ptr().cast::<c_void>(), out.len()) }
     }
 
     fn download_owned<T: Pod>(&self, buffer: &Self::Buffer<T>) -> Result<Vec<T>> {
         hephaestus_core::download_owned_into_vec!(T, buffer.len, "CUDA host download", |out| {
-            self.download(buffer, out)
+            // SAFETY: `out` is a valid writable slice of `out.len()` `MaybeUninit<T>`
+            // elements (`T: Pod`); on `Ok(())` `cuMemcpyDtoH_v2` wrote every byte.
+            unsafe { download_raw_cuda(self, buffer, out.as_mut_ptr().cast::<c_void>(), out.len()) }
         })
     }
 
