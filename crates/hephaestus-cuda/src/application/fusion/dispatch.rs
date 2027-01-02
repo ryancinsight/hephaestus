@@ -14,6 +14,7 @@ use hephaestus_core::{
 
 use crate::CudaDevice;
 use crate::application::pipeline::{LaunchConfig, cached_fusion_kernel, grid_size, launch_kernel};
+use crate::application::validate_buffer_owner;
 use crate::infrastructure::buffer::CudaBuffer;
 
 struct FusedElementwiseKernel;
@@ -26,19 +27,6 @@ struct FusionKernelSpec {
     entry: &'static str,
 }
 
-fn validate_buffer_owner<T>(
-    buffer: &CudaBuffer<T>,
-    device: &CudaDevice,
-    label: &str,
-) -> Result<()> {
-    if !buffer.belongs_to(device) {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!("CUDA fusion {label} buffer belongs to another context"),
-        });
-    }
-    Ok(())
-}
-
 fn validate_common<T>(
     device: &CudaDevice,
     inputs: &[DynamicStridedView<'_, CudaBuffer<T>>],
@@ -49,14 +37,14 @@ fn validate_common<T>(
             message: "CUDA fusion expression must contain at least one tensor input".to_string(),
         });
     }
-    validate_buffer_owner(output.buffer, device, "output")?;
+    validate_buffer_owner(output.buffer, device, "fusion output")?;
     if output.layout.shape.len() != output.layout.strides.len() {
         return Err(HephaestusError::DispatchFailed {
             message: "CUDA fusion output layout shape and stride ranks differ".to_string(),
         });
     }
     for input in inputs {
-        validate_buffer_owner(input.buffer, device, "input")?;
+        validate_buffer_owner(input.buffer, device, "fusion input")?;
         if input.layout.shape.len() != input.layout.strides.len() {
             return Err(HephaestusError::DispatchFailed {
                 message: "CUDA fusion input layout shape and stride ranks differ".to_string(),

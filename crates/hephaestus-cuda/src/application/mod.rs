@@ -115,3 +115,17 @@ pub mod decomposition;
 pub mod random;
 /// GPU Compressed Sparse Row (CSR) sparse matrix operations.
 pub mod sparse;
+
+pub(crate) fn validate_buffer_owner<T>(
+    buffer: &crate::infrastructure::buffer::CudaBuffer<T>,
+    device: &crate::CudaDevice,
+    label: &str,
+) -> hephaestus_core::Result<()> {
+    if buffer.belongs_to(device) {
+        Ok(())
+    } else {
+        Err(hephaestus_core::HephaestusError::DispatchFailed {
+            message: format!("CUDA {label} buffer belongs to another context"),
+        })
+    }
+}

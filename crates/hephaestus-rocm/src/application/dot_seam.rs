@@ -144,6 +144,9 @@ where
                 message: "dot output buffer must not alias the second input buffer".to_string(),
             });
         }
+        crate::application::validate_buffer_owner(a.buffer, device, "dot a")?;
+        crate::application::validate_buffer_owner(b.buffer, device, "dot b")?;
+        crate::application::validate_buffer_owner(out.buffer, device, "dot out")?;
 
         // Validated above: both numels agree, so the fold bound derives
         // from `a` rather than re-deriving either product. One thread

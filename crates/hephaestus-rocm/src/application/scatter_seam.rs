@@ -194,6 +194,10 @@ where
                 message: "scatter output buffer must not alias the source buffer".to_string(),
             });
         }
+        crate::application::validate_buffer_owner(input.buffer, device, "scatter input")?;
+        crate::application::validate_buffer_owner(index.buffer, device, "scatter index")?;
+        crate::application::validate_buffer_owner(src.buffer, device, "scatter src")?;
+        crate::application::validate_buffer_owner(output.buffer, device, "scatter output")?;
         let out_len = out_layout.checked_size().map_err(map_layout_err)?;
         let src_len = idx_layout.checked_size().map_err(map_layout_err)?;
         if out_len == 0 {

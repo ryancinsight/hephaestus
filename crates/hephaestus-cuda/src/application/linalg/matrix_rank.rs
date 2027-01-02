@@ -157,6 +157,7 @@ fn matrix_properties_with_tolerance<T>(
 where
     T: MatrixRankScalar,
 {
+    crate::application::validate_buffer_owner(matrix.buffer, device, "matrix_rank input")?;
     let [rows, cols] = matrix.layout.shape();
     if rows == 0 || cols == 0 {
         return Err(HephaestusError::DispatchFailed {

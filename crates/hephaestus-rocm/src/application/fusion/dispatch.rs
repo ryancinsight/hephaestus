@@ -27,19 +27,6 @@ struct FusionKernelSpec {
     entry: &'static str,
 }
 
-fn validate_buffer_owner<T>(
-    buffer: &RocmBuffer<T>,
-    device: &RocmDevice,
-    label: &str,
-) -> Result<()> {
-    if !buffer.belongs_to(device) {
-        return Err(HephaestusError::DispatchFailed {
-            message: format!("ROCm fusion {label} buffer belongs to another context"),
-        });
-    }
-    Ok(())
-}
-
 fn validate_common<T: Pod>(
     device: &RocmDevice,
     inputs: &[DynamicStridedView<'_, RocmBuffer<T>>],
@@ -50,14 +37,14 @@ fn validate_common<T: Pod>(
             message: "ROCm fusion expression must contain at least one tensor input".to_string(),
         });
     }
-    validate_buffer_owner(output.buffer, device, "output")?;
+    crate::application::validate_buffer_owner(output.buffer, device, "fusion output")?;
     if output.layout.shape.len() != output.layout.strides.len() {
         return Err(HephaestusError::DispatchFailed {
             message: "ROCm fusion output layout shape and stride ranks differ".to_string(),
         });
     }
     for input in inputs {
-        validate_buffer_owner(input.buffer, device, "input")?;
+        crate::application::validate_buffer_owner(input.buffer, device, "fusion input")?;
         if input.layout.shape.len() != input.layout.strides.len() {
             return Err(HephaestusError::DispatchFailed {
                 message: "ROCm fusion input layout shape and stride ranks differ".to_string(),
