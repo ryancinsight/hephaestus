@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn pinned_pool_per_shard_budget_holds_volumetric_transfer() {
         const VOLUMETRIC_64_MIB: u64 = 64 * 1024 * 1024;
-        assert!(PINNED_POOL_MAX_BYTES / 4 >= VOLUMETRIC_64_MIB);
+        const { assert!(PINNED_POOL_MAX_BYTES / 4 >= VOLUMETRIC_64_MIB) };
     }
 
     #[test]
