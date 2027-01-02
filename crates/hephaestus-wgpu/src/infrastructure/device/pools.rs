@@ -1,12 +1,13 @@
 //! Staging and uniform transient pools.
 
 use super::WgpuDevice;
+use super::batch::{ARENA_CAPACITY_BYTES, ARENA_POOL_MAX_BUFFERS};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::pool::{BufferOrigin, PooledBuffer};
 use crate::infrastructure::storage_pool::{StoragePoolStats, size_class_bytes};
 use core::marker::PhantomData;
 use eunomia::Pod;
-use hephaestus_core::{Result, validate_buffer_size};
+use hephaestus_core::{HephaestusError, Result, validate_buffer_size};
 use std::sync::Arc;
 
 const STORAGE_USAGES: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
@@ -223,5 +224,44 @@ impl WgpuDevice {
         self.bind_group_cache.clear();
         self.storage_pool.drain();
         self.clear_scratch_pool();
+    }
+
+    pub(super) fn acquire_uniform_arena_buffer(&self) -> Result<wgpu::Buffer> {
+        let pooled = {
+            let mut pool = self
+                .uniform_arena_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.pop()
+        };
+        if let Some(buffer) = pooled {
+            return Ok(buffer);
+        }
+        let size =
+            u64::try_from(ARENA_CAPACITY_BYTES).map_err(|_| HephaestusError::AllocationFailed {
+                message: "uniform arena capacity overflows u64".to_owned(),
+            })?;
+        self.allocate_buffer(&wgpu::BufferDescriptor {
+            label: Some("hephaestus-batch-uniform-arena"),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub(super) fn recycle_uniform_arena_buffer(&self, buffer: wgpu::Buffer) {
+        let mut pool = self
+            .uniform_arena_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < ARENA_POOL_MAX_BUFFERS {
+            pool.push(buffer);
+        } else {
+            drop(pool);
+            // Evict cached bind groups referencing the discarded arena buffer
+            // so strong buffer clones do not pin it alive in VRAM.
+            self.bind_group_cache.evict_buffer_refs(&[&buffer]);
+            drop(buffer);
+        }
     }
 }

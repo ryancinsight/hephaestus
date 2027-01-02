@@ -56,32 +56,61 @@ const ARENA_STAGING_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Maximum recorded ops before an open batch automatically flushes.
 pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 2048;
 
+/// Hook invoked after releasing the pool lock when dropping an excess pooled buffer.
+pub(crate) trait EvictHook<B>: std::fmt::Debug {
+    fn on_evict(&self, buffer: &B);
+}
+
+impl<B> EvictHook<B> for () {
+    fn on_evict(&self, _buffer: &B) {}
+}
+
+impl EvictHook<wgpu::Buffer> for Arc<crate::infrastructure::bind_group_cache::BindGroupCache> {
+    fn on_evict(&self, buffer: &wgpu::Buffer) {
+        self.evict_buffer_refs(&[buffer]);
+    }
+}
+
 /// Reference-counted lease keeping a pooled buffer out of its recycle pool until
 /// every holder drops, and ordering cross-thread readers strictly after its
 /// host-to-device upload finishes.
 #[derive(Debug)]
-pub(crate) struct PoolLease<B> {
+pub(crate) struct PoolLease<B, H: EvictHook<B> = ()> {
     buffer: Option<B>,
     pool: Arc<Mutex<Vec<B>>>,
     max_buffers: usize,
+    evict: H,
     uploaded: AtomicBool,
     upload_gate: (Mutex<bool>, Condvar),
 }
 
-struct UploadGuard<'a, B>(&'a PoolLease<B>);
+struct UploadGuard<'a, B, H: EvictHook<B>>(&'a PoolLease<B, H>);
 
-impl<B> Drop for UploadGuard<'_, B> {
+impl<B, H: EvictHook<B>> Drop for UploadGuard<'_, B, H> {
     fn drop(&mut self) {
         self.0.mark_uploaded();
     }
 }
 
-impl<B> PoolLease<B> {
+#[cfg(test)]
+impl<B> PoolLease<B, ()> {
     fn new(buffer: B, pool: Arc<Mutex<Vec<B>>>, max_buffers: usize) -> Arc<Self> {
+        Self::new_with_evict(buffer, pool, max_buffers, ())
+    }
+}
+
+impl<B, H: EvictHook<B>> PoolLease<B, H> {
+    pub(super) fn new_with_evict(
+        buffer: B,
+        pool: Arc<Mutex<Vec<B>>>,
+        max_buffers: usize,
+        evict: H,
+    ) -> Arc<Self> {
         Arc::new(Self {
             buffer: Some(buffer),
             pool,
             max_buffers,
+            evict,
             uploaded: AtomicBool::new(false),
             upload_gate: (Mutex::new(false), Condvar::new()),
         })
@@ -130,12 +159,12 @@ impl<B> PoolLease<B> {
         }
     }
 
-    fn begin_upload(&self) -> UploadGuard<'_, B> {
+    fn begin_upload(&self) -> UploadGuard<'_, B, H> {
         UploadGuard(self)
     }
 }
 
-impl<B> Drop for PoolLease<B> {
+impl<B, H: EvictHook<B>> Drop for PoolLease<B, H> {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
             let mut pool = self
@@ -146,13 +175,15 @@ impl<B> Drop for PoolLease<B> {
                 pool.push(buffer);
             } else {
                 drop(pool);
+                self.evict.on_evict(&buffer);
                 drop(buffer);
             }
         }
     }
 }
 
-pub(crate) type ArenaLease = PoolLease<wgpu::Buffer>;
+pub(crate) type ArenaLease =
+    PoolLease<wgpu::Buffer, Arc<crate::infrastructure::bind_group_cache::BindGroupCache>>;
 
 /// Pooled uniform buffer kept alive until strictly after `queue.submit()`
 /// returns.
@@ -672,42 +703,6 @@ impl WgpuDevice {
         }
     }
 
-    fn acquire_uniform_arena_buffer(&self) -> Result<wgpu::Buffer> {
-        let pooled = {
-            let mut pool = self
-                .uniform_arena_pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pool.pop()
-        };
-        if let Some(buffer) = pooled {
-            return Ok(buffer);
-        }
-        let size =
-            u64::try_from(ARENA_CAPACITY_BYTES).map_err(|_| HephaestusError::AllocationFailed {
-                message: "uniform arena capacity overflows u64".to_owned(),
-            })?;
-        self.allocate_buffer(&wgpu::BufferDescriptor {
-            label: Some("hephaestus-batch-uniform-arena"),
-            size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn recycle_uniform_arena_buffer(&self, buffer: wgpu::Buffer) {
-        let mut pool = self
-            .uniform_arena_pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pool.len() < ARENA_POOL_MAX_BUFFERS {
-            pool.push(buffer);
-        } else {
-            drop(pool);
-            drop(buffer);
-        }
-    }
-
     fn recycle_uniform_staging(&self, staging: mnemosyne_arena::AlignedVec<u8>) {
         if staging.capacity() == 0 {
             return;
@@ -837,10 +832,11 @@ impl WgpuDevice {
                         if state.uniform_arena_buf.is_none()
                             && let Some(raw_arena) = spare_arena.take()
                         {
-                            state.uniform_arena_buf = Some(PoolLease::new(
+                            state.uniform_arena_buf = Some(PoolLease::new_with_evict(
                                 raw_arena,
                                 Arc::clone(&self.uniform_arena_pool),
                                 ARENA_POOL_MAX_BUFFERS,
+                                Arc::clone(&self.bind_group_cache),
                             ));
                         }
                         let Some(arena_buf) = state.uniform_arena_buf.clone() else {
