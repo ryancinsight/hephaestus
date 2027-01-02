@@ -9,6 +9,12 @@ Atlas audited [`92cc0ad2`](https://github.com/ryancinsight/hephaestus/commit/92c
 - Incoming gates **F01, F02, F03, F04, F06**. Inspect the actual dependency version, source and activated feature before changing a product path.
 - Outgoing gates **F08**. Qualify the five published providers and selected Host release separately. Require named native device evidence from Coeus, Apollo, Helios, Kwavers and CFDrs for their required product lanes.
 
+## Core 0.54.0 source and registry handoff
+
+- [x] [patch] Reproduce the [layout identity mismatch](adr/0091-borrowed-leto-layouts.md) and verify the aligned trial with the same consumer.
+- [x] [patch] Check both borrows on source `54d0006e` and exercise the local provider graph on Metal.
+- [ ] [major] Record the decision on ADR 0091. Verify native release evidence, the published Core and backend archives, and the Athena registry-only graph.
+
 ## Release checklist
 
 - [ ] Select the next local patch or an existing artifact for evidence-only work. Record the source, resolved crate graph and acceptance target for core/host and WGPU/CUDA/Metal/ROCm artifact contracts.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- [patch] Distinguish published and source layout requirements in the installation example and [proposed ADR 0091](docs/adr/0091-borrowed-leto-layouts.md).
+
 ## [0.52.0] - 2027-01-01
 
 `hephaestus-core` 0.54.0, `hephaestus-ir` 0.2.0, `hephaestus-host` 0.51.0,
