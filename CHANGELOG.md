@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.53.0] - Unreleased
+
+### Breaking
+
+- [major] Share Leto 0.60 and Ops 0.66 with the host and GPU backends.
+  Use Executor 0.15, Sync 0.14 and Arena 0.14 so scheduling and IR scratch
+  use the same memory provider. Move Core to 0.55, IR to 0.3 and Host to 0.52.
+  Consumers exchanging layouts should migrate the complete provider set.
+
 ## [0.52.0] - 2027-01-01
 
 `hephaestus-core` 0.54.0, `hephaestus-ir` 0.2.0, `hephaestus-host` 0.51.0,
