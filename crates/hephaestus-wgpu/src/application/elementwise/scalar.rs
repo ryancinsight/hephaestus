@@ -61,8 +61,10 @@ where
     }
     let groups = workgroups(out.len, width)?;
 
-    let scalar_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(&scalar))?;
-    let scalar_binding = device.stage_uniform(&scalar_bytes)?;
+    let scalar_binding =
+        WgpuDevice::with_padded_host_bytes(core::slice::from_ref(&scalar), |scalar_bytes| {
+            device.stage_uniform(scalar_bytes)
+        })?;
 
     let key = (
         std::any::TypeId::of::<ScalarOpWrapper<Op>>(),

@@ -3,6 +3,7 @@
 use super::WgpuDevice;
 use eunomia::Pod;
 use hephaestus_core::{DeviceFeature, DeviceLimits, HephaestusError, Result};
+#[cfg(test)]
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -129,6 +130,7 @@ impl WgpuDevice {
 
     /// Borrow host bytes when they already meet WGPU's copy alignment; otherwise
     /// append zeroed physical padding outside the logical typed range.
+    #[cfg(test)]
     pub(crate) fn padded_host_bytes<T: Pod>(host: &[T]) -> Result<Cow<'_, [u8]>> {
         let bytes: &[u8] = eunomia::layout::cast_slice(host);
         let padded_len = usize::try_from(Self::padded_size::<T>(host.len())?).map_err(|_| {
@@ -158,8 +160,9 @@ impl WgpuDevice {
     }
 
     /// Borrow copy-aligned host bytes directly, or stage zero-padded bytes
-    /// through a thread-local [`mnemosyne_arena::ScratchPool`] when padding is
-    /// required, avoiding per-transfer heap allocations.
+    /// through a bounded thread-local [`mnemosyne_arena::ScratchPool`] (capped
+    /// at 4 MiB) when padding is required, avoiding per-transfer heap
+    /// allocations without pinning oversized spikes.
     pub(crate) fn with_padded_host_bytes<T: Pod, R>(
         host: &[T],
         f: impl FnOnce(&[u8]) -> Result<R>,
@@ -177,11 +180,32 @@ impl WgpuDevice {
         if bytes.len() == padded_len {
             return f(bytes);
         }
-        thread_local! {
-            static PADDING_POOL: mnemosyne_arena::ScratchPool<u8> =
-                const { mnemosyne_arena::ScratchPool::new() };
+        Self::with_bounded_padding_bytes(bytes, padded_len, f)
+    }
+
+    fn with_bounded_padding_bytes<R>(
+        bytes: &[u8],
+        padded_len: usize,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        if padded_len > MAX_RETAINED_SCRATCH_BYTES {
+            let mut padded = Vec::new();
+            padded.try_reserve_exact(padded_len).map_err(|error| {
+                HephaestusError::AllocationFailed {
+                    message: format!(
+                        "WGPU host padding allocation for {padded_len} bytes failed: {error}"
+                    ),
+                }
+            })?;
+            padded.extend_from_slice(bytes);
+            padded.resize(padded_len, 0);
+            return f(&padded);
         }
         PADDING_POOL.with(|pool| {
+            let _guard = ScratchCapGuard {
+                pool,
+                max_bytes: MAX_RETAINED_SCRATCH_BYTES,
+            };
             pool.with_scratch(padded_len, |scratch| {
                 let target = &mut scratch[..padded_len];
                 target[..bytes.len()].copy_from_slice(bytes);
@@ -206,10 +230,70 @@ impl WgpuDevice {
 
     /// Align `size` upward to `alignment`.
     pub(super) fn aligned_size(size: u64, alignment: u64) -> Result<u64> {
+        if alignment == 0 {
+            return Err(HephaestusError::AllocationFailed {
+                message: format!("buffer byte size {size} cannot be aligned to 0 bytes"),
+            });
+        }
         size.checked_add(alignment - 1)
-            .map(|bytes| (bytes / alignment) * alignment)
+            .and_then(|bytes| (bytes / alignment).checked_mul(alignment))
             .ok_or_else(|| HephaestusError::AllocationFailed {
                 message: format!("buffer byte size {size} cannot be aligned to {alignment} bytes"),
             })
+    }
+}
+
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static PADDING_POOL: mnemosyne_arena::ScratchPool<u8> =
+        const { mnemosyne_arena::ScratchPool::new() };
+}
+
+struct ScratchCapGuard<'a> {
+    pool: &'a mnemosyne_arena::ScratchPool<u8>,
+    max_bytes: usize,
+}
+
+impl Drop for ScratchCapGuard<'_> {
+    fn drop(&mut self) {
+        if self.pool.borrow_depth() == 0 && self.pool.total_capacity_bytes() > self.max_bytes {
+            self.pool.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_RETAINED_SCRATCH_BYTES, PADDING_POOL, WgpuDevice};
+
+    #[test]
+    fn aligned_size_rejects_zero_and_overflow() {
+        assert!(WgpuDevice::aligned_size(16, 0).is_err());
+        assert!(WgpuDevice::aligned_size(u64::MAX, 16).is_err());
+        assert_eq!(WgpuDevice::aligned_size(13, 4).expect("aligned"), 16);
+    }
+
+    #[test]
+    fn padding_pool_caps_retained_bytes_after_oversized_call() {
+        let small = [1u8, 2, 3];
+        WgpuDevice::with_padded_host_bytes(&small, |buf| {
+            assert_eq!(buf, &[1, 2, 3, 0]);
+            Ok(())
+        })
+        .expect("small pad");
+        let warm = PADDING_POOL.with(mnemosyne_arena::ScratchPool::total_capacity_bytes);
+        assert!(warm > 0 && warm <= MAX_RETAINED_SCRATCH_BYTES);
+
+        let oversized = vec![7u8; MAX_RETAINED_SCRATCH_BYTES + 1];
+        WgpuDevice::with_padded_host_bytes(&oversized, |buf| {
+            assert_eq!(buf.len(), MAX_RETAINED_SCRATCH_BYTES + 4);
+            assert_eq!(buf[MAX_RETAINED_SCRATCH_BYTES], 7);
+            assert_eq!(&buf[MAX_RETAINED_SCRATCH_BYTES + 1..], &[0, 0, 0]);
+            Ok(())
+        })
+        .expect("oversized pad");
+        let after = PADDING_POOL.with(mnemosyne_arena::ScratchPool::total_capacity_bytes);
+        assert!(after <= MAX_RETAINED_SCRATCH_BYTES);
     }
 }

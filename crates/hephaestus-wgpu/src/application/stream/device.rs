@@ -51,7 +51,6 @@ impl WgpuDevice {
             });
         }
 
-        let contents = Self::padded_host_bytes(core::slice::from_ref(params))?;
         let parameters = self.scoped_operation(K::LABEL, || {
             let buffer = self.inner().create_buffer(&wgpu::BufferDescriptor {
                 label: Some(K::LABEL),
@@ -59,9 +58,12 @@ impl WgpuDevice {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            if !contents.is_empty() {
-                self.queue().write_buffer(&buffer, 0, &contents);
-            }
+            Self::with_padded_host_bytes(core::slice::from_ref(params), |contents| {
+                if !contents.is_empty() {
+                    self.queue().write_buffer(&buffer, 0, contents);
+                }
+                Ok(())
+            })?;
             Ok(buffer)
         })?;
 

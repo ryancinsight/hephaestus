@@ -10,29 +10,58 @@ use hephaestus_core::DispatchExecutor;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MoiraiDispatchExecutor;
 
-impl DispatchExecutor for MoiraiDispatchExecutor {
-    fn execute_all<'scope>(&self, mut tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+impl MoiraiDispatchExecutor {
+    fn execute_scope_on<'scope>(
+        executor: &moirai_executor::HybridExecutor,
+        mut tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>,
+    ) -> hephaestus_core::Result<()> {
         match tasks.len() {
-            0 => {}
+            0 => Ok(()),
             1 => {
                 if let Some(task) = tasks.pop() {
-                    task();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).map_err(
+                        |payload| {
+                            let message = payload
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_owned())
+                                .or_else(|| payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".to_owned());
+                            hephaestus_core::HephaestusError::DispatchFailed {
+                                message: format!("Moirai inline shard task panicked: {message}"),
+                            }
+                        },
+                    )?;
                 }
+                Ok(())
             }
-            _ => {
-                let executor = moirai_executor::global();
-                let result = executor.scope::<moirai_executor::SyncTask, _>(|scope| {
+            _ => executor
+                .scope::<moirai_executor::SyncTask, _>(|scope| {
                     for task in tasks {
                         scope.spawn(move |_| task())?;
                     }
                     Ok(())
-                });
-                debug_assert!(
-                    result.is_ok(),
-                    "MoiraiDispatchExecutor scoped fan-out failed: {result:?}"
-                );
-            }
+                })
+                .map_err(|err| hephaestus_core::HephaestusError::DispatchFailed {
+                    message: format!("Moirai scoped fan-out failed: {err}"),
+                }),
         }
+    }
+}
+
+impl DispatchExecutor for MoiraiDispatchExecutor {
+    fn execute_all<'scope>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+        let result = self.try_execute_all(tasks);
+        debug_assert!(
+            result.is_ok(),
+            "MoiraiDispatchExecutor scoped fan-out failed: {result:?}"
+        );
+    }
+
+    fn try_execute_all<'scope>(
+        &self,
+        tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>,
+    ) -> hephaestus_core::Result<()> {
+        Self::execute_scope_on(moirai_executor::global(), tasks)
     }
 }
 
@@ -63,5 +92,62 @@ mod tests {
             .collect();
         exec.execute_all(tasks);
         assert_eq!(total.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn moirai_dispatch_executor_surfaces_panics_and_shutdown_errors() {
+        let mut local = moirai_executor::ExecutorBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("local hybrid executor");
+
+        let single_err = MoiraiDispatchExecutor::execute_scope_on(
+            &local,
+            vec![Box::new(|| {
+                panic!("inline boom");
+            })],
+        )
+        .expect_err("single-task panic must surface DispatchFailed");
+        assert!(
+            matches!(
+                &single_err,
+                hephaestus_core::HephaestusError::DispatchFailed { message }
+                    if message.contains("inline boom")
+            ),
+            "unexpected error: {single_err:?}"
+        );
+
+        let multi_err = MoiraiDispatchExecutor::execute_scope_on(
+            &local,
+            vec![
+                Box::new(|| {}),
+                Box::new(|| {
+                    panic!("shard boom");
+                }),
+            ],
+        )
+        .expect_err("multi-task panic must surface DispatchFailed");
+        assert!(
+            matches!(
+                multi_err,
+                hephaestus_core::HephaestusError::DispatchFailed { .. }
+            ),
+            "unexpected error: {multi_err:?}"
+        );
+
+        local.shutdown().expect("shutdown local executor");
+        let shutdown_err = MoiraiDispatchExecutor::execute_scope_on(
+            &local,
+            vec![Box::new(|| {}), Box::new(|| {})],
+        )
+        .expect_err("shut-down executor must surface DispatchFailed");
+        assert!(
+            matches!(
+                &shutdown_err,
+                hephaestus_core::HephaestusError::DispatchFailed { message }
+                    if message.contains("Moirai scoped fan-out failed")
+            ),
+            "unexpected error: {shutdown_err:?}"
+        );
     }
 }

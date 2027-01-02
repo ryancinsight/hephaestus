@@ -171,9 +171,10 @@ where
         cached_pipeline_with_layout(device, key, "hephaestus-stateful-update", bgl, || {
             shader_source::<Rule, T>(width, ty)
         });
-    let param_bytes = WgpuDevice::padded_host_bytes(core::slice::from_ref(parameters))?;
     let (meta_binding, param_binding) =
-        device.stage_uniform_pair(eunomia::layout::bytes_of(&plan.metadata()), &param_bytes)?;
+        WgpuDevice::with_padded_host_bytes(core::slice::from_ref(parameters), |param_bytes| {
+            device.stage_uniform_pair(eunomia::layout::bytes_of(&plan.metadata()), param_bytes)
+        })?;
     let (m_buf, m_size, m_off, m_cache) = meta_binding.dynamic_binding();
     let (p_buf, p_size, p_off, p_cache) = param_binding.dynamic_binding();
     let cacheable = m_cache && p_cache;

@@ -379,8 +379,7 @@ pub(super) fn backward_preflight_status(
                 const { mnemosyne_arena::ScratchPool::new() };
         }
         SCORE_GRAD_POOL.with(|pool| {
-            pool.with_scratch(plan.score_elements, |scratch| {
-                let workspace = &mut scratch[..plan.score_elements];
+            crate::with_bounded_scratch(pool, plan.score_elements, |workspace| {
                 let workspace_status =
                     score_gradient_workspace_into(grad_output, value, weights, plan, workspace);
                 status = status.min(workspace_status);
