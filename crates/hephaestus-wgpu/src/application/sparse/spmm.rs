@@ -4,6 +4,7 @@ use super::GpuCsrMatrix;
 use crate::application::linalg::AsGpuMatrixOperand;
 use crate::application::linalg::MatmulZero;
 use crate::application::pipeline::{cached_pipeline, validate_workgroups_1d, workgroups};
+use crate::application::prepared::{checked_bind_group, checked_submit};
 use crate::application::strided::{map_layout_err, to_i32, to_u32};
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -57,12 +58,12 @@ impl<T> PreparedSpmm<T> {
         pass.dispatch_workgroups(self.groups, 1, 1);
     }
 
-    /// Dispatch the prepared sparse matrix-matrix product.
-    pub fn dispatch(&self) {
+    /// Dispatch the prepared sparse matrix-matrix product, propagating flush
+    /// and submission errors.
+    pub fn try_dispatch(&self) -> Result<()> {
         if self.groups == 0 {
-            return;
+            return Ok(());
         }
-
         let mut encoder =
             self.device
                 .inner()
@@ -70,8 +71,14 @@ impl<T> PreparedSpmm<T> {
                     label: Some("hephaestus-spmm-prepared"),
                 });
         self.encode(&mut encoder);
-        let _flush_result = self.device.flush_batch();
-        self.device.queue().submit(Some(encoder.finish()));
+        checked_submit(&self.device, "hephaestus-spmm-prepared", encoder)
+    }
+
+    /// Dispatch the prepared sparse matrix-matrix product.
+    ///
+    /// Prefer [`Self::try_dispatch`] to observe flush and submission errors.
+    pub fn dispatch(&self) {
+        let _ = self.try_dispatch();
     }
 }
 
@@ -282,67 +289,53 @@ pub fn prepare_spmm<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatri
         .queue()
         .write_buffer(&meta_buffer, 0, eunomia::layout::bytes_of(&meta));
     let mut dummy_buffers = Vec::new();
-    let values_idx = if a.values().buffer.size() == 0 {
-        let idx = dummy_buffers.len();
-        dummy_buffers.push(dummy_storage_buffer(device, "hephaestus-spmm-dummy-values"));
-        Some(idx)
-    } else {
-        None
+    let mut reserve = |buf: &wgpu::Buffer, label| {
+        (buf.size() == 0).then(|| {
+            let idx = dummy_buffers.len();
+            dummy_buffers.push(dummy_storage_buffer(device, label));
+            idx
+        })
     };
-    let b_idx = if b_op.buffer.buffer.size() == 0 {
-        let idx = dummy_buffers.len();
-        dummy_buffers.push(dummy_storage_buffer(device, "hephaestus-spmm-dummy-b"));
-        Some(idx)
-    } else {
-        None
-    };
-    let c_idx = if c.buffer.size() == 0 {
-        let idx = dummy_buffers.len();
-        dummy_buffers.push(dummy_storage_buffer(device, "hephaestus-spmm-dummy-c"));
-        Some(idx)
-    } else {
-        None
-    };
-    let values_res = values_idx.map_or_else(
-        || a.values().buffer.as_entire_binding(),
-        |idx| dummy_buffers[idx].as_entire_binding(),
-    );
-    let b_res = b_idx.map_or_else(
-        || b_op.buffer.buffer.as_entire_binding(),
-        |idx| dummy_buffers[idx].as_entire_binding(),
-    );
-    let c_res = c_idx.map_or_else(
-        || c.buffer.as_entire_binding(),
-        |idx| dummy_buffers[idx].as_entire_binding(),
-    );
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-spmm-prepared"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: values_res,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: a.indices().buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: b_res,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: c_res,
-                },
-            ],
-        });
+    let values_idx = reserve(&a.values().buffer, "hephaestus-spmm-dummy-values");
+    let b_idx = reserve(&b_op.buffer.buffer, "hephaestus-spmm-dummy-b");
+    let c_idx = reserve(&c.buffer, "hephaestus-spmm-dummy-c");
+    fn bind_res<'a>(
+        idx: Option<usize>,
+        buf: &'a wgpu::Buffer,
+        dummies: &'a [wgpu::Buffer],
+    ) -> wgpu::BindingResource<'a> {
+        idx.map_or_else(
+            || buf.as_entire_binding(),
+            |i| dummies[i].as_entire_binding(),
+        )
+    }
+    let bind_group = checked_bind_group(
+        device,
+        &pipeline,
+        "hephaestus-spmm-prepared",
+        &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: meta_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: bind_res(values_idx, &a.values().buffer, &dummy_buffers),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: a.indices().buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: bind_res(b_idx, &b_op.buffer.buffer, &dummy_buffers),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: bind_res(c_idx, &c.buffer, &dummy_buffers),
+            },
+        ],
+    )?;
 
     Ok(PreparedSpmm {
         device: device.clone(),
@@ -410,8 +403,7 @@ pub fn spmm_into<'a, T: DialectScalar<Wgsl> + MatmulZero + Pod, B: AsGpuMatrixOp
         return Ok(());
     }
 
-    prepare_spmm(device, a, b, c)?.dispatch();
-    Ok(())
+    prepare_spmm(device, a, b, c)?.try_dispatch()
 }
 
 /// Compute multiple sparse matrix-vector products into a pre-allocated output

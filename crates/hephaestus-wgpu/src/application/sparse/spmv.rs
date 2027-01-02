@@ -3,6 +3,7 @@
 use super::GpuCsrMatrix;
 use crate::application::linalg::MatmulZero;
 use crate::application::pipeline::{cached_pipeline, validate_workgroups_1d, workgroups};
+use crate::application::prepared::{checked_bind_group, checked_submit};
 use crate::application::strided::to_u32;
 use crate::infrastructure::buffer::WgpuBuffer;
 use crate::infrastructure::device::WgpuDevice;
@@ -51,12 +52,12 @@ impl<T> PreparedSpmv<T> {
         pass.dispatch_workgroups(self.groups, 1, 1);
     }
 
-    /// Dispatch the prepared sparse matrix-vector product.
-    pub fn dispatch(&self) {
+    /// Dispatch the prepared sparse matrix-vector product, propagating flush
+    /// and submission errors.
+    pub fn try_dispatch(&self) -> Result<()> {
         if self.groups == 0 {
-            return;
+            return Ok(());
         }
-
         let mut encoder =
             self.device
                 .inner()
@@ -64,8 +65,14 @@ impl<T> PreparedSpmv<T> {
                     label: Some("hephaestus-spmv-prepared"),
                 });
         self.encode(&mut encoder);
-        let _flush_result = self.device.flush_batch();
-        self.device.queue().submit(Some(encoder.finish()));
+        checked_submit(&self.device, "hephaestus-spmv-prepared", encoder)
+    }
+
+    /// Dispatch the prepared sparse matrix-vector product.
+    ///
+    /// Prefer [`Self::try_dispatch`] to observe flush and submission errors.
+    pub fn dispatch(&self) {
+        let _ = self.try_dispatch();
     }
 }
 
@@ -215,34 +222,33 @@ pub fn prepare_spmv<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
     } else {
         y.logical_binding()
     };
-    let bind_group = device
-        .inner()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hephaestus-spmv-prepared"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: values_res,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: a.indices().buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: x_res,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: y_res,
-                },
-            ],
-        });
+    let bind_group = checked_bind_group(
+        device,
+        &pipeline,
+        "hephaestus-spmv-prepared",
+        &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: meta_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: values_res,
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: a.indices().buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: x_res,
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: y_res,
+            },
+        ],
+    )?;
 
     Ok(PreparedSpmv {
         device: device.clone(),
@@ -279,8 +285,7 @@ pub fn spmv_into<T: DialectScalar<Wgsl> + MatmulZero + Pod>(
         return Ok(());
     }
 
-    prepare_spmv(device, a, x, y)?.dispatch();
-    Ok(())
+    prepare_spmv(device, a, x, y)?.try_dispatch()
 }
 
 /// Compute `y = A · x`, allocating the result buffer.
@@ -334,5 +339,55 @@ mod tests {
             GpuCsrMatrix::from_parts(&device, &[1.0_f32], &[0], &[0, 1, 1], 2, 2).expect("sq csr");
         let aliased = device.upload(&[1.0_f32, 2.0]).expect("aliased");
         assert!(prepare_spmv(&device, &a_sq, &aliased, &aliased).is_err());
+    }
+
+    #[test]
+    fn sparse_try_dispatch_propagates_flush_batch_errors() {
+        use super::super::seam::WgpuSparseOps;
+        use super::super::spmm::{prepare_spmm, spmm_into};
+        use crate::application::strided::StridedOperand;
+        use hephaestus_core::SparseOperatorOps;
+
+        let Ok(device) = WgpuDevice::try_default("r5-spmv-flush-err-test") else {
+            return;
+        };
+        let a = GpuCsrMatrix::from_parts(&device, &[1.0_f32], &[0], &[0, 1], 1, 1).expect("csr");
+        let x = device.upload(&[2.0_f32]).expect("x");
+        let mut y = device.alloc_uninitialized::<f32>(1).expect("y");
+        let layout = leto::Layout::c_contiguous([1, 1]).expect("layout");
+        let rhs = StridedOperand {
+            buffer: &x,
+            layout: &layout,
+        };
+        let scratch = device.alloc_uninitialized::<f32>(1).expect("scratch");
+        let prep_spmv = prepare_spmv(&device, &a, &x, &y).expect("prep spmv");
+        let prep_spmm = prepare_spmm(&device, &a, &rhs, &mut y).expect("prep spmm");
+        fn poison<'a>(
+            dev: &'a WgpuDevice,
+            src: &wgpu::Buffer,
+            dst: &wgpu::Buffer,
+        ) -> crate::infrastructure::device::BatchGuard<'a> {
+            let guard = dev.begin_batch();
+            dev.submit_or_batch("poison-copy", [], |enc| {
+                enc.copy_buffer_to_buffer(src, 0, dst, 0, src.size() + 4);
+            })
+            .expect("queued");
+            guard
+        }
+        let check = |name: &str, f: &mut dyn FnMut() -> Result<()>| {
+            let _g = poison(&device, &x.buffer, &scratch.buffer);
+            let outcome = f();
+            assert!(
+                matches!(outcome, Err(HephaestusError::DispatchFailed { .. })),
+                "{name}: expected flush failure propagation, got {outcome:?}"
+            );
+        };
+        check("spmv.try_dispatch", &mut || prep_spmv.try_dispatch());
+        check("dispatch_apply", &mut || {
+            WgpuSparseOps.dispatch_apply(&device, &prep_spmv)
+        });
+        check("spmv_into", &mut || spmv_into(&device, &a, &x, &mut y));
+        check("spmm.try_dispatch", &mut || prep_spmm.try_dispatch());
+        check("spmm_into", &mut || spmm_into(&device, &a, &rhs, &mut y));
     }
 }
