@@ -79,3 +79,105 @@ fn transient_owners_return_to_their_creating_pool() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn recycle_uniform_arena_evicts_only_excess_bind_group_entries() -> Result<()> {
+    use super::batch::ARENA_POOL_MAX_BUFFERS;
+    use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
+    use std::num::NonZeroU64;
+
+    let Some(device) = acquire()? else {
+        return Ok(());
+    };
+    let storage = device.alloc_uninitialized::<f32>(4)?;
+    let dyn_size = NonZeroU64::new(256);
+    let total = ARENA_POOL_MAX_BUFFERS + 2;
+    let mut arenas = Vec::with_capacity(total);
+    for _ in 0..total {
+        let arena = device.acquire_uniform_arena_buffer()?;
+        let _bg = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::SwiGluBoth,
+            "arena-evict-test",
+            &[(&arena, dyn_size), (&storage.buffer, None)],
+            true,
+        );
+        arenas.push(arena);
+    }
+    let retained_probe = arenas[0].clone();
+    let evicted_probe = arenas[ARENA_POOL_MAX_BUFFERS].clone();
+    let initial = device.bind_group_cache_stats();
+    assert_eq!(initial.entries, total);
+    assert_eq!(initial.hits, 0);
+    assert_eq!(initial.misses, total as u64);
+
+    for (idx, arena) in arenas.into_iter().enumerate() {
+        device.recycle_uniform_arena_buffer(arena);
+        let expected_entries = if idx < ARENA_POOL_MAX_BUFFERS {
+            total
+        } else {
+            total - (idx + 1 - ARENA_POOL_MAX_BUFFERS)
+        };
+        assert_eq!(device.bind_group_cache_stats().entries, expected_entries);
+    }
+
+    let _hit = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::SwiGluBoth,
+        "arena-evict-test",
+        &[(&retained_probe, dyn_size), (&storage.buffer, None)],
+        true,
+    );
+    let after_hit = device.bind_group_cache_stats();
+    assert_eq!(after_hit.hits, 1);
+    assert_eq!(after_hit.misses, total as u64);
+    assert_eq!(after_hit.entries, ARENA_POOL_MAX_BUFFERS);
+
+    let _miss = device.cached_dynamic_bind_group(
+        DynamicLayoutKind::SwiGluBoth,
+        "arena-evict-test",
+        &[(&evicted_probe, dyn_size), (&storage.buffer, None)],
+        true,
+    );
+    let after_miss = device.bind_group_cache_stats();
+    assert_eq!(after_miss.hits, 1);
+    assert_eq!(after_miss.misses, total as u64 + 1);
+    assert_eq!(after_miss.entries, ARENA_POOL_MAX_BUFFERS + 1);
+    Ok(())
+}
+
+#[test]
+fn arena_lease_drop_evicts_excess_bind_group_entries() -> Result<()> {
+    use super::batch::{ARENA_POOL_MAX_BUFFERS, ArenaLease};
+    use crate::infrastructure::bind_group_cache::DynamicLayoutKind;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    let Some(device) = acquire()? else {
+        return Ok(());
+    };
+    let storage = device.alloc_uninitialized::<f32>(4)?;
+    let dyn_size = NonZeroU64::new(256);
+    let total = ARENA_POOL_MAX_BUFFERS + 1;
+    let mut leases = Vec::with_capacity(total);
+    for _ in 0..total {
+        let arena = device.acquire_uniform_arena_buffer()?;
+        let _bg = device.cached_dynamic_bind_group(
+            DynamicLayoutKind::SwiGluBoth,
+            "lease-evict-test",
+            &[(&arena, dyn_size), (&storage.buffer, None)],
+            true,
+        );
+        leases.push(ArenaLease::new_with_evict(
+            arena,
+            Arc::clone(&device.uniform_arena_pool),
+            ARENA_POOL_MAX_BUFFERS,
+            Arc::clone(&device.bind_group_cache),
+        ));
+    }
+    assert_eq!(device.bind_group_cache_stats().entries, total);
+    drop(leases);
+    assert_eq!(
+        device.bind_group_cache_stats().entries,
+        ARENA_POOL_MAX_BUFFERS
+    );
+    Ok(())
+}

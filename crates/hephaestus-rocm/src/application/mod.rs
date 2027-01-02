@@ -114,3 +114,17 @@ pub mod volume;
 pub mod where_seam;
 /// Generic pooling and sliding-window operations.
 pub mod window;
+
+pub(crate) fn validate_buffer_owner<T>(
+    buffer: &crate::infrastructure::RocmBuffer<T>,
+    device: &crate::RocmDevice,
+    label: &str,
+) -> hephaestus_core::Result<()> {
+    if buffer.belongs_to(device) {
+        Ok(())
+    } else {
+        Err(hephaestus_core::HephaestusError::DispatchFailed {
+            message: format!("ROCm {label} buffer belongs to another context"),
+        })
+    }
+}

@@ -65,6 +65,8 @@ where
                 message: "full reduction output must have exactly 1 element".to_string(),
             });
         }
+        crate::application::validate_buffer_owner(input.buffer, device, "full_reduction input")?;
+        crate::application::validate_buffer_owner(output.buffer, device, "full_reduction output")?;
         let logical_len = input.layout.checked_size().map_err(map_layout_err)?;
         input
             .layout
@@ -98,6 +100,17 @@ where
         device: &CudaDevice,
         prepared: &Self::Prepared<'_, N>,
     ) -> Result<()> {
+        crate::application::validate_buffer_owner(prepared.input, device, "full_reduction input")?;
+        crate::application::validate_buffer_owner(
+            prepared.output,
+            device,
+            "full_reduction output",
+        )?;
+        crate::application::validate_buffer_owner(
+            prepared.plan.output(),
+            device,
+            "full_reduction plan output",
+        )?;
         if let Some((staging, staging_layout)) = &prepared.staging {
             <CudaElementwiseOps as ElementwiseOps<CudaDevice, T>>::unary_into::<IdentityOp, N>(
                 &CudaElementwiseOps,

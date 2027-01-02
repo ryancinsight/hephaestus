@@ -78,6 +78,15 @@ pub fn spmv_into<T: DialectScalar<HipC> + leto_ops::Scalar + Pod>(
             message: "SpMV operand or output buffer belongs to a different ROCm device".to_string(),
         });
     }
+    if x.aliases(y)
+        || matrix.values().aliases(y)
+        || matrix.col_indices().aliases(y)
+        || matrix.row_ptr().aliases(y)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "SpMV output buffer must not alias an input buffer".to_string(),
+        });
+    }
     if nrows == 0 {
         return Ok(());
     }
@@ -136,4 +145,53 @@ pub fn spmv<T: DialectScalar<HipC> + leto_ops::Scalar + Pod>(
     let mut y = device.alloc_uninitialized::<T>(nrows)?;
     spmv_into(device, matrix, x, &mut y)?;
     Ok(y)
+}
+
+#[cfg(all(test, feature = "rocm"))]
+mod tests {
+    use super::super::seam::RocmSparseOps;
+    use super::spmv_into;
+    use crate::infrastructure::RocmBuffer;
+    use core::mem::ManuallyDrop;
+    use hephaestus_core::{ComputeDevice, DeviceBuffer, HephaestusError, SparseOperatorOps};
+    use std::sync::Arc;
+
+    #[test]
+    fn spmv_into_rejects_aliased_outputs() {
+        let Ok(device) = crate::RocmDevice::try_default() else {
+            return;
+        };
+        let matrix = RocmSparseOps
+            .upload_csr(&device, &[1.0_f32], &[0], &[0, 1], 1, 1)
+            .expect("upload csr");
+        let x = device.upload(&[2.0_f32]).expect("upload x");
+        for (ptr, len, tier, ctx) in [
+            (x.raw(), x.len(), x.tier(), x.owner_context()),
+            (
+                matrix.values().raw(),
+                matrix.values().len(),
+                matrix.values().tier(),
+                matrix.values().owner_context(),
+            ),
+            (
+                matrix.col_indices().raw(),
+                matrix.col_indices().len(),
+                matrix.col_indices().tier(),
+                matrix.col_indices().owner_context(),
+            ),
+            (
+                matrix.row_ptr().raw(),
+                matrix.row_ptr().len(),
+                matrix.row_ptr().tier(),
+                matrix.row_ptr().owner_context(),
+            ),
+        ] {
+            let mut aliased =
+                ManuallyDrop::new(RocmBuffer::new(ptr, 1.min(len), tier, Arc::clone(ctx)));
+            assert!(matches!(
+                spmv_into(&device, &matrix, &x, &mut aliased),
+                Err(HephaestusError::DispatchFailed { .. })
+            ));
+        }
+    }
 }

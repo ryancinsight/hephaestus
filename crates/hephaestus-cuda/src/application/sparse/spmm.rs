@@ -38,6 +38,14 @@ pub(crate) fn to_i32(value: isize, what: &str) -> Result<i32> {
     })
 }
 
+fn checked_spmm_output_len(nrows: usize, bcols: usize) -> Result<usize> {
+    nrows
+        .checked_mul(bcols)
+        .ok_or_else(|| HephaestusError::DispatchFailed {
+            message: format!("SpMM output length overflows usize: {nrows} * {bcols}"),
+        })
+}
+
 pub(crate) fn spmm_shader_source<T: DialectScalar<CudaC>>() -> String {
     format!(
         r#"{prelude}
@@ -114,13 +122,17 @@ pub fn spmm_into<
             message: "SpMM operand or output buffer belongs to a different CUDA device".to_string(),
         });
     }
+    if b_op.buffer.aliases(c)
+        || a.values().aliases(c)
+        || a.col_indices().aliases(c)
+        || a.row_ptr().aliases(c)
+    {
+        return Err(HephaestusError::DispatchFailed {
+            message: "SpMM output buffer must not alias an input buffer".to_string(),
+        });
+    }
 
-    let expected_c_len =
-        nrows
-            .checked_mul(bcols)
-            .ok_or_else(|| HephaestusError::DispatchFailed {
-                message: format!("SpMM output length overflows usize: {nrows} * {bcols}"),
-            })?;
+    let expected_c_len = checked_spmm_output_len(nrows, bcols)?;
     if c.len() != expected_c_len {
         return Err(HephaestusError::LengthMismatch {
             host_len: expected_c_len,
@@ -223,7 +235,8 @@ pub fn spmm<'a, T: DialectScalar<CudaC> + leto_ops::Scalar + Pod, B: AsGpuMatrix
     let b_op = b.as_operand();
     let [_, bcols] = b_op.layout.shape();
 
-    let mut c = device.alloc_uninitialized::<T>(nrows * bcols)?;
+    let output_len = checked_spmm_output_len(nrows, bcols)?;
+    let mut c = device.alloc_uninitialized::<T>(output_len)?;
     spmm_into(device, a, b, &mut c)?;
     Ok(c)
 }
@@ -243,7 +256,8 @@ pub fn spmv_many<
 
 #[cfg(test)]
 mod tests {
-    use super::spmm_shader_source;
+    use super::{checked_spmm_output_len, spmm_shader_source};
+    use hephaestus_core::HephaestusError;
 
     #[test]
     fn f16_spmm_and_spmv_emit_cuda_fp16_prelude() {
@@ -251,5 +265,71 @@ mod tests {
             <eunomia::F16 as hephaestus_core::DialectScalar<hephaestus_core::CudaC>>::PRELUDE;
         assert!(spmm_shader_source::<eunomia::F16>().starts_with(prelude));
         assert!(super::super::spmv::spmv_shader_source::<eunomia::F16>().starts_with(prelude));
+    }
+
+    #[test]
+    fn spmm_output_len_overflow_returns_dispatch_failed() {
+        assert_eq!(checked_spmm_output_len(3, 4).expect("valid"), 12);
+        assert!(matches!(
+            checked_spmm_output_len(usize::MAX, 2),
+            Err(HephaestusError::DispatchFailed { .. })
+        ));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn spmm_into_rejects_aliased_outputs() {
+        use super::super::seam::CudaSparseOps;
+        use super::spmm_into;
+        use crate::application::strided::StridedOperand;
+        use crate::infrastructure::buffer::CudaBuffer;
+        use core::mem::ManuallyDrop;
+        use hephaestus_core::{ComputeDevice, DeviceBuffer, SparseOperatorOps};
+        use std::sync::Arc;
+
+        let Ok(device) = crate::CudaDevice::try_default() else {
+            return;
+        };
+        let matrix = CudaSparseOps
+            .upload_csr(&device, &[1.0_f32], &[0], &[0, 1], 1, 1)
+            .expect("upload csr");
+        let b = device.upload(&[2.0_f32]).expect("upload b");
+        let layout = leto::Layout::c_contiguous([1, 1]).expect("layout");
+        let b_op = StridedOperand {
+            buffer: &b,
+            layout: &layout,
+        };
+        for (ptr, len, tier, ctx) in [
+            (b.raw(), b.len(), b.tier(), b.owner_context()),
+            (
+                matrix.values().raw(),
+                matrix.values().len(),
+                matrix.values().tier(),
+                matrix.values().owner_context(),
+            ),
+            (
+                matrix.col_indices().raw(),
+                matrix.col_indices().len(),
+                matrix.col_indices().tier(),
+                matrix.col_indices().owner_context(),
+            ),
+            (
+                matrix.row_ptr().raw(),
+                matrix.row_ptr().len(),
+                matrix.row_ptr().tier(),
+                matrix.row_ptr().owner_context(),
+            ),
+        ] {
+            let mut aliased = ManuallyDrop::new(CudaBuffer::new(
+                ptr,
+                1.min(len),
+                tier,
+                Arc::clone(ctx.expect("buffer context")),
+            ));
+            assert!(matches!(
+                spmm_into(&device, &matrix, &b_op, &mut aliased),
+                Err(HephaestusError::DispatchFailed { .. })
+            ));
+        }
     }
 }

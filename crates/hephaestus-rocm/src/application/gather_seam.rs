@@ -170,6 +170,9 @@ where
             message: format!("{operation} output buffer must not alias the index buffer"),
         });
     }
+    crate::application::validate_buffer_owner(input.buffer, device, "gather input")?;
+    crate::application::validate_buffer_owner(index.buffer, device, "gather index")?;
+    crate::application::validate_buffer_owner(output.buffer, device, "gather output")?;
     let len = out_layout.checked_size().map_err(map_layout_err)?;
     if len == 0 {
         return Ok(());
