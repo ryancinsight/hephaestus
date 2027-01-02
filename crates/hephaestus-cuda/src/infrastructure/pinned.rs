@@ -21,7 +21,13 @@ use std::sync::Arc;
 pub(crate) const PINNED_POOL_MAX_BUFFERS: usize = 32;
 
 /// Maximum total bytes of idle pinned host slabs retained per device across all shards.
-pub(crate) const PINNED_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+///
+/// `ShardedResourcePool` divides this ceiling across its 4 thread-affine shards
+/// and never pools a single slab larger than `PINNED_POOL_MAX_BYTES / 4`.
+/// Setting 512 MiB gives 128 MiB per shard (matching `hephaestus-wgpu`'s
+/// staging pool), allowing routine 64 MiB volumetric transfers to be reused
+/// instead of silently discarded on drop.
+pub(crate) const PINNED_POOL_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// A reusable raw page-locked host allocation owned by a [`CudaContext`].
 ///
@@ -186,27 +192,25 @@ impl<T: Pod> PinnedHostBuffer<T> {
         let max_slack = byte_len.saturating_mul(2).max(4096);
         let align = std::mem::align_of::<T>();
 
-        if let Some(mut slab) = pool.take_at_least(byte_len as u64) {
-            let compatible = Arc::ptr_eq(&slab.context, &context)
-                && slab.byte_capacity <= max_slack
-                && (slab.ptr as usize).is_multiple_of(align);
-            if compatible {
-                let ptr = slab.ptr.cast::<T>();
-                let byte_capacity = slab.byte_capacity;
-                // Transfer ownership of the raw allocation to `self`.
-                slab.ptr = std::ptr::null_mut();
-                drop(slab);
-                return Ok(Self {
-                    ptr,
-                    len,
-                    byte_capacity,
-                    context,
-                    pool: Some(Arc::clone(pool)),
-                    marker: PhantomData,
-                });
-            }
-            // Drop mismatched slab back to driver (or recycle if oversized? Drop keeps pool tidy).
+        if let Some(mut slab) = take_compatible_slab(
+            pool,
+            byte_len,
+            |s| Arc::ptr_eq(&s.context, &context),
+            |s| s.byte_capacity <= max_slack && s.ptr.addr().is_multiple_of(align),
+        ) {
+            let ptr = slab.ptr.cast::<T>();
+            let byte_capacity = slab.byte_capacity;
+            // Transfer ownership of the raw allocation to `self`.
+            slab.ptr = std::ptr::null_mut();
             drop(slab);
+            return Ok(Self {
+                ptr,
+                len,
+                byte_capacity,
+                context,
+                pool: Some(Arc::clone(pool)),
+                marker: PhantomData,
+            });
         }
 
         // SAFETY: caller upholds `uninitialized`'s initialization contract.
@@ -272,5 +276,83 @@ impl<T> Drop for PinnedHostBuffer<T> {
         } else {
             drop(slab);
         }
+    }
+}
+
+fn take_compatible_slab<S: SizeBounded>(
+    pool: &ShardedResourcePool<S>,
+    byte_len: usize,
+    same_context: impl Fn(&S) -> bool,
+    is_compatible: impl Fn(&S) -> bool,
+) -> Option<S> {
+    let min_bytes = u64::try_from(byte_len).unwrap_or(u64::MAX);
+    let slab = pool.take_at_least(min_bytes)?;
+    if !same_context(&slab) {
+        drop(slab);
+        return None;
+    }
+    if is_compatible(&slab) {
+        return Some(slab);
+    }
+    // Recycle healthy same-context mismatched slabs instead of destroying them.
+    pool.recycle(slab);
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummySlab {
+        bytes: u64,
+        context_id: u32,
+    }
+
+    impl SizeBounded for DummySlab {
+        fn size(&self) -> u64 {
+            self.bytes
+        }
+    }
+
+    #[test]
+    fn pinned_pool_per_shard_budget_holds_volumetric_transfer() {
+        const VOLUMETRIC_64_MIB: u64 = 64 * 1024 * 1024;
+        const { assert!(PINNED_POOL_MAX_BYTES / 4 >= VOLUMETRIC_64_MIB) };
+    }
+
+    #[test]
+    fn take_compatible_slab_recycles_mismatched_same_context_slab_and_drops_foreign() {
+        let pool = ShardedResourcePool::new(PINNED_POOL_MAX_BUFFERS, PINNED_POOL_MAX_BYTES);
+        let sixty_four_mib: u64 = 64 * 1024 * 1024;
+        pool.recycle(DummySlab {
+            bytes: sixty_four_mib,
+            context_id: 1,
+        });
+
+        // A small acquire finds the 64 MiB slab oversized (> 2x slack) but
+        // must recycle it rather than destroying it.
+        let small = take_compatible_slab(&pool, 1024, |s| s.context_id == 1, |s| s.bytes <= 4096);
+        assert!(small.is_none());
+
+        // Subsequent matching 64 MiB acquire reuses the recycled slab.
+        let reused = take_compatible_slab(
+            &pool,
+            64 * 1024 * 1024,
+            |s| s.context_id == 1,
+            |s| s.bytes <= sixty_four_mib * 2,
+        )
+        .expect("oversized same-context slab must remain pooled");
+        assert_eq!(reused.bytes, sixty_four_mib);
+
+        // A foreign-context slab is dropped instead of recycled back into the pool.
+        pool.recycle(DummySlab {
+            bytes: sixty_four_mib,
+            context_id: 2,
+        });
+        assert!(
+            take_compatible_slab(&pool, 64 * 1024 * 1024, |s| s.context_id == 1, |_| true)
+                .is_none()
+        );
+        assert!(pool.take_at_least(1).is_none());
     }
 }
