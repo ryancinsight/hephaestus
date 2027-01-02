@@ -146,7 +146,6 @@ pub(crate) enum PipelineKey {
         scalar: TypeId,
     },
     GroupedStream(u64),
-    Fusion(u64),
     Cat {
         scalar: TypeId,
         width: u32,

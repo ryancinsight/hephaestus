@@ -122,7 +122,7 @@ fn reduction_metadata<T: Pod>(
     inputs: &[DynamicStridedView<'_, CudaBuffer<T>>],
     output: DynamicStridedView<'_, CudaBuffer<T>>,
     axis: usize,
-) -> Result<(Vec<FusionLayoutInfo>, usize)> {
+) -> Result<(smallvec::SmallVec<[FusionLayoutInfo; 8]>, usize)> {
     let shape = fusion_expression_shape(inputs)?;
     if axis >= shape.len() {
         return Err(HephaestusError::InvalidConfiguration {
@@ -160,7 +160,7 @@ fn reduction_metadata<T: Pod>(
         }
     }
     let axis_length = shape[axis];
-    let mut metadata = Vec::with_capacity(inputs.len() + 1);
+    let mut metadata = smallvec::SmallVec::with_capacity(inputs.len() + 1);
     for input in inputs {
         let broadcasted =
             input
@@ -261,9 +261,11 @@ where
     validate_c_expression_source(&expression_source)?;
     validate_common(device, inputs, output)?;
     let metadata = metadata_for_elementwise(inputs, output)?;
-    let source_expression = expression_source.into_owned();
-    let expression_key = Arc::<str>::from(source_expression.as_str());
-    let input_buffers = inputs.iter().map(|input| input.buffer).collect::<Vec<_>>();
+    let input_count = inputs.len();
+    let expression_arc: Arc<str> = Arc::from(expression_source.as_ref());
+    let expression_key = Arc::clone(&expression_arc);
+    let input_buffers: smallvec::SmallVec<[&CudaBuffer<T>; 8]> =
+        inputs.iter().map(|input| input.buffer).collect();
     submit(
         device,
         &input_buffers,
@@ -275,12 +277,7 @@ where
             expression: expression_key,
             entry: "fused_elementwise_kernel",
         },
-        move || {
-            Ok(elementwise_source::<CudaC, T>(
-                inputs.len(),
-                &source_expression,
-            ))
-        },
+        move || Ok(elementwise_source::<CudaC, T>(input_count, &expression_arc)),
     )
 }
 
@@ -309,9 +306,11 @@ where
             message: format!("CUDA fused {reduction:?} reduction does not define an empty axis"),
         });
     }
-    let source_expression = expression_source.into_owned();
-    let expression_key = Arc::<str>::from(format!("{reduction:?}:{source_expression}"));
-    let mut empty_input_buffers = Vec::with_capacity(inputs.len());
+    let input_count = inputs.len();
+    let expression_arc: Arc<str> = Arc::from(expression_source.as_ref());
+    let expression_key = Arc::clone(&expression_arc);
+    let mut empty_input_buffers: smallvec::SmallVec<[Option<CudaBuffer<T>>; 8]> =
+        smallvec::SmallVec::with_capacity(input_count);
     for input in inputs {
         empty_input_buffers.push(
             (input.buffer.len() == 0)
@@ -319,11 +318,11 @@ where
                 .transpose()?,
         );
     }
-    let input_buffers = inputs
+    let input_buffers: smallvec::SmallVec<[&CudaBuffer<T>; 8]> = inputs
         .iter()
         .zip(&empty_input_buffers)
         .map(|(input, replacement)| replacement.as_ref().map_or(input.buffer, |buffer| buffer))
-        .collect::<Vec<_>>();
+        .collect();
     submit(
         device,
         &input_buffers,
@@ -337,8 +336,8 @@ where
         },
         move || {
             Ok(reduction_source::<CudaC, T>(
-                inputs.len(),
-                &source_expression,
+                input_count,
+                &expression_arc,
                 reduction,
             ))
         },

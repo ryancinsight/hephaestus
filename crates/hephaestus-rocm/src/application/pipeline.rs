@@ -1,10 +1,130 @@
-use hephaestus_core::{BlockWidth, HephaestusError, Result};
+use hephaestus_core::{BlockWidth, FusionPipelineKey, HephaestusError, Result};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod key;
 
 pub(crate) use key::PipelineKey;
 #[cfg(feature = "decomposition")]
 pub(crate) use key::{CholeskyStage, ColPivQrStage, FullPivLuStage, LuStage, QrStage};
+
+/// Default maximum compiled runtime-fusion kernels retained per ROCm device.
+#[cfg_attr(not(any(feature = "rocm", test)), allow(dead_code))]
+pub(crate) const DEFAULT_ROCM_FUSION_CACHE_CAPACITY: usize = 256;
+
+/// Occupancy and hit/miss counters for the bounded ROCm runtime-fusion cache.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RocmFusionCacheStats {
+    pub(crate) entries: usize,
+    pub(crate) max_entries: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+}
+
+type FusionCell<V> = Arc<OnceLock<Arc<V>>>;
+
+/// Bounded, lock-sharded FIFO cache for runtime-generated ROCm fusion kernels.
+///
+/// Mirrors `hephaestus-cuda`'s `BoundedCudaFusionCache` using
+/// `moirai_sync::sync::ConcurrentHashMap` for sharded lookups and a FIFO queue
+/// for eviction so dynamic expression workloads cannot leak HIP module VRAM
+/// without bound.
+#[derive(Debug)]
+#[cfg_attr(not(any(feature = "rocm", test)), allow(dead_code))]
+pub(crate) struct BoundedRocmFusionCache<V> {
+    entries: moirai_sync::sync::ConcurrentHashMap<FusionPipelineKey, FusionCell<V>>,
+    order: Mutex<VecDeque<FusionPipelineKey>>,
+    max_entries: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl<V> Default for BoundedRocmFusionCache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(any(feature = "rocm", test)), allow(dead_code))]
+impl<V> BoundedRocmFusionCache<V> {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(DEFAULT_ROCM_FUSION_CACHE_CAPACITY)
+    }
+
+    #[must_use]
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            entries: moirai_sync::sync::ConcurrentHashMap::new(),
+            order: Mutex::new(VecDeque::with_capacity(cap.min(512))),
+            max_entries: cap,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn get_or_insert_cell(
+        &self,
+        key: FusionPipelineKey,
+    ) -> std::result::Result<(FusionCell<V>, bool), String> {
+        if let Ok(Some(cell)) = self.entries.get(&key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((cell, true));
+        }
+        let mut order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(Some(cell)) = self.entries.get(&key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((cell, true));
+        }
+        while order.len() >= self.max_entries {
+            if let Some(oldest) = order.pop_front() {
+                let _ = self.entries.remove(&oldest);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                break;
+            }
+        }
+        let cell: FusionCell<V> = Arc::new(OnceLock::new());
+        match self.entries.insert(key.clone(), Arc::clone(&cell)) {
+            Ok(None) => {
+                order.push_back(key);
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                Ok((cell, false))
+            }
+            Ok(Some(existing)) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Ok((existing, true))
+            }
+            Err(error) => Err(format!("{error:?}")),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn stats(&self) -> RocmFusionCacheStats {
+        let entries = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        RocmFusionCacheStats {
+            entries,
+            max_entries: self.max_entries,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Grid/block launch configuration for a one-dimensional HIP kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +195,7 @@ pub(crate) fn grid_size(work_items: usize, width: BlockWidth) -> Result<u32> {
 
 #[cfg(feature = "rocm")]
 mod native {
-    use super::{LaunchConfig, PipelineKey};
+    use super::{BoundedRocmFusionCache, LaunchConfig, PipelineKey};
     use crate::RocmDevice;
     use crate::infrastructure::device::{
         CurrentHipDevice, RocmContext, check_status, status_message,
@@ -84,6 +204,7 @@ mod native {
         HIP_SUCCESS, HIPRTC_SUCCESS, HipDriver, HipRtcDriver, HipRtcResult,
     };
     use core::ffi::{c_char, c_void};
+    use hephaestus_core::FusionPipelineKey;
     use std::ffi::{CStr, CString};
     use std::ptr;
     use std::sync::{Arc, OnceLock};
@@ -99,6 +220,10 @@ mod native {
 
     pub(crate) fn new_cache() -> Arc<PipelineCache> {
         Arc::new(PipelineCache::new())
+    }
+
+    pub(crate) fn new_fusion_cache() -> Arc<BoundedRocmFusionCache<RocmKernel>> {
+        Arc::new(BoundedRocmFusionCache::new())
     }
 
     /// A loaded HIP module and its entry point, owned by the device cache.
@@ -274,18 +399,12 @@ mod native {
         Ok(code)
     }
 
-    pub(crate) fn cached_kernel(
+    fn cached_kernel_in_cell(
         device: &RocmDevice,
-        key: PipelineKey,
+        cell: &PipelineSlot,
         func_name: &str,
         source: impl FnOnce() -> String,
     ) -> hephaestus_core::Result<Arc<RocmKernel>> {
-        let cell = device
-            .pipeline_cache
-            .get_or_insert_with(key, || Arc::new(OnceLock::new()))
-            .map_err(|e| hephaestus_core::HephaestusError::DispatchFailed {
-                message: format!("ROCm pipeline cache segment poisoned: {e}"),
-            })?;
         if let Some(kernel) = cell.get() {
             return Ok(kernel.clone());
         }
@@ -330,6 +449,36 @@ mod native {
         Ok(cell.get_or_init(|| compiled).clone())
     }
 
+    pub(crate) fn cached_kernel(
+        device: &RocmDevice,
+        key: PipelineKey,
+        func_name: &str,
+        source: impl FnOnce() -> String,
+    ) -> hephaestus_core::Result<Arc<RocmKernel>> {
+        let cell = device
+            .pipeline_cache
+            .get_or_insert_with(key, || Arc::new(OnceLock::new()))
+            .map_err(|e| hephaestus_core::HephaestusError::DispatchFailed {
+                message: format!("ROCm pipeline cache segment poisoned: {e}"),
+            })?;
+        cached_kernel_in_cell(device, &cell, func_name, source)
+    }
+
+    pub(crate) fn cached_fusion_kernel(
+        device: &RocmDevice,
+        key: FusionPipelineKey,
+        func_name: &str,
+        source: impl FnOnce() -> String,
+    ) -> hephaestus_core::Result<Arc<RocmKernel>> {
+        let (cell, _hit) = device
+            .fusion_pipeline_cache
+            .get_or_insert_cell(key)
+            .map_err(|e| hephaestus_core::HephaestusError::DispatchFailed {
+                message: format!("ROCm fusion pipeline cache segment poisoned: {e}"),
+            })?;
+        cached_kernel_in_cell(device, &cell, func_name, source)
+    }
+
     pub(crate) fn launch_kernel(
         device: &RocmDevice,
         kernel: &RocmKernel,
@@ -366,17 +515,33 @@ mod native {
 }
 
 #[cfg(feature = "rocm")]
-pub(crate) use native::{PipelineCache, RocmKernel, cached_kernel, launch_kernel, new_cache};
+pub(crate) use native::{
+    PipelineCache, RocmKernel, cached_fusion_kernel, cached_kernel, launch_kernel, new_cache,
+    new_fusion_cache,
+};
 
 #[cfg(not(feature = "rocm"))]
 mod unavailable {
-    use super::{LaunchConfig, PipelineKey};
+    use super::{FusionPipelineKey, LaunchConfig, PipelineKey};
     use crate::RocmDevice;
     use std::sync::Arc;
 
     pub(crate) fn cached_kernel(
         _device: &RocmDevice,
         _key: PipelineKey,
+        _func_name: &str,
+        source: impl FnOnce() -> String,
+    ) -> hephaestus_core::Result<Arc<RocmKernel>> {
+        let _ = (source,);
+        Err(hephaestus_core::HephaestusError::AdapterUnavailable {
+            message: "ROCm backend unavailable: enable the `rocm` feature with ROCm installed"
+                .to_string(),
+        })
+    }
+
+    pub(crate) fn cached_fusion_kernel(
+        _device: &RocmDevice,
+        _key: FusionPipelineKey,
         _func_name: &str,
         source: impl FnOnce() -> String,
     ) -> hephaestus_core::Result<Arc<RocmKernel>> {
@@ -404,4 +569,73 @@ mod unavailable {
 }
 
 #[cfg(not(feature = "rocm"))]
-pub(crate) use unavailable::{RocmKernel, cached_kernel, launch_kernel};
+pub(crate) use unavailable::{RocmKernel, cached_fusion_kernel, cached_kernel, launch_kernel};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hephaestus_core::FusedReduction;
+    use std::any::TypeId;
+
+    fn key(expr: &str, reduction: Option<FusedReduction>) -> FusionPipelineKey {
+        FusionPipelineKey {
+            family: TypeId::of::<()>(),
+            scalar: TypeId::of::<f32>(),
+            rank: 1,
+            input_count: 1,
+            reduction,
+            expression: Arc::from(expr),
+        }
+    }
+
+    #[test]
+    fn bounded_rocm_fusion_cache_enforces_fifo_capacity_and_tracks_stats() {
+        let cache: BoundedRocmFusionCache<u32> = BoundedRocmFusionCache::with_capacity(2);
+        let (c1, hit1) = cache.get_or_insert_cell(key("a", None)).expect("insert a");
+        assert!(!hit1);
+        let (c1_again, hit1_again) = cache.get_or_insert_cell(key("a", None)).expect("hit a");
+        assert!(hit1_again);
+        assert!(Arc::ptr_eq(&c1, &c1_again));
+
+        let (_, hit2) = cache.get_or_insert_cell(key("b", None)).expect("insert b");
+        assert!(!hit2);
+        let (_, hit3) = cache.get_or_insert_cell(key("c", None)).expect("insert c");
+        assert!(!hit3);
+
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.max_entries, 2);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.evictions, 1);
+
+        let (_, hit_a_evicted) = cache
+            .get_or_insert_cell(key("a", None))
+            .expect("reinsert a");
+        assert!(!hit_a_evicted);
+    }
+
+    #[test]
+    fn bounded_rocm_fusion_cache_distinguishes_expressions_and_reductions() {
+        let cache: BoundedRocmFusionCache<u32> = BoundedRocmFusionCache::with_capacity(8);
+        let (expr_a, _) = cache
+            .get_or_insert_cell(key("input_0 + 1.0", None))
+            .expect("insert expr a");
+        let (expr_b, hit_b) = cache
+            .get_or_insert_cell(key("input_0 - 1.0", None))
+            .expect("insert expr b");
+        assert!(!hit_b);
+        assert!(!Arc::ptr_eq(&expr_a, &expr_b));
+
+        let (sum_cell, hit_sum) = cache
+            .get_or_insert_cell(key("input_0 + 1.0", Some(FusedReduction::Sum)))
+            .expect("insert sum");
+        let (mean_cell, hit_mean) = cache
+            .get_or_insert_cell(key("input_0 + 1.0", Some(FusedReduction::Mean)))
+            .expect("insert mean");
+        assert!(!hit_sum);
+        assert!(!hit_mean);
+        assert!(!Arc::ptr_eq(&expr_a, &sum_cell));
+        assert!(!Arc::ptr_eq(&sum_cell, &mean_cell));
+    }
+}

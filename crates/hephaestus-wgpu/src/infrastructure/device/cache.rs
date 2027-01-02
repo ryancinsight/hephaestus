@@ -1,24 +1,16 @@
 //! Structural keys and ownership for compiled WGPU pipeline caches.
 
+use hephaestus_core::FusionPipelineKey;
+use std::any::TypeId;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::{any::TypeId, hash::Hash};
 
 /// Default maximum compiled runtime-fusion pipelines retained per [`super::WgpuDevice`].
 pub const DEFAULT_FUSION_PIPELINE_CACHE_CAPACITY: usize = 256;
 
 /// Pipeline-cache key: kernel-family discriminator, scalar type, block width.
 pub(crate) type PipelineKey = (TypeId, TypeId, u32);
-/// Collision-safe key for runtime-generated fusion pipelines.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct FusionPipelineKey {
-    pub(crate) family: TypeId,
-    pub(crate) scalar: TypeId,
-    pub(crate) rank: u32,
-    pub(crate) input_count: u32,
-    pub(crate) expression: Arc<str>,
-}
 pub(crate) type PipelineCache =
     Arc<moirai_sync::sync::ConcurrentHashMap<PipelineKey, Arc<OnceLock<wgpu::ComputePipeline>>>>;
 
@@ -150,22 +142,27 @@ mod tests {
     #[test]
     fn bounded_fusion_cache_enforces_fifo_capacity_and_tracks_hits() {
         let cache = BoundedFusionPipelineCache::with_capacity(2);
-        let mk = |expr: &str| FusionPipelineKey {
+        let mk = |expr: &str, reduction| FusionPipelineKey {
             family: TypeId::of::<()>(),
             scalar: TypeId::of::<f32>(),
             rank: 1,
             input_count: 1,
+            reduction,
             expression: Arc::from(expr),
         };
-        let (c1, hit1) = cache.get_or_insert_cell(mk("a")).expect("insert a");
+        let (c1, hit1) = cache.get_or_insert_cell(mk("a", None)).expect("insert a");
         assert!(!hit1);
-        let (c1_again, hit1_again) = cache.get_or_insert_cell(mk("a")).expect("hit a");
+        let (c1_again, hit1_again) = cache.get_or_insert_cell(mk("a", None)).expect("hit a");
         assert!(hit1_again);
         assert!(Arc::ptr_eq(&c1, &c1_again));
 
-        let (_, hit2) = cache.get_or_insert_cell(mk("b")).expect("insert b");
-        assert!(!hit2);
-        let (_, hit3) = cache.get_or_insert_cell(mk("c")).expect("insert c");
+        let (c1_sum, hit_sum) = cache
+            .get_or_insert_cell(mk("a", Some(hephaestus_core::FusedReduction::Sum)))
+            .expect("insert a sum");
+        assert!(!hit_sum);
+        assert!(!Arc::ptr_eq(&c1, &c1_sum));
+
+        let (_, hit3) = cache.get_or_insert_cell(mk("c", None)).expect("insert c");
         assert!(!hit3);
 
         let stats = cache.stats();
@@ -174,8 +171,8 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 3);
         assert_eq!(stats.evictions, 1);
-        // Oldest ("a") was evicted, so reinserting it is a miss.
-        let (_, hit_a_evicted) = cache.get_or_insert_cell(mk("a")).expect("reinsert a");
+        // Oldest ("a", None) was evicted, so reinserting it is a miss.
+        let (_, hit_a_evicted) = cache.get_or_insert_cell(mk("a", None)).expect("reinsert a");
         assert!(!hit_a_evicted);
     }
 }
