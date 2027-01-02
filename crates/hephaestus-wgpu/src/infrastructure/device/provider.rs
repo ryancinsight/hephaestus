@@ -78,7 +78,7 @@ impl ComputeDevice for WgpuDevice {
 
     fn download_owned<T: Pod>(&self, buffer: &WgpuBuffer<T>) -> Result<Vec<T>> {
         hephaestus_core::download_owned_into_vec!(T, buffer.len, "WGPU host download", |out| {
-            self.download(buffer, out)
+            self.download_into_uninit(buffer, out, device_wait_deadline())
         })
     }
 

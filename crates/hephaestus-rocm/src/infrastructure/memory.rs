@@ -35,6 +35,57 @@ fn checked_transfer_bytes<T>(slice: &[T]) -> Result<usize> {
         })
 }
 
+/// SAFETY: `dst` must point to at least `dst_len * size_of::<T>()` writable bytes
+/// that do not overlap device memory. On `Ok(())`, every byte has been written.
+unsafe fn download_raw_rocm<T: Pod>(
+    device: &RocmDevice,
+    buffer: &RocmBuffer<T>,
+    dst: *mut c_void,
+    dst_len: usize,
+) -> Result<()> {
+    if !buffer.belongs_to(device) {
+        return Err(HephaestusError::DispatchFailed {
+            message: "ROCm buffer belongs to a different device context".to_owned(),
+        });
+    }
+    if dst_len != buffer.len {
+        return Err(HephaestusError::LengthMismatch {
+            host_len: dst_len,
+            device_len: buffer.len,
+        });
+    }
+    let bytes = dst_len
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or_else(|| HephaestusError::TransferFailed {
+            message: format!(
+                "ROCm transfer byte size calculation overflows (elements: {dst_len}, element size: {})",
+                core::mem::size_of::<T>()
+            ),
+        })?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    device.context.set_current()?;
+    let driver = device.context.driver();
+    // SAFETY: `buffer.raw()` is owned HIP device memory for the current
+    // device; caller guarantees `dst` is writable for exactly `bytes`.
+    let status = unsafe {
+        (driver.memcpy)(
+            dst,
+            buffer.raw().cast_const(),
+            bytes,
+            HipMemcpyKind::DeviceToHost,
+        )
+    };
+    if status == HIP_SUCCESS {
+        Ok(())
+    } else {
+        Err(HephaestusError::TransferFailed {
+            message: super::device::status_message(driver, status, "hipMemcpy device-to-host"),
+        })
+    }
+}
+
 impl ComputeDevice for RocmDevice {
     type Buffer<T: Pod> = RocmBuffer<T>;
 
@@ -108,45 +159,15 @@ impl ComputeDevice for RocmDevice {
     }
 
     fn download<T: Pod>(&self, buffer: &Self::Buffer<T>, out: &mut [T]) -> Result<()> {
-        if !buffer.belongs_to(self) {
-            return Err(HephaestusError::DispatchFailed {
-                message: "ROCm buffer belongs to a different device context".to_owned(),
-            });
-        }
-        if out.len() != buffer.len {
-            return Err(HephaestusError::LengthMismatch {
-                host_len: out.len(),
-                device_len: buffer.len,
-            });
-        }
-        let bytes = checked_transfer_bytes(out)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        self.context.set_current()?;
-        let driver = self.context.driver();
-        // SAFETY: `buffer.raw()` is owned HIP device memory for the current
-        // device; `out` is a valid writable host slice of exactly `bytes`.
-        let status = unsafe {
-            (driver.memcpy)(
-                out.as_mut_ptr().cast::<c_void>(),
-                buffer.raw().cast_const(),
-                bytes,
-                HipMemcpyKind::DeviceToHost,
-            )
-        };
-        if status == HIP_SUCCESS {
-            Ok(())
-        } else {
-            Err(HephaestusError::TransferFailed {
-                message: super::device::status_message(driver, status, "hipMemcpy device-to-host"),
-            })
-        }
+        // SAFETY: `out` is a valid writable host slice of `out.len()` `T: Pod` elements.
+        unsafe { download_raw_rocm(self, buffer, out.as_mut_ptr().cast::<c_void>(), out.len()) }
     }
 
     fn download_owned<T: Pod>(&self, buffer: &Self::Buffer<T>) -> Result<Vec<T>> {
         hephaestus_core::download_owned_into_vec!(T, buffer.len, "ROCm host download", |out| {
-            self.download(buffer, out)
+            // SAFETY: `out` is a valid writable slice of `out.len()` `MaybeUninit<T>`
+            // elements (`T: Pod`); on `Ok(())` `hipMemcpy` wrote every byte.
+            unsafe { download_raw_rocm(self, buffer, out.as_mut_ptr().cast::<c_void>(), out.len()) }
         })
     }
 

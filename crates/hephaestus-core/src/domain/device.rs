@@ -127,16 +127,12 @@ macro_rules! download_owned_into_vec {
         } else if len == 0 {
             Ok(out)
         } else {
-            // SAFETY: `try_reserve_exact` established writable capacity for
-            // `len` elements, and `len > 0` keeps the spare-capacity pointer
-            // in-bounds for the full slice below. `$fill` must initialize
-            // every element before this macro publishes the vector length.
-            let $out = unsafe {
-                ::core::slice::from_raw_parts_mut(
-                    out.spare_capacity_mut().as_mut_ptr().cast::<$ty>(),
-                    len,
-                )
-            };
+            // `try_reserve_exact` established writable capacity for `len`
+            // elements; pass the uninitialized slice directly as
+            // `&mut [MaybeUninit<T>]` so `$fill` never observes `&mut [T]` over
+            // uninitialized memory. `$fill` must initialize every element
+            // before this macro publishes the vector length.
+            let $out: &mut [::core::mem::MaybeUninit<$ty>] = &mut out.spare_capacity_mut()[..len];
             $fill?;
             // SAFETY: a successful `$fill` initialized every element of `$out`.
             unsafe { out.set_len(len) };
@@ -477,5 +473,54 @@ mod tests {
             Some(512 * 1024 * 1024)
         );
         assert_eq!(updated.max_uniform_buffer_binding_size, Some(64 * 1024));
+    }
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "download_owned_into_vec! expands unsafe set_len for backend crates"
+    )]
+    fn download_owned_into_vec_initializes_without_exposing_uninit_slice() {
+        let filled = (|| -> Result<Vec<u32>> {
+            download_owned_into_vec!(u32, 4, "test", |out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let val = u32::try_from(i).expect("index fits u32") * 10 + 1;
+                    slot.write(val);
+                }
+                Ok::<(), crate::HephaestusError>(())
+            })
+        })()
+        .expect("fill succeeds");
+        assert_eq!(filled, vec![1, 11, 21, 31]);
+
+        let failed = (|| -> Result<Vec<u32>> {
+            download_owned_into_vec!(u32, 4, "test", |out| {
+                assert_eq!(out.len(), 4);
+                Err::<(), _>(crate::HephaestusError::TransferFailed {
+                    message: "simulated".to_owned(),
+                })
+            })
+        })();
+        assert!(failed.is_err());
+
+        let empty = (|| -> Result<Vec<u32>> {
+            download_owned_into_vec!(u32, 0, "test", |_out| {
+                panic!("empty fill must not run");
+                #[expect(unreachable_code)]
+                Ok::<(), crate::HephaestusError>(())
+            })
+        })()
+        .expect("empty succeeds");
+        assert!(empty.is_empty());
+
+        let zst = (|| -> Result<Vec<[u8; 0]>> {
+            download_owned_into_vec!([u8; 0], 3, "test", |_out| {
+                panic!("ZST fill must not run");
+                #[expect(unreachable_code)]
+                Ok::<(), crate::HephaestusError>(())
+            })
+        })()
+        .expect("ZST succeeds");
+        assert_eq!(zst.len(), 3);
     }
 }
