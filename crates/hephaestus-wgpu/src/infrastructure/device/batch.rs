@@ -30,7 +30,7 @@ use hephaestus_core::{HephaestusError, Result};
 use smallvec::SmallVec;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Capacity in bytes of each pooled batch uniform arena buffer (512 KiB =
 /// 2,048 aligned 256-byte slots).
@@ -56,6 +56,104 @@ const ARENA_STAGING_INITIAL_CAPACITY: usize = 64 * 1024;
 /// Maximum recorded ops before an open batch automatically flushes.
 pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 2048;
 
+/// Reference-counted lease keeping a pooled buffer out of its recycle pool until
+/// every holder drops, and ordering cross-thread readers strictly after its
+/// host-to-device upload finishes.
+#[derive(Debug)]
+pub(crate) struct PoolLease<B> {
+    buffer: Option<B>,
+    pool: Arc<Mutex<Vec<B>>>,
+    max_buffers: usize,
+    uploaded: AtomicBool,
+    upload_gate: (Mutex<bool>, Condvar),
+}
+
+struct UploadGuard<'a, B>(&'a PoolLease<B>);
+
+impl<B> Drop for UploadGuard<'_, B> {
+    fn drop(&mut self) {
+        self.0.mark_uploaded();
+    }
+}
+
+impl<B> PoolLease<B> {
+    fn new(buffer: B, pool: Arc<Mutex<Vec<B>>>, max_buffers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            buffer: Some(buffer),
+            pool,
+            max_buffers,
+            uploaded: AtomicBool::new(false),
+            upload_gate: (Mutex::new(false), Condvar::new()),
+        })
+    }
+
+    #[inline]
+    fn buffer(&self) -> &B {
+        self.buffer
+            .as_ref()
+            .expect("PoolLease buffer stays present until Drop")
+    }
+
+    #[inline]
+    fn is_uploaded(&self) -> bool {
+        self.uploaded.load(Ordering::Acquire)
+    }
+
+    fn mark_uploaded(&self) {
+        if self.uploaded.swap(true, Ordering::Release) {
+            return;
+        }
+        let mut done = self
+            .upload_gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done = true;
+        self.upload_gate.1.notify_all();
+    }
+
+    fn wait_uploaded(&self) {
+        if self.is_uploaded() {
+            return;
+        }
+        let mut done = self
+            .upload_gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            done = self
+                .upload_gate
+                .1
+                .wait(done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn begin_upload(&self) -> UploadGuard<'_, B> {
+        UploadGuard(self)
+    }
+}
+
+impl<B> Drop for PoolLease<B> {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            let mut pool = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pool.len() < self.max_buffers {
+                pool.push(buffer);
+            } else {
+                drop(pool);
+                drop(buffer);
+            }
+        }
+    }
+}
+
+pub(crate) type ArenaLease = PoolLease<wgpu::Buffer>;
+
 /// Pooled uniform buffer kept alive until strictly after `queue.submit()`
 /// returns.
 #[derive(Debug)]
@@ -66,6 +164,7 @@ pub(super) const BATCH_AUTO_FLUSH_OPS: usize = 2048;
 pub(crate) enum RetainedUniform {
     Owned(PooledBuffer),
     Shared(Arc<PooledBuffer>),
+    Arena(Arc<ArenaLease>),
 }
 
 /// Uniform buffer binding returned by [`WgpuDevice::stage_uniform`].
@@ -81,7 +180,7 @@ pub(crate) enum UniformBinding {
         size: NonZeroU64,
     },
     Arena {
-        buffer: wgpu::Buffer,
+        lease: Arc<ArenaLease>,
         offset: u64,
         size: NonZeroU64,
     },
@@ -98,11 +197,11 @@ impl UniformBinding {
                 size: Some(*size),
             }),
             Self::Arena {
-                buffer,
+                lease,
                 offset,
                 size,
             } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
+                buffer: lease.buffer(),
                 offset: *offset,
                 size: Some(*size),
             }),
@@ -122,11 +221,11 @@ impl UniformBinding {
         match self {
             Self::Pooled { buffer, size } => (buffer, Some(*size), 0, false),
             Self::Arena {
-                buffer,
+                lease,
                 offset,
                 size,
             } => (
-                buffer,
+                lease.buffer(),
                 Some(*size),
                 u32::try_from(*offset).expect("arena <= 512 KiB fits u32"),
                 true,
@@ -135,12 +234,14 @@ impl UniformBinding {
     }
 
     /// Extract the retention guard required until strictly after
-    /// `queue.submit()` returns. Arena slices are retained by the batch itself.
+    /// `queue.submit()` returns. Arena leases keep the underlying arena buffer
+    /// out of the pool and let submission order detached cross-thread submits
+    /// after the arena upload.
     #[inline]
     pub(crate) fn into_retained(self) -> Option<RetainedUniform> {
         match self {
             Self::Pooled { buffer, .. } => Some(RetainedUniform::Owned(buffer)),
-            Self::Arena { .. } => None,
+            Self::Arena { lease, .. } => Some(RetainedUniform::Arena(lease)),
         }
     }
 }
@@ -148,14 +249,14 @@ impl UniformBinding {
 struct BatchFlushPayload {
     encoder: wgpu::CommandEncoder,
     uniforms: Vec<RetainedUniform>,
-    arena_buf: Option<wgpu::Buffer>,
+    arena_buf: Option<Arc<ArenaLease>>,
     scratch_buf: Option<wgpu::Buffer>,
     retired_scratch: Vec<wgpu::Buffer>,
     staging: mnemosyne_arena::AlignedVec<u8>,
 }
 
 struct StagedUniformGroup<const N: usize> {
-    buffer: wgpu::Buffer,
+    buffer: Arc<ArenaLease>,
     slices: [(u64, NonZeroU64); N],
 }
 
@@ -168,7 +269,7 @@ pub(super) struct BatchInner {
     encoder: Option<wgpu::CommandEncoder>,
     op_count: usize,
     uniforms: Vec<RetainedUniform>,
-    uniform_arena_buf: Option<wgpu::Buffer>,
+    uniform_arena_buf: Option<Arc<ArenaLease>>,
     batch_scratch: Option<wgpu::Buffer>,
     retired_scratch: Vec<wgpu::Buffer>,
     uniform_staging: mnemosyne_arena::AlignedVec<u8>,
@@ -341,7 +442,7 @@ impl WgpuDevice {
                 buffer,
                 slices: [(offset, size)],
             }) => Ok(UniformBinding::Arena {
-                buffer,
+                lease: buffer,
                 offset,
                 size,
             }),
@@ -369,12 +470,12 @@ impl WgpuDevice {
                 slices: [(offset_a, size_a), (offset_b, size_b)],
             }) => Ok((
                 UniformBinding::Arena {
-                    buffer: buffer.clone(),
+                    lease: buffer.clone(),
                     offset: offset_a,
                     size: size_a,
                 },
                 UniformBinding::Arena {
-                    buffer,
+                    lease: buffer,
                     offset: offset_b,
                     size: size_b,
                 },
@@ -677,12 +778,12 @@ impl WgpuDevice {
         let mut spare_arena: Option<wgpu::Buffer> = None;
         loop {
             enum Step<const M: usize> {
-                Staged(wgpu::Buffer, [usize; M]),
+                Staged(Arc<ArenaLease>, [usize; M]),
                 Unbatched,
                 NeedArena,
                 Flush {
                     payload: Option<BatchFlushPayload>,
-                    orphan_arena: Option<wgpu::Buffer>,
+                    orphan_arena: Option<Arc<ArenaLease>>,
                     orphan_staging: mnemosyne_arena::AlignedVec<u8>,
                 },
             }
@@ -733,8 +834,14 @@ impl WgpuDevice {
                     } else if state.uniform_arena_buf.is_none() && spare_arena.is_none() {
                         Step::NeedArena
                     } else {
-                        if state.uniform_arena_buf.is_none() {
-                            state.uniform_arena_buf = spare_arena.take();
+                        if state.uniform_arena_buf.is_none()
+                            && let Some(raw_arena) = spare_arena.take()
+                        {
+                            state.uniform_arena_buf = Some(PoolLease::new(
+                                raw_arena,
+                                Arc::clone(&self.uniform_arena_pool),
+                                ARENA_POOL_MAX_BUFFERS,
+                            ));
                         }
                         let Some(arena_buf) = state.uniform_arena_buf.clone() else {
                             continue;
@@ -788,20 +895,39 @@ impl WgpuDevice {
                 Step::Flush {
                     payload,
                     orphan_arena,
-                    mut orphan_staging,
+                    orphan_staging,
                 } => {
                     if let Some(payload) = payload {
                         self.submit_flush_payload("hephaestus-batch-flush", payload)?;
                     } else {
-                        if let Some(arena) = orphan_arena {
-                            self.recycle_uniform_arena_buffer(arena);
-                        }
-                        orphan_staging.clear();
-                        self.recycle_uniform_staging(orphan_staging);
+                        self.finish_orphan_arena(orphan_arena, orphan_staging);
                     }
                 }
             }
         }
+    }
+
+    fn finish_orphan_arena(
+        &self,
+        orphan_arena: Option<Arc<ArenaLease>>,
+        mut orphan_staging: mnemosyne_arena::AlignedVec<u8>,
+    ) {
+        if let Some(lease) = orphan_arena {
+            if !orphan_staging.is_empty() && Arc::strong_count(&lease) > 1 {
+                // Another thread still holds a `UniformBinding::Arena` or
+                // `RetainedUniform::Arena` referencing this detached buffer;
+                // flush its staged bytes before releasing the upload gate.
+                let upload_guard = lease.begin_upload();
+                self.queue
+                    .write_buffer(lease.buffer(), 0, orphan_staging.as_slice());
+                drop(upload_guard);
+            } else {
+                lease.mark_uploaded();
+            }
+            drop(lease);
+        }
+        orphan_staging.clear();
+        self.recycle_uniform_staging(orphan_staging);
     }
 
     fn take_flush_payload(&self, state: &mut BatchInner) -> Option<BatchFlushPayload> {
@@ -838,7 +964,7 @@ impl WgpuDevice {
     }
 
     pub(super) fn end_batch(&self) -> Result<()> {
-        let (payload, orphan_arena, orphan_scratch, orphan_retired, mut orphan_staging) = {
+        let (payload, orphan_arena, orphan_scratch, orphan_retired, orphan_staging) = {
             let mut state = self
                 .batch_state
                 .inner
@@ -871,18 +997,12 @@ impl WgpuDevice {
         if let Some(payload) = payload {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
-        if let Some(arena) = orphan_arena {
-            self.recycle_uniform_arena_buffer(arena);
-        }
+        self.finish_orphan_arena(orphan_arena, orphan_staging);
         if let Some(scratch) = orphan_scratch {
             self.recycle_scratch_buffer(scratch);
         }
         for retired in orphan_retired {
             self.recycle_scratch_buffer(retired);
-        }
-        if !orphan_staging.is_empty() {
-            orphan_staging.clear();
-            self.recycle_uniform_staging(orphan_staging);
         }
         Ok(())
     }
@@ -896,21 +1016,24 @@ impl WgpuDevice {
             retired_scratch,
             mut staging,
         } = payload;
+        let upload_guard = arena_buf.as_deref().map(PoolLease::begin_upload);
         let submit_result = self.scoped_operation(label, || {
             if let Some(arena) = arena_buf.as_ref()
                 && !staging.is_empty()
             {
-                self.queue.write_buffer(arena, 0, staging.as_slice());
+                self.queue
+                    .write_buffer(arena.buffer(), 0, staging.as_slice());
             }
+            drop(upload_guard);
             let _index = self.queue.submit(Some(encoder.finish()));
             Ok(())
         });
-        // Drop pooled uniforms and recycle arena + scratch buffers + staging Vec
-        // only strictly *after* `queue.submit()` returns.
+        // Drop pooled uniforms and release arena lease + scratch buffers +
+        // staging Vec only strictly *after* `queue.submit()` returns. The
+        // underlying arena buffer returns to `uniform_arena_pool` only when
+        // the final `Arc<ArenaLease>` drops.
         drop(uniforms);
-        if let Some(arena) = arena_buf {
-            self.recycle_uniform_arena_buffer(arena);
-        }
+        drop(arena_buf);
         if let Some(scratch) = scratch_buf {
             self.recycle_scratch_buffer(scratch);
         }
@@ -1045,6 +1168,55 @@ impl WgpuDevice {
         )
     }
 
+    fn first_pending_detached_arena(
+        uniforms: &[RetainedUniform],
+        current: Option<&Arc<ArenaLease>>,
+    ) -> Option<Arc<ArenaLease>> {
+        uniforms.iter().find_map(|entry| match entry {
+            RetainedUniform::Arena(lease)
+                if !lease.is_uploaded() && !current.is_some_and(|cur| Arc::ptr_eq(cur, lease)) =>
+            {
+                Some(Arc::clone(lease))
+            }
+            _ => None,
+        })
+    }
+
+    fn wait_all_arena_uploads(uniforms: &[RetainedUniform]) {
+        for entry in uniforms {
+            if let RetainedUniform::Arena(lease) = entry {
+                lease.wait_uploaded();
+            }
+        }
+    }
+
+    fn lock_batch_for_uniforms(
+        &self,
+        uniforms: &[RetainedUniform],
+    ) -> Option<std::sync::MutexGuard<'_, BatchInner>> {
+        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        loop {
+            let state = self
+                .batch_state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.depth == 0 {
+                return None;
+            }
+            if let Some(detached) =
+                Self::first_pending_detached_arena(uniforms, state.uniform_arena_buf.as_ref())
+            {
+                drop(state);
+                detached.wait_uploaded();
+                continue;
+            }
+            return Some(state);
+        }
+    }
+
     /// Encode a single compute dispatch into the shared open batch compute pass
     /// retaining arbitrary [`RetainedUniform`] guards (e.g. from
     /// [`UniformBinding::into_retained`]).
@@ -1059,7 +1231,9 @@ impl WgpuDevice {
         uniforms: impl IntoIterator<Item = RetainedUniform>,
         encode: impl FnOnce(&mut wgpu::ComputePass<'_>),
     ) -> Result<()> {
-        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+        let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
+        let Some(mut state) = self.lock_batch_for_uniforms(&uniforms_buf) else {
+            Self::wait_all_arena_uploads(&uniforms_buf);
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
@@ -1070,30 +1244,9 @@ impl WgpuDevice {
                 });
                 encode(&mut pass);
             }
-            let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
             return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
-        }
+        };
         let flush_payload = {
-            let mut state = self
-                .batch_state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.depth == 0 {
-                drop(state);
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some(label),
-                        timestamp_writes: None,
-                    });
-                    encode(&mut pass);
-                }
-                let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
-                return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
-            }
             // Move encoder then pass out so an unwind drops `pass` before
             // `encoder` without leaving a half-recorded pass in `BatchState`.
             let mut encoder = state.encoder.take().unwrap_or_else(|| {
@@ -1112,7 +1265,7 @@ impl WgpuDevice {
             });
             encode(&mut pass);
             state.op_count = state.op_count.saturating_add(1);
-            state.uniforms.extend(uniforms);
+            state.uniforms.extend(uniforms_buf);
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
                 drop(pass);
                 state.encoder = Some(encoder);
@@ -1124,6 +1277,7 @@ impl WgpuDevice {
                 None
             }
         };
+        drop(state);
         if let Some(payload) = flush_payload {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
@@ -1144,29 +1298,16 @@ impl WgpuDevice {
         uniforms: impl IntoIterator<Item = RetainedUniform>,
         encode: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> Result<()> {
-        if self.batch_state.active_depth.load(Ordering::Acquire) == 0 {
+        let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
+        let Some(mut state) = self.lock_batch_for_uniforms(&uniforms_buf) else {
+            Self::wait_all_arena_uploads(&uniforms_buf);
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
             encode(&mut encoder);
-            let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
             return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
-        }
+        };
         let flush_payload = {
-            let mut state = self
-                .batch_state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.depth == 0 {
-                drop(state);
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-                encode(&mut encoder);
-                let uniforms_buf: SmallVec<[RetainedUniform; 4]> = uniforms.into_iter().collect();
-                return self.submit_encoder_with_uniforms(label, encoder, uniforms_buf);
-            }
             // Strictly end any open coalesced compute pass before raw encoder
             // commands (`clear_buffer`, `copy_buffer_to_buffer`, nested passes).
             drop(state.compute_pass.take());
@@ -1180,7 +1321,7 @@ impl WgpuDevice {
             // the half-recorded encoder cleanly instead of poisoning `BatchState`.
             encode(&mut encoder);
             state.op_count = state.op_count.saturating_add(1);
-            state.uniforms.extend(uniforms);
+            state.uniforms.extend(uniforms_buf);
             if state.op_count >= BATCH_AUTO_FLUSH_OPS {
                 state.encoder = Some(encoder);
                 self.take_flush_payload(&mut state)
@@ -1190,6 +1331,7 @@ impl WgpuDevice {
                 None
             }
         };
+        drop(state);
         if let Some(payload) = flush_payload {
             self.submit_flush_payload("hephaestus-batch-flush", payload)?;
         }
@@ -1335,5 +1477,78 @@ mod tests {
         }
         assert_eq!(device.batch_state.active_depth.load(Ordering::Acquire), 0);
         assert!(!device.batch_state.has_encoder.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pool_lease_defers_recycling_until_final_arc_drops() {
+        let pool = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let lease_a = PoolLease::new(42_u64, Arc::clone(&pool), 1);
+        let lease_b = Arc::clone(&lease_a);
+
+        drop(lease_a);
+        assert!(
+            pool.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "buffer must not return to pool while another Arc<PoolLease> exists"
+        );
+        assert_eq!(*lease_b.buffer(), 42_u64);
+
+        drop(lease_b);
+        assert_eq!(
+            *pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![42_u64]
+        );
+    }
+
+    #[test]
+    fn pool_lease_respects_max_buffers_cap_on_drop() {
+        let pool = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let first = PoolLease::new(1_u64, Arc::clone(&pool), 1);
+        let second = PoolLease::new(2_u64, Arc::clone(&pool), 1);
+        drop(first);
+        drop(second);
+        assert_eq!(
+            *pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![1_u64]
+        );
+    }
+
+    #[test]
+    fn pool_lease_wait_uploaded_orders_after_upload_guard_and_unwind() {
+        let pool = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let lease = PoolLease::new(7_u64, Arc::clone(&pool), 4);
+        let published = Arc::new(AtomicUsize::new(0));
+
+        let waiter_lease = Arc::clone(&lease);
+        let waiter_pub = Arc::clone(&published);
+        let waiter = std::thread::spawn(move || {
+            waiter_lease.wait_uploaded();
+            waiter_pub.load(Ordering::Acquire)
+        });
+
+        let guard = lease.begin_upload();
+        published.store(99, Ordering::Release);
+        assert!(!lease.is_uploaded());
+        drop(guard);
+
+        assert_eq!(waiter.join().expect("waiter must not panic"), 99);
+        assert!(lease.is_uploaded());
+
+        // Verify unwind inside an UploadGuard still releases waiters.
+        let panic_lease = PoolLease::new(8_u64, pool, 4);
+        let p_waiter_lease = Arc::clone(&panic_lease);
+        let p_waiter = std::thread::spawn(move || p_waiter_lease.wait_uploaded());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = panic_lease.begin_upload();
+            panic!("simulated write_buffer panic");
+        }));
+        assert!(unwound.is_err());
+        p_waiter.join().expect("waiter must wake after unwind");
+        assert!(panic_lease.is_uploaded());
     }
 }
